@@ -559,10 +559,40 @@
   ⇒ **双卡 V100 上引擎会选 PeerRead**（1.25 MiB 18.8 µs 对 host 146 µs），这正是启动期测量在
   sm_70 上会得出的结论，现在有了一条可复现的单卡证据。提交 `442ae12c`。
 
-### S7 三模型回归与文档（2 人日）
+### S7 三模型回归与文档（2 人日）→ **完成（2026-12-06）**
 
-- 三模型 × {无投机, MTP, DFlash2} × {4K, 32K, 85K} 的对照表；更新
-  `docs/performance/tesla-v100-2026-10.md`（新增一节，不改历史数字）。
+- 对照表已进 `docs/performance/tesla-v100-2026-10.md` 的新节（历史数字未改）。协议：每格一个冷进程
+  （新权重、无前缀复用）、greedy、thinking off、`--max-new 128`、4,032 / 32,496 / 84,961 token 的
+  文档加一个摘要问题，每格两轮，两轮差 ≤1%。二进制 `f203a870`（工作区里另有未提交的
+  `NINFER_VEC_STATS` 探针，全部运行都没有设该环境变量）。
+- decode（tok/s，括号为对无投机的倍数）：
+
+  | 模型, KV, 投机 | 4K | 32K | 85K |
+  |---|---:|---:|---:|
+  | Qwen3.8-27B IQ3_S, `rk4v4`, 无 | 43.2 | 41.1 | 38.2 |
+  | Qwen3.8-27B IQ3_S, `rk4v4`, MTP 3 | 80.1 (1.85×) | 70.2 (1.71×) | 46.2 (1.21×) |
+  | Qwen3.8-27B IQ3_S, `rk4v4`, DFlash2 5 | 65.6 (1.52×) | — | — |
+  | Qwen4-35B-A3B IQ1_S, `rk8v4`, 无 | 98.0 | 95.8 | 94.7 |
+  | Qwen4-35B-A3B IQ1_S, `rk8v4`, MTP 3 | 125.3 (1.28×) | 135.6 (1.42×) | 112.0 (1.18×) |
+  | Ternary Bonsai 2.5 27B | — | — | — |
+
+- **MTP 的收益就是接受率，随深度掉**：27B 71.1 / 66.1 / 41.1% ⇒ 1.85× / 1.71× / 1.21×；qwen4 中段
+  最高（54.2% @32K ⇒ 1.42×），85K 上两家都回落到 1.2× 量级（接受率 40.9% / 41.1%）。
+- **深度对 dense 是 −12%（43.2→38.2），对 MoE 只有 −3%（98.0→94.7）**：decode 每步要读的 27B KV 从
+  96 KiB 涨到 1.45 GiB，而 qwen4 的从 44 MiB 到 674 MiB，相对 10.9 GiB / 8.65 GiB 权重几乎不计。
+- 移植没有动 attention、dense GEMM 与 KV 路径，所以这张表是**回归基线**而不是增益声明：它证明
+  `032ef9f2`（routed prefill）与 `a12d3bcf`（IQ1_M 的 routed experts）在端到端请求上既没退化也没
+  改变输出路线。plain-decode 的 `rk8v4` 对照读 43.0 对 `rk4v4` 的 43.2，和文档里 `int8` 的旧结论一致。
+- 两处空格是产物/显存事实，不是漏测：
+  - **27B DFlash2 只有 4K 一格**：drafter 驻留后权重 13.4 GiB，runtime 只剩 1.37 GiB；8,192 的预留
+    要 1.44 GiB（7,168 起得来、8,192 起不来），32K 要 2.02 GiB。容量表里 32,768 那一格是 Linux 主机
+    测的，WDDM 不占那份。
+  - **Bonsai 2.5 27B 在本 build 载不出来**：`weight/000194: unknown tensor format: t5_g128_fp16`
+    （JGamboa T5 repack，`src/artifact/formats.cpp:71` 抛错，格式表里只有 `t2_g128_fp16`）。
+    不为它写解码器是 §11 的既定决定，所以计划里的第三模型没有可跑产物，三行留空——不换 2B 产物、
+    也不换模型。
+  - qwen4 的产物没带 drafter（`--spec dflash2` 报 "needs an artifact converted with its drafter"），
+    只有 MTP；27B 的产物 MTP 与 DFlash2 都带。
 
 ### 已试并回退：vec 内核的 CTA 并发（2026-12-06）
 
