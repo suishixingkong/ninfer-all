@@ -63,7 +63,7 @@
 | MoE | `ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu` 的 `NINFER_VOLTA_BUILD` 段（weight-stationary grouped expert GEMM） | 高：qwen4-35b-a3b |
 | KV / 量化 | `ops/kernel/gqa_attention_kv_quant.cuh`(105)、`core/paged_kv_cache.cpp` 的 INT8 G64 细节 | 中：`--kv-dtype int8` 下的 attention |
 | 预测/取词 | `ops/proposal_argmax/q4_sm70.cu`(242)、`ops/kernel/argmax.cuh`(233)、`ops/launcher/argmax.cu`(152) | 低：MTP 取词 |
-| TP | `ops/common/allreduce.cu`(1428)、`ops/kernel/allreduce.cuh`(632)、`ops/launcher/gqa_attention_qpn_volta.cu` | 单卡不需要（S6） |
+| TP | `ops/common/allreduce.cu`(1428)、`ops/kernel/allreduce.cuh`(632)、`ops/launcher/gqa_attention_qpn_volta.cu` | **上游已有 `core/tensor_parallel.cu`(2486)，无需搬**（S6） |
 | 服务开关 | `--volta-fast-decode`、`--volta-long-attention`（`serve/serve_options.cpp`） | 作为 A/B 开关沿用 |
 | Windows | `build.bat`、MSVC `/Zc:twoPhase-`、CUTLASS 头在 MSVC 下的别名模板问题 | 见 §8 |
 
@@ -193,10 +193,13 @@
 | `ops/proposal_argmax/q4_sm70.cu`、`ops/kernel/argmax.cuh`、`ops/launcher/argmax.cu` | `ops/proposal_argmax/`、`ops/kernel/argmax.cuh` | A |
 | `ops/launcher/hadamard_transform.cu` | 与上游 `ops/kernel/hadamard_transform.cuh` 合并 | A |
 
-### S6 TP / QPN / PDL（默认关闭）
+### S6 TP / QPN / PDL（默认关闭）→ **核查后无移植项（2026-12-06，见阶段计划）**
 
 `ops/common/allreduce.cu`、`ops/kernel/allreduce.cuh`、`nvfp4_prepack_qpn_sm70`、
 `*_volta_qpn_gemm`、`quant_engine`、`core/pdl.cuh`（PDL 仅 120a，不必移植）。
+核查结果：**TP 上游已有 `src/core/tensor_parallel.cu`（2,486 行，比 v100xN 的 1,428 行更完整，
+且无 `__CUDA_ARCH__` 分支）**，QPN 是 sm_70 的 t≤8 瘦形状专用 tile、只吃 nvfp4/fp8/bf16 权重而
+本机没有前两种产物，PDL 与 sm_70 无关。多卡无法实机，已用单卡模拟把 TP 测通（`442ae12c`）。
 
 ---
 
@@ -395,8 +398,8 @@
   **不是缺口**；这也解释了为什么开 int8 KV 实测不涨（解码开销换来同样走 TC 的乘积）。
 - 至此 S4 三项全部核查完毕：① INT8 KV 解码无收益、①' 缺口在 slice 解码指令（已记为待办）、
   ② prefill 由 GEMM 决定、③ vision 没有可搬的实现、且注意力只占视觉塔 ~5%（量完即弃）。
-  **S2/S3/S4 的可移植项已经清空**；唯一还有代码缺口、且真拿回了提速的子系统是 S5 的 MoE（见下），
-  decode 40% 的结论则已收口在 §"decode 的 40%：第二轮"。
+  **S2/S3/S4/S6 的可移植项已经清空**（S6 见下：TP 上游已有且更完整、QPN 无产物可受益）；真正拿回
+  了提速的是 S5 的 MoE（见下），decode 40% 的结论则已收口在 §"decode 的 40%：第二轮"。
 - 工具说明（2026-12-06 更新）：`ninfer_benches.exe` 在本机已能直接跑（早先那次
   `error while loading shared libraries` 是还没补 UCRT 前转 DLL 时的现象，现已不是限制）；
   算子级量测命令：
@@ -408,6 +411,12 @@
 ### S5 MoE / 小算子（3–5 人日）
 
 - 退出条件：qwen4-35b-a3b 专家驻留主机时 pp/tg 增益可测；argmax/hadamard 与上游实现逐位一致。
+- **argmax / hadamard：无可搬，天然一致（2026-12-06）。** `hadamard_transform.cuh` 与
+  `hadamard_producers.cuh` 在 v100xN 里**不存在**；`argmax.cuh` 两边都有，但 **v100xN 那版是旧的**
+  （只吃 BF16、自带一个 `argmax_kernel`、`#ifdef NINFER_VOLTA_BUILD` 才 include `cuda/atomic`），
+  上游版更新（BF16+FP32、PDL、面向 248077/131072 词表的 tuned route）。两者都**没有
+  `__CUDA_ARCH__` 分支**，所以 sm_70 跑的与 sm80+ 是同一份实现 ⇒ 与上游逐位一致这个条件**自动成立**，
+  不需要移植任何东西。S5 至此三项全部收口。
 - **核查（2026-12-06）：这是本次唯一真有代码缺口的阶段。** `src/ops/sparse_moe/` 里 `sm70`/`Volta`
   零命中——sm_70 上跑的是同一批 `m16n8k16` 内核，被 `ops/common/sm70_emulation.cuh` 展开成
   shuffle+FMA 形式。用 `ninfer_sparse_moe_bench`（q4-q5、cold、graph replay、同一台 V100）量这个展开：
@@ -509,9 +518,46 @@
   （423 token 已有 1.30k ⇒ 固定约 104 ms / 40 层），与 MoE 的算术量无关，所以本节的 MoE 改动
   对它无影响——那是另一条线（每层固定 launch 与权重解码），不在这里冒充收益。
 
-### S6 TP / QPN（按需，3–6 人日）
+### S6 TP / QPN（按需，3–6 人日）→ **核查后无移植项，只补了测试（2026-12-06）**
 
-- 仅当出现双卡 V100 或 nvfp4 产物需求。默认编译进来但不启用。
+清单原列六项（`ops/common/allreduce.cu`、`ops/kernel/allreduce.cuh`、`nvfp4_prepack_qpn_sm70`、
+`*_volta_qpn_gemm`、`quant_engine`、`core/pdl.cuh`）。逐项核查：
+
+- **TP：上游已有，且比 v100xN 更完整，不需要搬。** v100xN 的 allreduce 是
+  `ops/common/allreduce.cu`（1,428 行）+ `ops/kernel/allreduce.cuh`（632）+ `launcher/allreduce.cu`
+  （364）；上游对应的是 **`src/core/tensor_parallel.cu`（2,486 行）**，对外是
+  `TensorParallelExchange`（`publish` / `reduce` / `complete`，`Host` / `PeerRead` / `PeerWrite`
+  三种传输，`Words` / `Whole` / `Scatter` / `ScatterFlags` 四种形式，两个 slot 轮换，pieces 走 side
+  stream，rounded partials 有 bf16/int8 两种）。**它没有 `__CUDA_ARCH__` 分支**，sm_70 上直接可用。
+- **QPN：v100xN 独有（41 个文件），但 V100 上没有产物能为它提供收益。** QPN = quadpair-split-N，
+  `sm_70 only`，是**极瘦形状（t 1–8）**的专用 tile，三个兄弟分别吃 nvfp4 / fp8 / bf16 权重
+  （`nvfp4_volta_qpn_gemm.cu`、`fp8_volta_qpn_gemm.cu`、`bf16_volta_qpn.cu`，共 585 行）。
+  本机手上的产物一个都不是 nvfp4/fp8（27B 是 IQ3_S+bf16，qwen4 是 IQ1_S/IQ1_M/IQ2_XXS/Q4_K/Q5_K，
+  Bonsai 是 PTQ1_0）；`bf16_volta_qpn` 虽对所有产物可用，但 bf16 权重只占 qwen4 的 **9%**
+  （0.94 / 10.09 GiB），而 decode 本身是**带宽受限**（27B：23 ms/step 读 10.9 GiB ≈ 474 GB/s），
+  GEMM 效率不是那一步的瓶颈。按「不提速不进树」的判据，**不搬**。
+- **PDL：不必移植**（`core/pdl.cuh` 只在 120a 上有效，sm_70 上 `pdl::launch_arch` 退化为普通启动）。
+- **多卡无法实机：把测试修到能在单卡上模拟，并跑通了。** `ninfer_multi_gpu_test` 原本在这台机器上
+  永远是红的，两处都是**测试自己的问题**，与交换无关：
+  1. 它按 `cudaGetDeviceCount` 把 rank 摊到所有卡上，于是摊到了机器里那张 **GTX 950（compute 5.2）**，
+     `cudaErrorNoKernelImageForDevice` 把所有多卡用例带崩。改成**只摊到本镜像有代码的卡**
+     （compute ≥ 7.0）——一张卡照样能跑每个 rank 数、每种传输与形式，这正是多卡工作在这里的模拟方式。
+  2. `peer preflight` 伪造 sysfs 树，设备目录名是 **PCI 地址（带冒号）**，Windows 不允许路径里有冒号。
+     探测本身只在 Linux 读那棵树，所以在 Windows 上**跳过并说明原因**。
+
+  修完后单张 V100 上的实测（`ninfer_multi_gpu_test`，2m27s 全绿）：
+
+  | 项 | 结果 |
+  |---|---|
+  | 2 ranks / 4 ranks（同一张卡模拟） | 每个 rank 数、每种传输、每种形式、每种 sum 全过 |
+  | Host 传输 | whole 336 KiB **146.0 µs**、scatter 1.25 MiB 384.0 µs |
+  | PeerRead | whole 1.25 MiB **18.8 µs**（bf16 partials 24.9、int8 26.6） |
+  | PeerWrite | whole 1 MiB 22.8 µs、scatter 1.25 MiB 28.0 µs；rows 由 copy engine 或 kernel store |
+  | 其它 | reduce-scatter、跨 inbox 的 PeerWrite rows、rounded partials、启动期 route 测量 |
+  | stage plan / tensor split / kv pool / stage link | 全过 |
+
+  ⇒ **双卡 V100 上引擎会选 PeerRead**（1.25 MiB 18.8 µs 对 host 146 µs），这正是启动期测量在
+  sm_70 上会得出的结论，现在有了一条可复现的单卡证据。提交 `442ae12c`。
 
 ### S7 三模型回归与文档（2 人日）
 
