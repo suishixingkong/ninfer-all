@@ -37,8 +37,19 @@ struct ArenaMemorySummary {
     std::size_t peak_used_bytes = 0;
 };
 
-// Logical regions within the one physical workspace allocation. These byte values describe
-// layout and live extents and must not be added to workspace.capacity_bytes.
+// Independently synchronized Host weight residency. Reading this status never waits for an
+// Engine execution unit or enters CUDA; unavailable model families return no status.
+struct CpuVisionStatus {
+    bool loading = false;
+    std::size_t weight_bytes = 0;
+    std::size_t active_encoders = 0;
+    std::uint64_t load_count = 0, unload_count = 0;
+    double last_load_seconds = 0;
+    std::uint32_t idle_timeout_seconds = 0;
+};
+
+// Vision workspace extents and separate weight residency. Workspace extents describe regions
+// within workspace.capacity_bytes; CPU/overlay Host weights are separate allocations.
 struct VisionWorkspaceMemorySummary {
     std::uint32_t aggregate_prompt_tokens = 0;
     std::uint32_t max_item_tokens         = 0;
@@ -52,6 +63,14 @@ struct VisionWorkspaceMemorySummary {
     std::size_t window_capacity_bytes     = 0; // overlay: device bytes one window borrows
     std::size_t pinned_weight_bytes       = 0; // overlay: host-pinned tower bytes
     std::size_t mirror_bytes              = 0; // overlay: pinned mirror of the borrowable tail
+    bool cpu_weights_lazy                = false;
+    bool cpu_weights_loading             = false;
+    std::size_t cpu_weight_bytes          = 0;
+    std::size_t cpu_weight_users          = 0;
+    std::uint64_t cpu_weight_loads        = 0, cpu_weight_unloads = 0;
+    double cpu_weight_last_load_seconds   = 0;
+    std::uint32_t cpu_weight_idle_seconds = 0;
+
 };
 
 // One device of a pipeline: what its weights, its layers' persistent state, its scratch and its
@@ -64,7 +83,77 @@ struct DeviceMemorySummary {
     std::size_t expert_cache_bytes = 0;
 };
 
+// Latest observed process residency, not a permanent physical-pinning guarantee. Intentional
+// pinned Host allocations are established before shared_baseline_bytes; device-driven growth
+// above that baseline invalidates a strict candidate. Zero counters while disabled are unknown.
+struct CudaResidencySummary {
+    bool enabled = false;
+    bool verified = false;
+    std::size_t cuda_free_bytes = 0;
+    std::size_t cuda_total_bytes = 0;
+    std::size_t dedicated_bytes = 0;
+    std::size_t shared_bytes = 0;
+    std::size_t shared_baseline_bytes = 0;
+    std::size_t device_allocated_bytes = 0;
+    std::size_t host_pool_bytes = 0;
+    std::size_t host_used_bytes = 0;
+    std::size_t verified_reserve_bytes = 0;
+};
+
+// Gauges of the current KVMem history (active or retained), not process-lifetime
+// counters. Payload H excludes statistics, checkpoint images and native workspace.
+struct KvmemMemorySummary {
+    bool enabled = false;
+    std::uint32_t selected_tokens = 0, reserve_tokens = 0;
+    std::uint64_t host_payload_budget_bytes = 0, host_payload_bytes = 0;
+    std::uint64_t disk_payload_budget_bytes = 0, disk_payload_bytes = 0;
+    std::uint64_t retained_payload_budget_bytes = 0;
+    std::uint64_t payload_page_bytes = 0;
+    std::uint64_t full_context_payload_bytes = 0;
+    std::uint32_t max_retained_tokens = 0;
+    std::uint64_t disk_read_bytes = 0, disk_written_bytes = 0;
+    std::uint64_t statistics_bytes = 0, checkpoint_bytes = 0;
+    std::uint64_t transfer_staging_bytes = 0;
+    std::uint64_t statistics_staging_bytes = 0;
+    std::uint32_t mtp_resident_pages = 0;
+    std::uint32_t retained_sessions = 0, active_sessions = 0, retained_sessions_limit = 0;
+    std::uint32_t cache_min_tokens = 0;
+    std::uint64_t cache_below_minimum = 0, cache_candidate_tokens = 0;
+    std::uint64_t history_retention_evictions = 0;
+    std::uint64_t history_hits = 0, history_misses = 0, history_evictions = 0;
+    std::uint64_t disk_hits = 0, disk_writes = 0, disk_errors = 0;
+    std::uint64_t active_payload_reservation_bytes = 0;
+    std::uint32_t evaluated_tokens = 0, checkpoint_tokens = 0, resident_pages = 0;
+    std::uint32_t history_swaps = 0;
+    std::uint64_t history_spilled_bytes = 0, history_restored_bytes = 0;
+    std::uint64_t logical_payload_bytes = 0, physical_payload_bytes = 0, sharing_credit_bytes = 0;
+    std::uint64_t payload_references = 0, unique_payload_records = 0;
+    std::uint64_t logical_state_bytes = 0, physical_state_bytes = 0, state_sharing_credit_bytes = 0;
+    std::uint64_t state_references = 0;
+    // Program-lifetime complete KV record bytes captured from Device (including
+    // pressure captures and batches followed by publication failure), snapshot
+    // view bytes, and private tail Host-copy bytes. Excludes StateImage/verification
+    // traffic; record padding is included, so these are not DMA bus-byte counters.
+    std::uint64_t snapshot_capture_bytes=0, snapshot_view_bytes=0, snapshot_tail_copy_bytes=0;
+    // Current distinct manifests and their deduplicated metadata footprint.
+    // Layerwise canonical versions also include their exact Mean-K index.
+    bool checkpoint_budget_auto = false;
+    std::uint32_t checkpoint_target = 0, estimated_hot_capacity = 0, retained_hot = 0, retained_cold = 0;
+    std::uint64_t checkpoint_metadata_limit = 0, count_evictions = 0, count_demotions = 0, metadata_evictions = 0;
+    std::uint64_t snapshot_count=0, snapshot_metadata_bytes=0;
+};
+
+struct TensorRankSummary {
+    std::uint32_t rank = 0;
+    std::uint32_t kv_head_begin = 0, kv_head_end = 0;
+    std::uint32_t gdn_key_head_begin = 0, gdn_key_head_end = 0;
+    std::uint32_t ffn_begin = 0, ffn_end = 0;
+};
+
 struct MemorySummary {
+    // Frozen model partition, in CUDA-visible rank order.
+    std::vector<TensorRankSummary> tensor_shares;
+    KvmemMemorySummary kvmem;
     int device                                = 0;
     std::uint32_t max_context                 = 0;
     KvCapacityMode kv_capacity_mode           = KvCapacityMode::Explicit;
@@ -102,6 +191,7 @@ struct MemorySummary {
     std::size_t host_kv_page_group_bytes = 0;
     // Engaged only when the single host RAM budget mode is active.
     std::size_t host_cache_budget_bytes = 0;
+    CudaResidencySummary cuda_residency;
     // Host or disk routed experts: persistent device cache bytes, over every device. Native
     // Qwen delivery windows are counted separately in workspace.
     std::size_t expert_cache_bytes = 0;

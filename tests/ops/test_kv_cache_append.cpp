@@ -1,4 +1,6 @@
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/rope.h"
+#include "ops/kv_cache/re_rope.h"
 #include "ops/kv_cache_e8_root_host.h"
 #include "ops/kv_cache_lloyd4_oracle.h"
 #include "ops/op_tester.h"
@@ -72,15 +74,15 @@ TestCacheLayout test_cache_layout(KvCacheStorage storage) {
         return {{DType::FP8_E4M3FN, kFullHeadDim, DType::FP16, kFullFp8Groups},
                 {DType::U8, kFullNvfp4CodeBytes, DType::U8, kFullNvfp4Groups}};
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        // rk8v4's value plane packs two signed 4-bit codes per byte over a 32-value group, which
-        // this generic layout table does not model; full_append_case_rk8v4 covers it directly.
-        throw std::invalid_argument("test_cache_layout: rk8v4 uses full_append_case_rk8v4");
+        return {{DType::I8, kFullHeadDim, DType::FP16, kFullGroups},
+                {DType::U8, kFullHeadDim / 2, DType::FP16, kFullHeadDim / 32}};
     case KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        throw std::invalid_argument("test_cache_layout: rk4v4 uses full_append_case_rk4v4");
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
-        throw std::invalid_argument("test_cache_layout: rk4v4-e8 uses full_append_case_e8");
+        return {{DType::U8, kFullHeadDim / 2, DType::FP16, kFullGroups},
+                {DType::U8, kFullHeadDim / 2, DType::FP16, kFullHeadDim / 32}};
     case KvCacheStorage::RotatedE8RootKeyInt4Value:
-        throw std::invalid_argument("test_cache_layout: rk2v4-e8 uses full_append_case_e8_root");
+        return {{DType::U8, kFullHeadDim / 4, DType::FP16, kFullGroups},
+                {DType::U8, kFullHeadDim / 2, DType::FP16, kFullHeadDim / 32}};
     case KvCacheStorage::Bf16Packed:
         throw std::invalid_argument("test_cache_layout: bf16p is covered by test_kv_bf16p.cpp");
     case KvCacheStorage::Float16:
@@ -2133,6 +2135,294 @@ int native_half_append_case(int heads, int tokens) {
     return failures;
 }
 
+int compact_key_case(int heads, int begin, int count) {
+    const int first_page = begin / kPage;
+    const int logical_pages = (begin + count + kPage - 1) / kPage;
+    constexpr int physical_pages = 8;
+    constexpr auto code_sentinel = std::uint8_t{0x55};
+    constexpr auto scale_sentinel = std::uint16_t{0x4321};
+    std::vector<int> table(logical_pages, -1);
+    constexpr int physical_order[]{4, 0, 7};
+    for (int i = first_page; i < logical_pages; ++i) table[i] = physical_order[i - first_page];
+    std::vector<int> positions(count);
+    fill_iota_i32(positions, begin);
+    std::vector<float> source(std::size_t(count) * heads * kFullHeadDim);
+    fill_uniform(source, 4421 + begin + heads, -1.5F, 1.5F);
+    round_to_bf16(source);
+    auto dk = to_device_bf16(source);
+    auto dp = to_device(positions);
+    auto dt = to_device(table);
+
+    const auto rows = kPage * heads * physical_pages;
+    auto raw = to_device(std::vector<std::uint16_t>(rows * kFullHeadDim, 0));
+    auto codes = to_device(std::vector<std::uint8_t>(rows * kFullHeadDim, code_sentinel));
+    auto scales = to_device(std::vector<std::uint16_t>(rows, scale_sentinel));
+    Tensor key(dk.p, DType::BF16, {kFullHeadDim, heads, count});
+    const Tensor pos(dp.p, DType::I32, {count});
+    const Tensor page_table(dt.p, DType::I32, {logical_pages});
+    const Tensor raw_plane(raw.p, DType::BF16, {kFullHeadDim, kPage, heads, physical_pages});
+    const Tensor code_plane(codes.p, DType::FP8_E4M3FN, {kFullHeadDim, kPage, heads, physical_pages});
+    const Tensor scale_plane(scales.p, DType::FP16, {1, kPage, heads, physical_pages});
+    ops::write_raw_keys({&raw_plane, pos, page_table, nullptr, nullptr, count}, key, nullptr);
+    ops::materialize_compact_keys(raw_plane, code_plane, scale_plane,
+        KvCacheStorage::Fp8E4M3Row256, page_table, begin, count, nullptr);
+
+    // Independent coordinate, BF16 rounding, Hadamard and row FP8 encoding oracle.
+    auto expected_codes = std::vector<std::uint8_t>(rows * kFullHeadDim, code_sentinel);
+    auto expected_scales = std::vector<std::uint16_t>(rows, scale_sentinel);
+    auto expected_raw = std::vector<std::uint16_t>(rows * kFullHeadDim, 0);
+    for (int i = 0; i < count; ++i) {
+        const int slot = begin + i;
+        const int physical = table.at(slot / kPage);
+        for (int head = 0; head < heads; ++head) {
+            std::array<float, kFullHeadDim> values;
+            for (int dim = 0; dim < kFullHeadDim; ++dim) {
+                values[dim] = source[full_input_index(dim, head, i, heads)];
+                expected_raw[full_cache_index(kFullHeadDim, dim, head, slot, physical, heads)] =
+                    f32_to_bf16(values[dim]);
+            }
+            for (int dim = 0; dim < 32; ++dim) {
+                const double angle = slot * std::pow(1.0e7, -double(dim) / 32);
+                const double a = values[dim], b = values[dim + 32];
+                values[dim] = bf16_to_f32(f32_to_bf16(float(a * std::cos(angle) - b * std::sin(angle))));
+                values[dim + 32] = bf16_to_f32(f32_to_bf16(float(a * std::sin(angle) + b * std::cos(angle))));
+            }
+            normalized_hadamard_d256_host(values);
+            encode_full_fp8_row(values, expected_codes, head, slot, physical, heads, expected_scales);
+        }
+    }
+    // A second check locks the restoration to the live FP32-frequency math
+    // and the native represented FP8 byte stream, including rounding ties.
+    const auto actual_codes = from_device<std::uint8_t>(codes, expected_codes.size());
+    const auto actual_scales = from_device<std::uint16_t>(scales, expected_scales.size());
+    auto direct_k = to_device(std::vector<std::uint8_t>(expected_codes.size(), code_sentinel));
+    auto direct_s = to_device(std::vector<std::uint16_t>(expected_scales.size(), scale_sentinel));
+    auto direct_v = to_device(std::vector<std::uint8_t>(expected_codes.size(), code_sentinel));
+    auto direct_vs = to_device(std::vector<std::uint16_t>(expected_scales.size(), scale_sentinel));
+    auto values = to_device_bf16(source);
+    ops::rope(pos, 64, 1.0e7F, {}, key, nullptr);
+    ops::kv_cache_append(key, Tensor(values.p, DType::BF16, {kFullHeadDim, heads, count}), pos,
+        {Tensor(direct_k.p, DType::FP8_E4M3FN, {kFullHeadDim, kPage, heads, physical_pages}),
+         Tensor(direct_v.p, DType::FP8_E4M3FN, {kFullHeadDim, kPage, heads, physical_pages}),
+         Tensor(direct_s.p, DType::FP16, {1, kPage, heads, physical_pages}),
+         Tensor(direct_vs.p, DType::FP16, {1, kPage, heads, physical_pages}),
+         page_table, kFullHeadDim, heads, KvCacheStorage::Fp8E4M3Row256}, nullptr);
+    const auto label = "compact FP8 heads=" + std::to_string(heads) + " begin=" +
+        std::to_string(begin) + " count=" + std::to_string(count);
+    int failures = verify_exact((label + " raw").c_str(), from_device<std::uint16_t>(raw, expected_raw.size()), expected_raw) +
+        verify_exact((label + " native keys").c_str(), actual_codes, from_device<std::uint8_t>(direct_k, actual_codes.size())) +
+        verify_exact((label + " native scales").c_str(), actual_scales, from_device<std::uint16_t>(direct_s, actual_scales.size()));
+    // The independent FP64 result can land on the other side of a BF16 tie.
+    // Compare decoded values within the E4M3 spacing and the small rotary
+    // rounding allowance. Near zero a code-index difference is not meaningful.
+    for (std::size_t row = 0; row < expected_scales.size(); ++row) {
+        const bool touched = expected_scales[row] != scale_sentinel;
+        const int scale_distance = std::abs(int(expected_scales[row]) - int(actual_scales[row]));
+        if (scale_distance > (touched ? 2 : 0)) ++failures;
+        const float cpu_scale = f16_bits_to_f32(expected_scales[row]);
+        const float gpu_scale = f16_bits_to_f32(actual_scales[row]);
+        for (int dim = 0; dim < kFullHeadDim; ++dim) {
+            const auto idx = row * kFullHeadDim + dim;
+            const auto ref = expected_codes[idx], act = actual_codes[idx];
+            if (!touched) {
+                if (act != ref) ++failures;
+                continue;
+            }
+            const float want = (ref & 0x80 ? -cpu_scale : cpu_scale) * decode_e4m3fn_positive(ref & 0x7f);
+            const float got = (act & 0x80 ? -gpu_scale : gpu_scale) * decode_e4m3fn_positive(act & 0x7f);
+            const float tolerance = 0.125F * std::max(std::abs(want), std::abs(got)) +
+                0.003F * 448.0F * cpu_scale;
+            if (!(std::abs(want - got) <= tolerance)) ++failures;
+        }
+    }
+    if (failures) std::cerr << label << ": " << failures << " validation errors\n";
+    return failures;
+}
+
+int compact_plane_moves() {
+    constexpr int count = 19, width = 4;
+    std::vector<std::int32_t> pages(count);
+    std::vector<std::uint8_t> original(count * kPage * width);
+    for (int page = 0; page < count; ++page) pages[page] = page * 7 % count;
+    for (std::size_t i = 0; i < original.size(); ++i)
+        original[i] = static_cast<std::uint8_t>((i * 11 + i / 251) % 253);
+    const auto mapping = to_device(pages);
+    const Tensor table(mapping.p, DType::I32, {count});
+    int failures = 0;
+    for (const auto& [src, dst, length] : std::array<std::array<int, 3>, 7>{{
+             {1, 0, 18}, {0, 1, 18}, {5, 2, 11}, {2, 5, 11}, {1, 12, 4}, {5, 5, 3}, {2, 1, 0}}}) {
+        auto expected = original;
+        for (int i = 0; i < length; ++i)
+            std::copy_n(original.begin() + pages[src+i] * kPage * width, kPage * width,
+                        expected.begin() + pages[dst+i] * kPage * width);
+        const auto storage = to_device(original);
+        ops::move_compact_plane(Tensor(storage.p, DType::U8, {width, kPage, 1, count}),
+                                table, src, dst, length, nullptr);
+        failures += verify_exact("overlapping compact plane move", from_device<std::uint8_t>(storage, original.size()), expected);
+    }
+    return failures;
+}
+
+int compact_key_storage_case(KvCacheStorage storage, int heads) {
+    constexpr int begin = 61, old_begin = begin + 4 * kPage, count = 129;
+    constexpr int physical_pages = 7;
+    const std::vector<std::int32_t> pages{4, 1, 6};
+    auto old_pages = std::vector<std::int32_t>(4, -1);
+    old_pages.insert(old_pages.end(), pages.begin(), pages.end());
+    auto stored_pages = to_device(old_pages);
+    auto compact_pages = to_device(pages);
+    const Tensor old_table(stored_pages.p, DType::I32, {int(old_pages.size())});
+    const Tensor table(compact_pages.p, DType::I32, {int(pages.size())});
+    std::vector<std::int32_t> positions(count);
+    fill_iota_i32(positions, begin);
+    auto compact_pos = to_device(positions);
+    fill_iota_i32(positions, old_begin);
+    auto old_pos = to_device(positions);
+    const Tensor pos(compact_pos.p, DType::I32, {count});
+    const Tensor old(old_pos.p, DType::I32, {count});
+
+    const auto layout = test_cache_layout(storage);
+    const auto bytes = [&](int leading, DType dtype) {
+        return std::size_t(leading) * kPage * heads * physical_pages * dtype_size(dtype);
+    };
+    const auto make_plane = [&](GuardedDeviceBuffer& buffer, int leading, DType dtype) {
+        return leading ? Tensor(buffer.data(), dtype, {leading, kPage, heads, physical_pages})
+                       : Tensor{};
+    };
+    struct Planes {
+        GuardedDeviceBuffer k, v, k_scale, v_scale;
+    };
+    const auto allocate = [&] {
+        return Planes{
+            GuardedDeviceBuffer(bytes(layout.key.code_extent, layout.key.code_dtype)),
+            GuardedDeviceBuffer(bytes(layout.value.code_extent, layout.value.code_dtype)),
+            GuardedDeviceBuffer(bytes(layout.key.scale_extent, layout.key.scale_dtype)),
+            GuardedDeviceBuffer(bytes(layout.value.scale_extent, layout.value.scale_dtype)),
+        };
+    };
+    auto retained = allocate();
+    auto fresh = allocate();
+    const auto view = [&](Planes& p, const Tensor& mapping) {
+        return PagedKVLayerView{
+            .k_pages = make_plane(p.k, layout.key.code_extent, layout.key.code_dtype),
+            .v_pages = make_plane(p.v, layout.value.code_extent, layout.value.code_dtype),
+            .k_scale_pages = make_plane(p.k_scale, layout.key.scale_extent, layout.key.scale_dtype),
+            .v_scale_pages = make_plane(p.v_scale, layout.value.scale_extent, layout.value.scale_dtype),
+            .block_table = mapping, .head_dim = kFullHeadDim, .num_kv_heads = heads, .storage = storage,
+        };
+    };
+
+    std::vector<float> keys(std::size_t(heads) * count * kFullHeadDim);
+    std::vector<float> values(keys.size());
+    fill_uniform(keys, 19793 + heads, -1.5F, 1.5F);
+    fill_uniform(values, 15787 + heads, -1.0F, 1.0F);
+    auto original_k = to_device_bf16(keys);
+    auto new_k = to_device_bf16(keys);
+    auto original_v = to_device_bf16(values);
+    Tensor k_old(original_k.p, DType::BF16, {kFullHeadDim, heads, count});
+    Tensor k_new(new_k.p, DType::BF16, {kFullHeadDim, heads, count});
+    const Tensor v(original_v.p, DType::BF16, {kFullHeadDim, heads, count});
+    GuardedDeviceBuffer raw(bytes(kFullHeadDim, DType::BF16));
+    const auto raw_plane = make_plane(raw, kFullHeadDim, DType::BF16);
+    ops::write_raw_keys({&raw_plane, old, old_table, nullptr, nullptr, count}, k_old, nullptr);
+    ops::rope(old, 64, 1.0e7F, {}, k_old, nullptr);
+    ops::kv_cache_append(k_old, v, old, view(retained, old_table), nullptr);
+
+    const auto compact = view(retained, table);
+    ops::materialize_compact_keys(raw_plane, compact.k_pages, compact.k_scale_pages,
+                                  storage, table, begin, count, nullptr);
+    // The native append codec has independent reference tests. Requiring exact
+    // bytes here also covers partial pages, off-map canaries and a changed RoPE
+    // coordinate without altering the values retained on the original pages.
+    ops::rope(pos, 64, 1.0e7F, {}, k_new, nullptr);
+    ops::kv_cache_append(k_new, v, pos, view(fresh, table), nullptr);
+    cuda_check(cudaStreamSynchronize(nullptr), "compact KV format comparison");
+    const auto label = "compact storage=" + std::to_string(static_cast<int>(storage)) +
+                       " heads=" + std::to_string(heads);
+    const auto check_plane = [&](std::string_view name, const GuardedDeviceBuffer& actual,
+                                 const GuardedDeviceBuffer& expected) {
+        const auto plane_label = label + " " + std::string(name);
+        if (!actual.bytes()) return actual.verify_guards(plane_label);
+        return verify_exact(plane_label.c_str(),
+            from_device<std::uint8_t>(actual.data(), actual.bytes()),
+            from_device<std::uint8_t>(expected.data(), expected.bytes())) +
+            actual.verify_guards(plane_label);
+    };
+    int failures = check_plane("K", retained.k, fresh.k) +
+        check_plane("K scales", retained.k_scale, fresh.k_scale) +
+        check_plane("V", retained.v, fresh.v) +
+        check_plane("V scales", retained.v_scale, fresh.v_scale) + raw.verify_guards(label);
+    // A source timestamp is shared by all heads. Reorder physical pages and
+    // cross two partial-page edges; inactive positions and both V planes must
+    // survive. Replaying the same frame is byte-identical in every codec.
+    std::vector<std::int32_t> expected_frames(kPage*physical_pages,-1);
+    auto frame_data=to_device(expected_frames);
+    const Tensor frame(frame_data.p,DType::I32,{1,kPage,1,physical_pages});
+    // k_old is already rotated at "old". Native frame capture reads only positions.
+    ops::write_raw_keys({&frame,old,old_table,nullptr,nullptr,count},k_old,nullptr);
+    ops::kv_cache_append(k_old,v,old,view(retained,old_table),nullptr);
+    ops::materialize_compact_keys(frame,compact.k_pages,compact.k_scale_pages,storage,table,begin,count,nullptr);
+    for (int i=0;i<count;++i) expected_frames[pages[(begin+i)/kPage]*kPage+(begin+i)%kPage]=begin+i;
+    failures+=verify_exact("native key frames",from_device<std::int32_t>(frame.data,kPage*physical_pages),expected_frames);
+    const auto first_codes=from_device<std::uint8_t>(retained.k.data(),retained.k.bytes());
+    std::vector<std::uint8_t> first_scales;
+    if (retained.k_scale.bytes()) first_scales=from_device<std::uint8_t>(retained.k_scale.data(),retained.k_scale.bytes());
+    if (storage==KvCacheStorage::BFloat16) {
+        const auto native=from_device<std::uint16_t>(retained.k.data(),retained.k.bytes()/2);
+        const auto reference=from_device<std::uint16_t>(fresh.k.data(),fresh.k.bytes()/2);
+        for (int i=0;i<count;++i) for (int h=0;h<heads;++h) for (int d=0;d<256;++d) {
+            const auto pos=begin+i;
+            const auto index=((pages[pos/kPage]*heads+h)*kPage+pos%kPage)*256+d;
+            if (d>=64 ? native[index]!=reference[index] :
+                std::abs(bf16_to_f32(native[index])-bf16_to_f32(reference[index]))>.016f) ++failures;
+        }
+    }
+    ops::materialize_compact_keys(frame,compact.k_pages,compact.k_scale_pages,storage,table,begin,count,nullptr);
+    failures+=verify_exact("same-frame K",from_device<std::uint8_t>(retained.k.data(),retained.k.bytes()),first_codes);
+    if (retained.k_scale.bytes()) failures+=verify_exact("same-frame K scales",
+        from_device<std::uint8_t>(retained.k_scale.data(),retained.k_scale.bytes()),first_scales);
+    failures+=check_plane("native V",retained.v,fresh.v)+check_plane("native V scales",retained.v_scale,fresh.v_scale);
+    if (failures == 0) std::cout << label << " PASS\n";
+    return failures;
+}
+
+int compact_key_batched_capture(bool masked) {
+    constexpr int heads = 2, sequences = 3;
+    constexpr int pages_per_row = 2, physical_pages = pages_per_row * sequences;
+    const int width = masked ? 4 : 1;
+    const int tokens = sequences * width;
+    const std::vector<int> table{0, 3, 2, 5, 4, 1};
+    const std::vector<int> table_rows{2, 0, 1};
+    const std::vector<int> valid{3, 0, 4};
+    std::vector<int> positions(tokens);
+    for (int i = 0; i < tokens; ++i) positions[i] = 62 + i % width;
+    auto bits = patterned_bits(tokens * heads * kFullHeadDim, 9183U);
+    std::vector<std::uint16_t> expected(kPage * heads * physical_pages * kFullHeadDim);
+    auto dk = to_device(bits), dt = to_device(table), dp = to_device(positions);
+    auto dr = to_device(table_rows), dv = to_device(valid), raw = to_device(expected);
+    const Tensor raw_plane(raw.p, DType::BF16, {kFullHeadDim, kPage, heads, physical_pages});
+    const Tensor key(dk.p, DType::BF16, {kFullHeadDim, heads, tokens});
+    const Tensor pos(dp.p, DType::I32, {width, sequences});
+    const Tensor page_table(dt.p, DType::I32, {pages_per_row, sequences});
+    const Tensor rows(dr.p, DType::I32, {sequences});
+    const Tensor counts(dv.p, DType::I32, {sequences});
+    ops::write_raw_keys({&raw_plane, pos, page_table, &rows, masked ? &counts : nullptr, width}, key, nullptr);
+    for (int i = 0; i < tokens; ++i) {
+        const int lane = i / width;
+        if (masked && i % width >= valid[lane]) continue;
+        const int slot = positions[i];
+        const int physical = table[table_rows[lane] * pages_per_row + slot / kPage];
+        for (int head = 0; head < heads; ++head) {
+            for (int dim = 0; dim < kFullHeadDim; ++dim) {
+                expected[full_cache_index(kFullHeadDim, dim, head, slot, physical, heads)] =
+                    bits[full_input_index(dim, head, i, heads)];
+            }
+        }
+    }
+    return verify_exact(masked ? "compact FP8 masked rows" : "compact FP8 ordinary rows",
+                        from_device<std::uint16_t>(raw, expected.size()), expected);
+}
+
 int cyclic_variable_prefix_tests() {
     int failures = 0;
     CyclicPrefixFixture dflash2(2048);
@@ -2171,12 +2461,31 @@ int main(int argc, char** argv) {
 
     const bool nvfp4_only = argc == 2 && std::string_view(argv[1]) == "--nvfp4-only";
     const bool k8v4_only  = argc == 2 && std::string_view(argv[1]) == "--k8v4-only";
-    if (argc != 1 && !nvfp4_only && !k8v4_only) {
-        std::cerr << "usage: ninfer_kv_cache_append_test [--nvfp4-only|--k8v4-only]\n";
+    const bool compact_only = argc == 2 && std::string_view(argv[1]) == "--compact-rope-only";
+    if (argc != 1 && !nvfp4_only && !k8v4_only && !compact_only) {
+        std::cerr << "usage: ninfer_kv_cache_append_test [--nvfp4-only|--k8v4-only|--compact-rope-only]\n";
         return 2;
     }
 
     int failures = 0;
+    if (argc == 1 || compact_only) {
+        failures += compact_plane_moves();
+        failures += compact_key_case(4, 0, 1);
+        failures += compact_key_case(2, 63, 11);
+        failures += compact_key_case(4, 128, 65);
+        failures += compact_key_case(4, 16364, 65);
+        failures += compact_key_batched_capture(false);
+        failures += compact_key_batched_capture(true);
+        for (const auto storage : {
+                 KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                 KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
+                 KvCacheStorage::RotatedLloyd4KeyInt4Value, KvCacheStorage::RotatedInt4KeyInt4ValueE8,
+                 KvCacheStorage::RotatedE8RootKeyInt4Value, KvCacheStorage::Nvfp4Group16,
+                 KvCacheStorage::Fp8KeyNvfp4Value}) {
+            for (int heads : {2, 4}) failures += compact_key_storage_case(storage, heads);
+        }
+    }
+    if (compact_only) return failures == 0 ? 0 : 1;
     if (nvfp4_only || k8v4_only) {
         const KvCacheStorage storage =
             nvfp4_only ? KvCacheStorage::Nvfp4Group16 : KvCacheStorage::Fp8KeyNvfp4Value;

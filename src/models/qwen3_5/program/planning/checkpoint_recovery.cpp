@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/planning/pressure_planner.h"
+#include "runtime/contract/dflash_conditioning.h"
 
 #include <algorithm>
 #include <array>
@@ -765,6 +766,13 @@ void ProgramImpl::publish_checkpoint_drop(SequenceState& sequence,
         sequence.mtp_drafts_pending = false;
     } else if (is_masked_draft_backend(speculative_backend)) {
         sequence.dflash_context_frontier = retained->main_frontier;
+        const auto recent = static_cast<std::uint64_t>(kvmem_options.recent_blocks()) * 64ULL;
+        sequence.dflash_context_floor = kvmem_window_tokens && retained->main_frontier > recent
+            ? static_cast<std::uint32_t>(retained->main_frontier - recent) : 0U;
+        if (speculative_backend == SpeculativeBackend::DFlash2) {
+            runtime::clamp_dflash_context_floor(sequence.dflash_context_floor,
+                                                sequence.dflash_context_frontier);
+        }
     }
     if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
     refresh_state_views(sequence);

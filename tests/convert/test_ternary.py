@@ -21,24 +21,26 @@ from tools.convert.sources.gguf import (
 )
 
 
-def _pq2_0_file(tmp_path, rows: int, columns: int, seed: int):
+def _pq2_0_file(tmp_path, rows: int, columns: int, seed: int, type_id=TYPE_PQ2_0):
     generator = np.random.default_rng(seed)
     values = generator.integers(-1, 2, size=(rows, columns // 128, 128)).astype(np.int8)
     scales = generator.uniform(0.004, 0.03, size=(rows, columns // 128)).astype(
         np.float16
     )
-    blocks = encode_pq2_0(values, scales)
+    pack = encode_pq2_0 if type_id == TYPE_PQ2_0 else encode_ptq1_0
+    blocks = pack(values, scales)
     path = tmp_path / "sample.gguf"
     write_gguf(
         path,
         {"general.architecture": "qwen35"},
-        [("w", (rows, columns), TYPE_PQ2_0, blocks.tobytes())],
+        [("w", (rows, columns), type_id, blocks.tobytes())],
     )
     return path, values, scales
 
 
-def test_ternary_source_passes_codes_through_and_decodes_exact_values(tmp_path):
-    path, values, scales = _pq2_0_file(tmp_path, 12, 256, 3)
+@pytest.mark.parametrize("type_id", [TYPE_PQ2_0, TYPE_PTQ1_0])
+def test_ternary_source_passes_codes_through_and_decodes_exact_values(tmp_path, type_id):
+    path, values, scales = _pq2_0_file(tmp_path, 12, 256, 3, type_id)
     with GGUFFile(path) as gguf:
         source = ternary.ternary_source(gguf, "w", (12, 256), ternary.rows())
         words = source.read_encoded(2, 7)
@@ -70,6 +72,21 @@ def test_selected_rows_follow_the_row_map(tmp_path):
         assert torch.equal(
             source.read_encoded(1, 3).codes, torch.from_numpy(values[order[1:3]])
         )
+
+
+def test_native_ptq1_import_preserves_packed_bytes_and_selected_rows(tmp_path):
+    path, values, scales = _pq2_0_file(tmp_path, 12, 256, 41, TYPE_PTQ1_0)
+    order = np.array([11, 3, 8, 3], dtype=np.int64)
+    blocks = encode_ptq1_0(values, scales)[order]
+    with GGUFFile(path) as gguf:
+        source = ternary.ternary_source(gguf, "w", (4, 256), lambda b, e: order[b:e],
+                                        format=ternary.PTQ1)
+        words = source.read_encoded(0, 4)
+        assert words.packed and words.format == "ptq1_g128_fp16"
+        assert words.codes.numpy().tobytes() == blocks[:, :, :26].tobytes()
+        assert words.scales.numpy().tobytes() == blocks[:, :, 26:].tobytes()
+        expected = values[order].astype(np.float32) * scales[order, :, None].astype(np.float32)
+        assert torch.equal(source.rows(0, 4), torch.from_numpy(expected.reshape(4, 256)))
 
 
 def test_grouped_value_heads_pair_with_their_key_head():

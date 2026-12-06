@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
+import struct
+import sys
+
 import numpy as np
 import pytest
 import torch
@@ -7,8 +11,9 @@ import torch
 from tools.artifact.formats import GGUF_FORMATS, GGUF_FORMATS_BY_TYPE
 from tools.artifact.layouts import encoded_size, gguf_blocks_geometry
 from tools.convert import gguf_blocks
-from tools.convert.sources.gguf import GGUFFile, write_gguf
+from tools.convert.sources.gguf import TYPE_BF16, GGUFFile, write_gguf
 
+GEOM27 = gguf_blocks.DenseGeometry(5120, 17408, 248320, 64, 24, 4, 256, 16, 48, 128, 4, False)
 TYPE_Q8_0 = 8
 
 # ggml-common.h: block values and bytes of every type the importer keeps.
@@ -57,6 +62,34 @@ def _q8_0_values(blocks: np.ndarray) -> np.ndarray:
     scales = blocks[..., :2].copy().view(np.float16).astype(np.float32)
     codes = blocks[..., 2:].copy().view(np.int8).astype(np.float32)
     return (codes * scales).reshape(blocks.shape[0], -1)
+def _small_block_file(tmp_path, type_id: int, rows: int = 4):
+    elements, size = GGML_BLOCKS[type_id]
+    columns = 128
+    bits, zero = {42: (2, 1), 2: (4, 8), 6: (5, 16)}[type_id]
+    blocks = np.empty((rows, columns // elements, size), dtype=np.uint8)
+    expected = np.empty((rows, columns), dtype=np.float32)
+    for row in range(rows):
+        for block in range(columns // elements):
+            scale = (0.5, -0.25, 0.0, 2**-24)[(row + block) % 4]
+            codes = [(5 * i + 7 * (i // 16) + row * 3 + block * 7) % (1 << bits)
+                     for i in range(elements)]
+            if type_id == 42:
+                packed = bytes(sum(codes[i + j] << (2 * j) for j in range(4))
+                               for i in range(0, elements, 4))
+            else:
+                packed = bytes((codes[i] & 15) | ((codes[i + 16] & 15) << 4)
+                               for i in range(16))
+                if type_id == 6:
+                    high = sum(((code >> 4) & 1) << i for i, code in enumerate(codes))
+                    packed = high.to_bytes(4, "little") + packed
+            blocks[row, block] = np.frombuffer(struct.pack("<e", scale) + packed, dtype=np.uint8)
+            expected[row, block * elements : (block + 1) * elements] = [
+                (code - zero) * scale for code in codes
+            ]
+    path = tmp_path / f"blocks-{type_id}.gguf"
+    write_gguf(path, {"general.architecture": "qwen35"},
+               [("w", (rows, columns), type_id, blocks.tobytes())])
+    return path, blocks.reshape(rows, -1), expected
 
 
 def test_formats_are_ggml_blocks():
@@ -84,6 +117,34 @@ def test_rows_are_copied_byte_for_byte_through_the_row_map(tmp_path):
         )
 
 
+@pytest.mark.parametrize("type_id", (42, 2, 6), ids=("q2_0", "q4_0", "q5_0"))
+def test_small_blocks_preserve_rows_and_values(tmp_path, monkeypatch, type_id):
+    if type_id == 42:
+        # Q2_0 must decode even when gguf-py is absent or lacks this implementation.
+        monkeypatch.setitem(sys.modules, "gguf", None)
+    else:
+        pytest.importorskip("gguf")
+    path, blocks, values = _small_block_file(tmp_path, type_id)
+    order = np.array([3, 0, 2, 0], dtype=np.int64)
+    with GGUFFile(path) as gguf:
+        source = gguf_blocks.block_source(gguf, "w", (4, 128), lambda b, e: order[b:e])
+        encoded = source.read_encoded(1, 4)
+        assert encoded.format == GGUF_FORMATS_BY_TYPE[type_id].name
+        assert torch.equal(encoded.codes, torch.from_numpy(blocks[order[1:4]]))
+        assert torch.equal(source.rows(1, 4), torch.from_numpy(values[order[1:4]]))
+        with pytest.raises(ValueError, match="row range"):
+            gguf.read_blocks("w", 0, 5)
+
+
+def test_q2_0_gates_decode_before_grouped_bf16_cast(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gguf", None)
+    path, _, values = _small_block_file(tmp_path, 42, rows=48)
+    grouped = values.reshape(3, 16, 128).transpose(1, 0, 2).reshape(48, 128)
+    with GGUFFile(path) as gguf:
+        source = gguf_blocks.gdn_control_source(gguf, "w", GEOM27)
+        assert torch.equal(source.rows(0, 48), torch.from_numpy(grouped.copy()).to(torch.bfloat16))
+
+
 def test_row_values_are_ggml_dequantization(tmp_path):
     path, blocks = _q8_0_file(tmp_path, 6, 64, 2)
     with GGUFFile(path) as gguf:
@@ -92,7 +153,7 @@ def test_row_values_are_ggml_dequantization(tmp_path):
 
 
 def test_output_projection_columns_read_the_grouped_value_heads():
-    columns = gguf_blocks.tiled_input_columns()
+    columns = gguf_blocks.tiled_input_columns(GEOM27)
     assert sorted(columns.tolist()) == list(range(6144))
     for tiled_head in (0, 1, 15, 16, 31, 47):
         key_head, repeat = tiled_head % 16, tiled_head // 16
@@ -102,10 +163,10 @@ def test_output_projection_columns_read_the_grouped_value_heads():
 def test_q8_0_gdn_controls_round_to_bf16_in_grouped_head_order(tmp_path):
     # Underdog-Saluki-style exports store ssm_alpha/ssm_beta as Q8_0 blocks: their values reach the
     # Engine's BF16 operand, the exporter's tiled value heads back in the grouped order.
-    heads = gguf_blocks.GDN_VALUE_HEADS
+    heads = GEOM27.value_heads
     path, blocks = _q8_0_file(tmp_path, heads, 64, 5, "blk.0.ssm_alpha.weight")
     with GGUFFile(path) as gguf:
-        values = gguf_blocks.gdn_control_source(gguf, "blk.0.ssm_alpha.weight").rows(0, heads)
+        values = gguf_blocks.gdn_control_source(gguf, "blk.0.ssm_alpha.weight", GEOM27).rows(0, heads)
     tiled = _q8_0_values(blocks)
     # Grouped head k * 3 + r is the exporter's tiled head r * 16 + k.
     grouped = [r * 16 + k for k in range(16) for r in range(3)]
@@ -124,9 +185,9 @@ def _ssm_out(gguf, rows: int):
     return gguf_blocks.block_source(
         gguf,
         SSM_OUT,
-        (rows, gguf_blocks.GDN_VALUE_DIM),
+        (rows, GEOM27.value_dim),
         lambda b, e: np.arange(b, e),
-        gguf_blocks.tiled_input_columns(),
+        gguf_blocks.tiled_input_columns(GEOM27),
     )
 
 
@@ -172,10 +233,10 @@ def test_requantised_ssm_out_reads_the_grouped_activation_without_a_gather(tmp_p
     from tools.convert.methods import cast_direct, grouped_absmax
 
     rows = 8
-    path, blocks = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 6, SSM_OUT)
+    path, blocks = _q8_0_file(tmp_path, rows, GEOM27.value_dim, 6, SSM_OUT)
     tiled = _q8_0_values(blocks).astype(np.float64)
-    x = np.random.default_rng(7).standard_normal(gguf_blocks.GDN_VALUE_DIM)
-    reference = tiled @ x[gguf_blocks.tiled_input_columns()]
+    x = np.random.default_rng(7).standard_normal(GEOM27.value_dim)
+    reference = tiled @ x[gguf_blocks.tiled_input_columns(GEOM27)]
     for format, method in (("fp32", cast_direct), ("q8_g32_fp16", grouped_absmax)):
         with GGUFFile(path) as gguf:
             source = _ssm_out(gguf, rows)
@@ -187,7 +248,7 @@ def test_requantised_ssm_out_reads_the_grouped_activation_without_a_gather(tmp_p
         product = native.astype(np.float64) @ x
         if format == "fp32":
             # The exact values, each stored column moved to the grouped element it multiplies.
-            assert np.array_equal(native[:, gguf_blocks.tiled_input_columns()], tiled)
+            assert np.array_equal(native[:, gguf_blocks.tiled_input_columns(GEOM27)], tiled)
             assert np.allclose(product, reference, rtol=1e-12, atol=1e-12)
         else:
             # Q8 rounding only; the stored column order would miss by the size of the product.
@@ -198,7 +259,7 @@ def test_imported_ssm_out_keeps_its_blocks_and_carries_the_gather(tmp_path):
     from tools.convert.methods import import_encoded
 
     rows = 4
-    path, blocks = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 8, SSM_OUT)
+    path, blocks = _q8_0_file(tmp_path, rows, GEOM27.value_dim, 8, SSM_OUT)
     with GGUFFile(path) as gguf:
         source = _ssm_out(gguf, rows)
         with _convert(tmp_path, source, lambda recipe: recipe.assign(
@@ -207,7 +268,7 @@ def test_imported_ssm_out_keeps_its_blocks_and_carries_the_gather(tmp_path):
             stored, raw = _matrix(artifact, OUTPUT)
             gather = _gather(artifact, OUTPUT)
     assert stored == "gguf_q8_0" and raw == blocks.tobytes()
-    assert np.array_equal(gather, gguf_blocks.tiled_input_columns())
+    assert np.array_equal(gather, gguf_blocks.tiled_input_columns(GEOM27))
 
 
 def test_a_parameter_sharing_gathered_rows_reads_through_their_gather(tmp_path):
@@ -218,7 +279,7 @@ def test_a_parameter_sharing_gathered_rows_reads_through_their_gather(tmp_path):
     from tools.convert.recipe import Recipe
 
     rows = 4
-    path, _ = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 9, SSM_OUT)
+    path, _ = _q8_0_file(tmp_path, rows, GEOM27.value_dim, 9, SSM_OUT)
     shared = "text/layers/1/gdn/output"
     with GGUFFile(path) as gguf:
         source = _ssm_out(gguf, rows)
@@ -230,7 +291,7 @@ def test_a_parameter_sharing_gathered_rows_reads_through_their_gather(tmp_path):
         recipe.share(shared, OUTPUT)
         convert(model, recipe, tmp_path / "shared.ninfer", device="cpu")
     with Artifact(tmp_path / "shared.ninfer") as artifact:
-        assert np.array_equal(_gather(artifact, shared), gguf_blocks.tiled_input_columns())
+        assert np.array_equal(_gather(artifact, shared), gguf_blocks.tiled_input_columns(GEOM27))
 
 
 def test_a_gather_on_any_other_format_is_refused(tmp_path):
@@ -239,11 +300,11 @@ def test_a_gather_on_any_other_format_is_refused(tmp_path):
     from tools.convert.recipe import Recipe
 
     rows = 4
-    path, _ = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 10, SSM_OUT)
+    path, _ = _q8_0_file(tmp_path, rows, GEOM27.value_dim, 10, SSM_OUT)
     columns = AuxiliaryValue(
         "int32",
-        (gguf_blocks.GDN_VALUE_DIM,),
-        gguf_blocks.tiled_input_columns().astype("<i4").tobytes(),
+        (GEOM27.value_dim,),
+        gguf_blocks.tiled_input_columns(GEOM27).astype("<i4").tobytes(),
     )
     with GGUFFile(path) as gguf:
         source = _ssm_out(gguf, rows)
@@ -274,7 +335,7 @@ def test_ssm_out_values_and_imatrix_importance_name_the_same_grouped_column(tmp_
     pytest.importorskip("gguf")
     from tests.convert.test_grouped_search import _write_imatrix
 
-    k = gguf_blocks.GDN_VALUE_DIM
+    k = GEOM27.value_dim
     stored = np.arange(k)
     blocks = np.zeros((2, k // 32, 34), dtype=np.uint8)
     blocks[:, :, :2] = np.float16(1.0).reshape(1).view(np.uint8)
@@ -302,30 +363,30 @@ def _header(head_type: int, vocabulary: int = gguf_blocks.VOCABULARY):
     from tools.convert.sources.gguf import TYPE_IDS, TensorInfo
 
     tensors, offset = {}, 0
-    for name, (shape, kind) in gguf_blocks.expected_tensors(False, vocabulary).items():
+    for name, (shape, kind) in gguf_blocks.expected_tensors(False, replace(GEOM27, vocabulary=vocabulary)).items():
         kinds = (kind,) if isinstance(kind, str) else kind
         type_id = (head_type if name == "output.weight"
                    else TYPE_Q8_0 if "blocks" in kinds else TYPE_IDS[kinds[0]])
         tensors[name] = TensorInfo(name, shape, type_id, offset)
         offset += tensors[name].nbytes
-    kv = gguf_blocks.EXPECTED_HEADER | {"qwen35.block_count": gguf_blocks.LAYERS}
+    kv = GEOM27.expected_header() | {"qwen35.block_count": GEOM27.layers}
     return SimpleNamespace(path="header.gguf", kv=kv, tensors=tensors, data_bytes_available=offset)
 
 
 def test_the_output_head_may_be_stored_blocks_or_bf16_words():
     from tools.convert.sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32
 
-    gguf_blocks.validate(_header(TYPE_Q8_0))
-    gguf_blocks.validate(_header(TYPE_BF16))
+    gguf_blocks.validate(_header(TYPE_Q8_0), GEOM27)
+    gguf_blocks.validate(_header(TYPE_BF16), GEOM27)
     for refused in (TYPE_F16, TYPE_F32):
         with pytest.raises(ValueError, match=r"output.weight is F(16|32) \(ggml type [01]\), "
                                              r"expected a block type of .* or BF16$"):
-            gguf_blocks.validate(_header(refused))
+            gguf_blocks.validate(_header(refused), GEOM27)
     table = _header(TYPE_BF16)
     info = table.tensors["token_embd.weight"]
     table.tensors["token_embd.weight"] = type(info)(info.name, info.shape, TYPE_BF16, info.offset)
     with pytest.raises(ValueError, match="token_embd.weight is BF16"):
-        gguf_blocks.validate(table)
+        gguf_blocks.validate(table, GEOM27)
 
 
 def test_a_condensed_token_table_is_read_at_its_own_rows():
@@ -537,3 +598,29 @@ def test_rotated_prismml_gguf_is_refused(tmp_path):
     with GGUFFile(path) as gguf:
         with pytest.raises(ValueError, match="bonsai2_27b_ternary"):
             gguf_blocks.validate(gguf)
+
+
+def test_quantized_gates_decode_before_grouped_bf16_cast(tmp_path):
+    pytest.importorskip("gguf")
+    path, blocks = _q8_0_file(tmp_path, 48, 64, 3)
+    scales = blocks[:, :, :2].copy().view(np.float16).astype(np.float32)
+    codes = blocks[:, :, 2:].view(np.int8).astype(np.float32)
+    tiled = (codes * scales).reshape(48, 64)
+    # GGUF tiles by repeat then key; execution groups the three repeats of each key.
+    grouped = tiled.reshape(3, 16, 64).transpose(1, 0, 2).reshape(48, 64)
+    with GGUFFile(path) as gguf:
+        source = gguf_blocks.gdn_control_source(gguf, "w", GEOM27)
+        assert source.shape == (48, 64)
+        assert torch.equal(source.rows(0, 48), torch.from_numpy(grouped.copy()).to(torch.bfloat16))
+
+
+def test_bf16_gates_preserve_words_through_grouping(tmp_path):
+    words = np.arange(48 * 64, dtype=np.uint16).reshape(48, 64) + 0x3800
+    path = tmp_path / "gates.gguf"
+    write_gguf(path, {"general.architecture": "qwen35"},
+               [("w", (48, 64), TYPE_BF16, words.tobytes())])
+    expected = words.reshape(3, 16, 64).transpose(1, 0, 2).reshape(48, 64)
+    with GGUFFile(path) as gguf:
+        source = gguf_blocks.gdn_control_source(gguf, "w", GEOM27)
+        actual = source.rows(0, 48).view(torch.int16).numpy().view(np.uint16)
+        assert np.array_equal(actual, expected)

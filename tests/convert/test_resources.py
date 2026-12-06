@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tools.convert.resources import STD_QWEN_SPLIT_PATTERN, load_resources, token_domain
+from tools.convert.resources import QWEN2_SPLIT_PATTERN, STD_QWEN_SPLIT_PATTERN, load_resources, token_domain
 
 
 def _write_text_resources(tmp_path, tokenizer, config):
@@ -87,7 +87,7 @@ def test_missing_added_tokens_decoder_is_built_from_added_tokens(tmp_path):
     assert (count, special) == (3, (2,))
 
 
-def test_drifted_split_pattern_is_normalized_to_standard(tmp_path):
+def test_qwen2_regex_spelling_preserves_combining_mark_boundaries(tmp_path):
     drifted = (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}]+"
         r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -112,7 +112,7 @@ def test_drifted_split_pattern_is_normalized_to_standard(tmp_path):
     stored = json.loads(payloads[references["text"]["tokenizer.json"]])
     assert (
         stored["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"]
-        == STD_QWEN_SPLIT_PATTERN
+        == QWEN2_SPLIT_PATTERN
     )
 
 

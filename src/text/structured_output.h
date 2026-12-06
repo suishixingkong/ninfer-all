@@ -53,6 +53,8 @@ public:
     // False for a state that only bans words: the output is otherwise free.
     [[nodiscard]] bool has_grammar() const noexcept;
     void accept(std::span<const TokenId> tokens);
+    // Keeps this token out of every reachable column of the request.
+    void suppress_token(TokenId token);
     // The tokens accepted so far: the generated position of the next column.
     [[nodiscard]] std::uint64_t accepted_tokens() const noexcept;
     // Whether the masks keep out every token that would complete a banned word.
@@ -80,6 +82,10 @@ public:
     // (free text with a model's tool calls), after the reasoning close when the envelope has one.
     std::shared_ptr<GrammarState> compile_format(const std::string& format,
                                                  const StructuredOutputEnvelope& envelope = {});
+    std::shared_ptr<GrammarState> compile_model(const std::string& grammar_source,
+                                               const StructuredOutputOptions& body,
+                                               const std::string& reasoning_close,
+                                               const std::string& continuation = {});
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

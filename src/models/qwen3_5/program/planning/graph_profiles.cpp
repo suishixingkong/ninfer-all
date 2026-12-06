@@ -1,7 +1,9 @@
+#include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/load_options.h"
 #include "ninfer/ops/softmax_attention.h"
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -64,9 +66,9 @@ bool verify_uses_chunked_small_t(std::uint32_t draft_window, std::uint32_t batch
 // `target`, as the op resolves it. Only a copy round runs past 16 columns, and it asks for the
 // wide verify route.
 int route_family(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
-                 std::uint32_t columns, std::uint32_t target) {
+                 std::uint32_t columns, std::uint32_t target,std::uint32_t batch=1) {
     return ops::causal_softmax_attention_route_family(
-        attention, storage, {1U, std::max(target, 1U), false, columns > 16U}, 1,
+        attention, storage, {1U, std::max(target, 1U), false, columns > 16U}, static_cast<std::int32_t>(batch),
         static_cast<std::int32_t>(columns));
 }
 
@@ -79,12 +81,12 @@ int verify_route_family(ops::AttentionHeadGeometry attention, KvCacheStorage sto
 // eight columns the chunked route's chunk width depends on the envelope (INT8 at 9 or 10 columns
 // over more than 4096 keys), so the family alone does not fix the nodes.
 int launch_shape(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
-                 std::uint32_t columns, std::uint32_t target) {
+                 std::uint32_t columns, std::uint32_t target,std::uint32_t batch=1) {
     const ops::CausalAttentionExecutionEnvelope envelope{1U, std::max(target, 1U), false,
                                                          columns > 16U};
     const int launches = ops::causal_softmax_attention_small_t_launches(
-        attention, storage, envelope, 1, static_cast<std::int32_t>(columns));
-    return route_family(attention, storage, columns, target) * 256 + launches;
+        attention, storage, envelope, static_cast<std::int32_t>(batch), static_cast<std::int32_t>(columns));
+    return route_family(attention, storage, columns, target,batch) * 256 + launches;
 }
 
 // Largest target that still takes the route of the smallest one, or zero when the route does
@@ -189,6 +191,93 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
         if (found == signatures.end()) { signatures.push_back(std::move(signature)); }
     }
     return profiles;
+}
+
+std::vector<ops::AttentionHeadGeometry>
+layerwise_graph_target_geometries(const execution::Parameters& parameters) {
+    const auto& config=parameters.model.config().text;
+    if (!config.attention) throw std::logic_error("graph target has no native attention geometry");
+    std::vector<ops::AttentionHeadGeometry> result;
+    const auto add=[&](const TextConfig& c) {
+        const auto& a=*c.attention;
+        result.push_back({static_cast<std::int32_t>(a.head_dim),static_cast<std::int32_t>(a.num_attention_heads),
+            static_cast<std::int32_t>(a.num_key_value_heads)});
+    };
+    if (!parameters.text.tensor_parallel()) add(config);
+    else for (const auto& share:parameters.text.tensor_shares) {
+        if (share.kv_head_end>share.kv_head_begin) add(qwen3_5::tensor_parallel_share(config,share));
+    }
+    if (result.empty()) throw std::logic_error("graph target omitted every native attention rank");
+    return result;
+}
+std::vector<GraphExecutionProfile> layerwise_ordinary_graph_profiles(std::uint32_t capacity,
+    std::uint32_t batch,std::span<const ops::AttentionHeadGeometry> targets,KvCacheStorage storage) {
+    if (!capacity || capacity>ops::kCausalAttentionMaximumVisibleKeys || !batch || batch>kMaximumConcurrency || targets.empty())
+        throw std::invalid_argument("layerwise ordinary graph geometry is incomplete");
+    std::vector<GraphExecutionProfile> result;std::vector<std::vector<int>> classes;
+    std::vector<int> current,previous;current.reserve(targets.size());previous.reserve(targets.size());
+    const auto signature=[&](std::uint32_t frontier) {
+        current.clear();for (const auto a:targets) current.push_back(launch_shape(a,storage,1,frontier+1,batch));
+    };
+    const auto emit=[&](std::uint32_t begin,std::uint32_t end) {
+        const auto found=std::find(classes.begin(),classes.end(),previous);
+        const auto topology=static_cast<std::uint32_t>(found-classes.begin());
+        if (found==classes.end()) classes.push_back(previous);result.push_back({begin,end,topology});
+    };
+    constexpr std::array preferred_ends{127U,511U,2047U,4095U,8197U,16389U,32767U};
+    std::uint32_t begin=0;signature(0);previous=current;
+    for (std::uint32_t frontier=1;frontier<capacity;++frontier) {
+        signature(frontier);
+        const bool preferred=std::binary_search(preferred_ends.begin(),preferred_ends.end(),frontier-1);
+        if (current!=previous || preferred) {emit(begin,frontier-1);begin=frontier;previous=current;}
+    }
+    emit(begin,capacity-1);return result;
+}
+std::vector<GraphExecutionProfile> layerwise_mtp_graph_profiles(MtpGraphCapacities cap,
+    std::uint32_t verify,std::uint32_t drafts,std::span<const ops::AttentionHeadGeometry> targets,
+    ops::AttentionHeadGeometry own,KvCacheStorage storage,std::uint32_t batch) {
+    if (!cap.main || cap.own<cap.main || cap.own>ops::kCausalAttentionMaximumVisibleKeys ||
+        !verify || verify>63 || !drafts || drafts>15 || targets.empty() || !batch || batch>kMaximumConcurrency)
+        throw std::invalid_argument("layerwise MTP graph geometry is incomplete");
+    const auto visible=[](std::uint64_t n,std::uint32_t capacity) {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(n,capacity));
+    };
+    // Ask the actual Native Op for each legal compact frontier. This avoids
+    // assuming B1 cutoffs or a single monotone route transition for B>1/TP.
+    // Only the current/signature-class vectors live; no C-sized table exists.
+    std::vector<GraphExecutionProfile> result;
+    std::vector<std::vector<int>> classes;
+    std::vector<int> current,previous;
+    current.reserve(targets.size()+drafts+1U);previous.reserve(targets.size()+drafts+1U);
+    const auto signature=[&](std::uint32_t frontier) {
+        current.clear();
+        for (const auto a:targets) current.push_back(launch_shape(a,storage,verify+1,
+            visible(std::uint64_t(frontier)+verify+1,cap.main),batch));
+        current.push_back(launch_shape(own,storage,verify+1,
+            visible(std::uint64_t(frontier)+verify+1,cap.own),batch));
+        for (std::uint32_t step=0;step+1<drafts;++step) current.push_back(launch_shape(own,storage,1,
+            visible(std::uint64_t(frontier)+verify+step+2,cap.own),batch));
+    };
+    const auto emit=[&](std::uint32_t begin,std::uint32_t end) {
+        const auto found=std::find(classes.begin(),classes.end(),previous);
+        const auto topology=static_cast<std::uint32_t>(found-classes.begin());
+        if (found==classes.end()) classes.push_back(previous);
+        result.push_back({begin,end,topology});
+    };
+    std::vector<std::uint32_t> preferred_ends;
+    for (const std::uint32_t end:{128U,160U,256U,512U,1029U,2048U,2054U,4096U,8198U,16390U,32768U}) {
+        if (end>=verify+1U) preferred_ends.push_back(end-verify-1U);
+        for (std::uint32_t step=0;step+1U<drafts;++step)
+            if (end>=verify+step+2U) preferred_ends.push_back(end-verify-step-2U);
+    }
+    std::sort(preferred_ends.begin(),preferred_ends.end());
+    std::uint32_t begin=0;signature(0);previous=current;
+    for (std::uint32_t frontier=1;frontier<cap.main;++frontier) {
+        signature(frontier);
+        if (current!=previous || std::binary_search(preferred_ends.begin(),preferred_ends.end(),frontier-1)) {
+            emit(begin,frontier-1);begin=frontier;previous=current;}
+    }
+    emit(begin,cap.main-1);return result;
 }
 
 std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend backend,

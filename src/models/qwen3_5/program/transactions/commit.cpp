@@ -1,5 +1,6 @@
 #include "core/device_wait.h"
 #include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/program/storage/checkpoint_recompute_policy.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/planning/rebuild_work.h"
@@ -51,7 +52,11 @@ PendingBatch ProgramImpl::wrap_pending(std::span<const std::uint32_t> lanes,
 PrefillProgress ProgramImpl::wrap_prefill(std::uint32_t lane, runtime::PrefillStepResult step) {
     PrefillProgress out;
     out.summary                 = step.summary;
+    out.actual_reused_prompt_tokens = step.actual_reused_prompt_tokens;
+    if (!out.actual_reused_prompt_tokens && requests[lane].prefill)
+        out.actual_reused_prompt_tokens = requests[lane].prefill->actual_reused_prompt_tokens;
     out.processed_prompt_tokens = step.processed_prompt_tokens;
+    out.waiting_for_storage = requests[lane].prefill && requests[lane].prefill->waiting_for_storage;
     out.complete                = step.complete;
     out.timing                  = step.timing;
     if (step.complete) {
@@ -279,6 +284,12 @@ void ProgramImpl::commit_generated_prefix_identity(
                                               prefix_execution_split_after);
     sequence.prefix_digests.append_generated(accepted_tokens, sequence.rope_delta,
                                              prefix_execution_split_after);
+    if (kvmem_window_tokens && prefix_execution_split_after) {
+        const auto frontier = base_ledger_frontier + *prefix_execution_split_after;
+        if (!sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::Reconstruction).data ||
+            sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::Reconstruction).data->prefix.size() != frontier)
+            sequence.window.reconstruction_frontier = frontier;
+    }
     if (sequence.prefix_identity.size() != sequence.ledger.size() ||
         sequence.prefix_digests.size() != sequence.ledger.size()) {
         throw std::logic_error("committed generated-prefix identity changed the ledger shape");
@@ -384,13 +395,17 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                 timing.resume_submit();
             }
 
-            ensure_sequence_kv_mapped(sequence, end, backend_kv_cache() ? end : 0U);
+            if (!kvmem_window_tokens) ensure_sequence_kv_mapped(sequence, end, backend_kv_cache() ? end : 0U);
             // Forced tokens run through Prefill, which reads the shared step table-row scalars.
             bind_sequence_kv(sequence);
 
             sequence.ledger.insert(sequence.ledger.end(), forced.begin(), forced.end());
             if (sequence.ledger.size() != static_cast<std::size_t>(end) + 1U) {
                 throw std::logic_error("forced-token continuation ledger has an invalid shape");
+            }
+            if (kvmem_window_tokens) {
+                commit_generated_prefix_identity(sequence, base_ledger_frontier, forced,
+                                                 prefix_execution_splits[row]);
             }
 
             if (is_masked_draft_backend(speculative_backend)) {
@@ -402,7 +417,22 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
 
             std::uint32_t cursor = base;
             while (cursor < end) {
-                const std::uint32_t count           = std::min(prefill_chunk, end - cursor);
+                std::uint32_t count = std::min(prefill_chunk, end - cursor);
+                const auto reconstruction = sequence.window.reconstruction_frontier;
+                if (kvmem_window_tokens && reconstruction > cursor && reconstruction < cursor + count)
+                    count = reconstruction - cursor;
+                auto* layerwise=sequence.window.layerwise_request.get();
+                if (layerwise) {
+                    count=layerwise->admit_output(count);
+                    if (!count) throw std::logic_error("forced control has no literal Output credit");
+                    layerwise->prepare_output_control(count);
+                    // The previous sampled anchor is consumed first; the last
+                    // newly forced token remains unconsumed at this frontier.
+                    layerwise->prepare_output(cursor,std::span<const TokenId>(sequence.ledger.data()+cursor,count));
+                    prepare_memory_statistics(sequence,sequence.window.query_begin,sequence.window.query_end,
+                        sequence.window.output_begin);
+                } else if (kvmem_window_tokens) prepare_window(sequence,cursor,cursor+count,false,false,
+                    kvmem::SelectionReason::DecodePressure);
                 const StateImageSelectors selectors = state_selectors(sequence);
                 execution::PrefillContext schedule_state{
                     {device, parameters, work, state_images->linear(0),
@@ -422,6 +452,8 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     0,
                     sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend)
                                          : 0};
+                schedule_state.cache_position_shift = sequence.window.removed_tokens;
+                schedule_state.execution.memory_statistics = memory_statistics ? &*memory_statistics : nullptr;
                 mark_workspace_usage(speculative_backend == SpeculativeBackend::Mtp
                                          ? workspace_plan.mtp_prefill
                                          : workspace_plan.text_prefill);
@@ -429,11 +461,13 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     mark_workspace_usage(workspace_plan.dflash_context);
                 }
                 const execution::PrefillChunkResult result = execution::prefill_text_chunk(
-                    schedule_state, sequence.ledger, count, std::nullopt, false);
+                    schedule_state, sequence.ledger, count, std::nullopt, false,
+                    layerwise?&layerwise->boundary():nullptr);
                 if (result.finalized || result.processed_tokens == 0 ||
                     result.processed_tokens > count) {
                     throw std::logic_error("forced-token prefill made invalid progress");
                 }
+                commit_memory_statistics(sequence, cursor, cursor + result.processed_tokens);
                 cursor += result.processed_tokens;
                 sequence.text_kv_valid = cursor;
                 if (speculative_backend == SpeculativeBackend::Mtp) {
@@ -442,10 +476,14 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     sequence.dflash_context_frontier = cursor;
                 }
                 commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+                if (layerwise) layerwise->accept_output(sequence.window.stamp,result.processed_tokens);
                 settle_state_fork(sequence);
                 copy_tail(sequence,
                           prefill_hidden.slice(
                               1, static_cast<std::int32_t>(result.processed_tokens) - 1, 1));
+                if (kvmem_window_tokens && request.allow_memory_reuse && reconstruction == cursor) {
+                    capture_memory_rewrite(sequence, KvmemCheckpointKind::Reconstruction);
+                }
             }
             timing.begin_wait();
             device.synchronize();
@@ -460,6 +498,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
             sequence.mtp_draft_count    = 0;
             sequence.mtp_drafts_pending = false;
             sequence.tail_hidden_valid  = true;
+            capture_memory_reconstruction_if_ready(sequence);
             if (sequence.ledger.size() != sequence.ledger_frontier ||
                 sequence.prefix_identity.size() != sequence.ledger_frontier ||
                 sequence.prefix_digests.size() != sequence.ledger_frontier ||
@@ -611,6 +650,28 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending,
 
             if (pending_kinds[row] != PendingKind::Begin || decisions[row].cancelled) { continue; }
             RequestControl& request = requests[lanes[row]];
+            if (kvmem_window_tokens) {
+                auto& state = active_sequence(lanes[row]);
+                // Begin has been accepted by resolve_pending_raw. Query's
+                // execution owner can now retire; directory copies remain
+                // ordinary, pressure-evictable reuse candidates (for every T).
+                state.window.execution_checkpoint.reset();
+                state.window.execution_auxiliary_bytes = 0;
+                const auto* tail = memory_checkpoint(state.window, KvmemCheckpointKind::PromptTail);
+                if (memory_checkpoint(state.window, KvmemCheckpointKind::Base) && tail &&
+                    !state.window.coverage.policy().extra_recompute_tokens) {
+                    // resolve_pending_raw has accepted the complete prefill. Drop
+                    // its consumed Query execution role now, so a later decode
+                    // cancellation does not park an obsolete extra StateImage.
+                    const CheckpointReplayCompletion completion{
+                        true, state.window.query_replay_active,
+                        complete_memory_checkpoint(state, *tail), tail->prefix.size(), state.window.query_end};
+                    retire_query_checkpoint_after_prefill(
+                        memory_checkpoint_slot(state.window, KvmemCheckpointKind::Base),
+                        memory_checkpoint_slot(state.window, KvmemCheckpointKind::PromptTail),
+                        state.window.coverage.policy().extra_recompute_tokens, completion);
+                }
+            }
             if (decisions[row].terminal) {
                 request.prefill.reset();
                 continue;
@@ -684,6 +745,8 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
         return out;
     }
     if (!request.publish_continuation) {
+        capture_memory_endpoint(state, request);
+        retain_memory_history(state, request, true);
         if (!clear_lane_strict(state, request)) { return out; }
         out.disposition = runtime::FinishDisposition::Released;
         out.timings     = request.timings;
@@ -726,6 +789,9 @@ bool ProgramImpl::publish_active_continuation(SequenceState& state, RequestContr
                                               qwen3_5::ContinuationSummary& summary) noexcept {
     try {
         summary.long_anchors.reserve(state.long_anchors.size());
+        if (state.window.layerwise_request) {
+            state.window.layerwise_request->retire();state.window.layerwise_request.reset();
+        }
     } catch (...) { return false; }
     try {
         if (state.reserved_state) {
@@ -1000,6 +1066,7 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
     try {
         device.synchronize();
     } catch (...) { return out; }
+    request.snapshot_prefill_timings();
     if (hybrid_) {
         // The committed state is publishable as an endpoint when no model unit is in flight.
         out.timings     = request.timings;
@@ -1020,6 +1087,7 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
         out.status = runtime::ConsumeStatus::Consumed;
         return out;
     }
+    retain_memory_history(state, request);
     if (!clear_lane_strict(state, request)) { return out; }
     out.timings     = request.timings;
     out.speculative = std::move(request.speculative_stats);

@@ -4,6 +4,8 @@
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
+#include "core/resident_memory.h"
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -441,6 +443,16 @@ DeviceSnapshot::Stats Program::resume_device_state(DeviceSnapshot& snapshot) {
 bool Program::vision_pending(SequenceHandle sequence) const noexcept {
     return impl_->vision_pending(sequence);
 }
+bool Program::memory_pending(SequenceHandle sequence) const noexcept { return impl_->memory_pending(sequence); }
+bool Program::prepare_decode_memory(SequenceHandle sequence) { return impl_->prepare_decode_memory(sequence); }
+std::uint32_t Program::memory_control_chunk() const noexcept { return impl_->memory_control_chunk(); }
+std::uint32_t Program::memory_control_chunk(SequenceHandle sequence) const noexcept { return impl_->memory_control_chunk(sequence); }
+bool Program::prepare_control_memory(SequenceHandle sequence, std::uint32_t tokens) {
+    return impl_->prepare_control_memory(sequence, tokens);
+}
+bool Program::cancel_memory_ready(SequenceHandle sequence) noexcept { return impl_->cancel_memory_ready(sequence); }
+bool Program::memory_maintenance_pending() const noexcept { return impl_->memory_maintenance_pending(); }
+bool Program::progress_memory_storage() { return impl_->progress_memory_storage(); }
 
 void Program::update_sampling(SequenceHandle sequence, const ResolvedSamplingParameters& sampling) {
     impl_->update_sampling(sequence, sampling);
@@ -475,7 +487,7 @@ std::uint32_t Program::prefill_batch_segments() const noexcept {
 }
 
 bool Program::runs_branched_reads() const noexcept {
-    return !impl_->stage_runtime && impl_->prefill_hidden.data != nullptr &&
+    return !impl_->kvmem_window_tokens && !impl_->stage_runtime && impl_->prefill_hidden.data != nullptr &&
            impl_->round_host.has_value();
 }
 
@@ -671,6 +683,9 @@ std::optional<PhysicalUsageSnapshot> Program::shutdown_cleanup() noexcept {
 bool Program::isolated_request_feasible(const RequestBasePlan& base) const noexcept {
     return impl_->isolated_request_feasible(base);
 }
+bool Program::temporary_request_feasible(const RequestBasePlan& base) const noexcept {
+    return impl_->temporary_request_feasible(base);
+}
 
 bool Program::hybrid_prefix_cache() const noexcept { return impl_->hybrid_prefix_cache(); }
 
@@ -833,6 +848,34 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                                       steering);
     plan.impl_.reset();
     return std::unique_ptr<Program>(new Program(std::move(impl)));
+}
+
+std::optional<std::size_t> measure_cuda_graph_bytes(
+    const execution::Parameters& parameters, DeviceContext& device, const EngineOptions& options) {
+    if (!options.use_cuda_graph) { return std::nullopt; }
+    auto probe_options = options;
+    probe_options.cuda_graph_allowance_bytes = 0;
+    try {
+        auto plan = detail::make_graph_probe_plan(parameters, device, probe_options);
+        auto probe = create_program(parameters, SequencePlan(std::move(plan)), device,
+                                    StartupObserver{});
+        const auto measured = probe->memory_summary().cuda_graph_measured_bytes;
+        probe.reset();
+        device.synchronize();
+        return measured;
+    } catch (const CudaError& error) {
+        if (error.status() != cudaErrorMemoryAllocation) { throw; }
+        const auto pending = cudaGetLastError();
+        if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation) {
+            CUDA_CHECK(pending);
+        }
+    } catch (const core::VramCapacityError&) {
+        // The real planner retains the static allowance when the probe cannot fit.
+    } catch (const std::bad_alloc&) {
+        // Includes Host allocation pressure; all temporary owners have unwound.
+    }
+    device.synchronize();
+    return std::nullopt;
 }
 
 void Program::inject_graft(const PromptGraft& graft) {

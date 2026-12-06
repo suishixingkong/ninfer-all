@@ -1,6 +1,9 @@
+#include "models/qwen3_5/program/native_dflash_copy.h"
 #include "models/qwen3_5/program/structured_round.h"
 #include "models/qwen3_5/program/graph_execution.h"
 #include "models/qwen3_5/execution/linear.h"
+#include "models/qwen3_5/execution/attention.h"
+#include "models/qwen3_5/execution/layerwise_graph_capture.h"
 #include <cmath>
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/context.h"
@@ -284,7 +287,7 @@ void finish_dynamic_branch(ExecutionCore& execution, const Tensor& input,
     const int width = input.ne[1], batch = input.ne[2];
     WorkspaceArena scratch(
         execution.work.alloc_bytes(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-            input.ne[0], width, width, batch, batch)));
+            projection.weight.qtype, input.ne[0], width, width, batch, batch)));
     ops::linear_dynamic_grouped_conv_add(input, projection.weight, weights.base_kernel,
                                          finish_delta, residual, scratch, execution.device.stream);
 }
@@ -344,7 +347,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
         const cudaStream_t stream      = state.execution.device.stream;
         const DraftParameters& weights = *state.execution.parameters.draft;
         Tensor anchors                 = frame.anchors.slice(0, 0, batch);
-        Tensor frontiers               = frame.execution_frontiers.slice(0, 0, batch);
+        Tensor frontiers               = frame.draft_frontiers.slice(0, 0, batch);
         Tensor valid_columns           = frame.proposal_valid_columns.slice(0, 0, batch);
         Tensor state_slots             = frame.state_destination_slots.slice(0, 0, batch);
         Tensor ids                     = frame.proposal_ids.slice(1, 0, batch);
@@ -395,6 +398,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
                                   dimension(config.attention.num_attention_heads), width, batch});
                 ops::sliding_window_attention(
                     query, key, value, positions, valid_columns, state_slots,
+                    frame.draft_floors.slice(0, 0, batch),
                     {dimension(config.attention.head_dim),
                      dimension(config.attention.num_attention_heads),
                      dimension(config.attention.num_key_value_heads)},
@@ -623,7 +627,7 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                 if (config.layer_types[layer] == DraftAttentionKind::SlidingAttention) {
                     ops::sliding_window_attention(
                         query_batch, key_batch, value_batch, positions, valid_columns,
-                        state_destinations,
+                        state_destinations, Tensor{},
                         {dimension(config.attention.head_dim),
                          dimension(config.attention.num_attention_heads),
                          dimension(config.attention.num_key_value_heads)},
@@ -717,9 +721,11 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
 
 auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                               DFlashEnvelopes envelopes,
-                              ops::CausalAttentionExecutionEnvelope target_envelope) {
+                              ops::CausalAttentionExecutionEnvelope target_envelope,
+                              const CurrentLayerQueryBoundary* boundary=nullptr,
+                              bool layerwise_copy=false) {
     target_envelope.wide_verification = state.ngram && k > 15;
-    return [&state, batch_size, k, envelopes, target_envelope] {
+    return [&state, batch_size, k, envelopes, target_envelope,boundary,layerwise_copy] {
         if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency) ||
             k == 0 || k > kDFlashVerifyMaximumDrafts) {
             throw std::logic_error("DFlash decode batch state is incomplete");
@@ -735,6 +741,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         Tensor anchors            = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers          = frame.execution_frontiers.slice(0, 0, batch_size);
         Tensor context_starts     = frame.context_frontiers.slice(0, 0, batch_size);
+        Tensor draft_frontiers    = frame.draft_frontiers.slice(0, 0, batch_size);
         Tensor extents            = frame.proposal_extents.slice(0, 0, batch_size);
         Tensor valid_columns      = frame.target_valid_columns.slice(0, 0, batch_size);
         Tensor target_rope        = frame.target_rope_positions.slice(1, 0, batch_size);
@@ -764,14 +771,15 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                        std::uint64_t(draft_config.target_layer_ids.size())),
              frame.append_positions.ne[0], batch_size});
         ops::prepare_ragged_prefix(dflash_state(state).pending_features, active_lanes,
-                                   context_starts, frontiers, compact_features, append_positions,
+                                   context_starts, draft_frontiers, compact_features, append_positions,
                                    append_counts, state.execution.device.stream);
         append_context_impl(state, compact_features, append_positions, append_counts,
                             state_destinations, dflash_rows,
                             {0, static_cast<std::uint32_t>(frame.append_positions.ne[0])});
 
         const auto proposal_k = state.neural_proposal_drafts;
-        if (proposal_k == 0 || proposal_k > kDFlashDecodeMaximumDrafts || proposal_k > k ||
+        const bool explicit_copy=layerwise_copy && state.ngram;
+        if (proposal_k == 0 || proposal_k > kDFlashDecodeMaximumDrafts || (!explicit_copy && proposal_k > k) ||
             (!state.ngram && proposal_k != k)) {
             throw std::logic_error("neural proposal is outside its supported frame");
         }
@@ -779,7 +787,39 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         // drafter, at the round's wider width: its leading proposal_k drafts are unchanged under a
         // wider causal proposal, and rows without a copy verify only those (their extent).
         if (!state.ngram || batch_size > 1) {
-            propose_batch_impl(state, frame, batch_size, k, envelopes);
+            if (explicit_copy && proposal_k>k) {
+                const auto packing=qwen3_5::detail::plan_native_dflash_copy(proposal_k,k,
+                    static_cast<std::uint32_t>(batch_size),kMaximumConcurrency,ops::kSparseSpeculativeCandidates);
+                if (!packing.pack_leading_prefix || !frame.packed_draft_tokens.data ||
+                    !frame.packed_candidate_ids.data || !frame.packed_proposal_q.data ||
+                    frame.packed_draft_tokens.ne[0]<static_cast<std::int32_t>(k) ||
+                    frame.packed_draft_tokens.ne[1]<batch_size)
+                    throw std::logic_error("DF2 mixed copy has no separately planned persistent packing storage");
+                // EXACT native full-D operands/noise/masks, not a shortened N
+                // proposal. Sequential native proposal law is causal. Target
+                // consumes only its first N; source and destination never alias.
+                auto proposal_frame=state.frame.narrowed(proposal_k);
+                propose_batch_impl(state,proposal_frame,batch_size,proposal_k,envelopes);
+                frame.draft_tokens=Tensor(frame.packed_draft_tokens.data,DType::I32,
+                    {static_cast<std::int32_t>(k),batch_size});
+                frame.candidate_ids=Tensor(frame.packed_candidate_ids.data,DType::I32,
+                    {ops::kSparseSpeculativeCandidates,static_cast<std::int32_t>(k),batch_size});
+                frame.proposal_q=Tensor(frame.packed_proposal_q.data,DType::FP32,
+                    {ops::kSparseSpeculativeCandidates,static_cast<std::int32_t>(k),batch_size});
+                CUDA_CHECK(cudaMemcpy2DAsync(frame.draft_tokens.data,packing.target_pitch,
+                    proposal_frame.draft_tokens.data,packing.source_pitch,packing.target_pitch,batch_size,
+                    cudaMemcpyDeviceToDevice,state.execution.device.stream));
+                CUDA_CHECK(cudaMemcpy2DAsync(frame.candidate_ids.data,packing.sparse_target_pitch,
+                    proposal_frame.candidate_ids.data,packing.sparse_source_pitch,packing.sparse_target_pitch,batch_size,
+                    cudaMemcpyDeviceToDevice,state.execution.device.stream));
+                CUDA_CHECK(cudaMemcpy2DAsync(frame.proposal_q.data,packing.sparse_target_pitch,
+                    proposal_frame.proposal_q.data,packing.sparse_source_pitch,packing.sparse_target_pitch,batch_size,
+                    cudaMemcpyDeviceToDevice,state.execution.device.stream));
+                drafts=frame.draft_tokens;
+            } else {
+                // Original legal N>=D execution is byte-for-byte the same call.
+                propose_batch_impl(state, frame, batch_size, k, envelopes);
+            }
         }
         if (state.ngram) {
             auto* ingress = static_cast<std::byte*>(frame.ingress.data);
@@ -828,6 +868,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         card.set_expert_runtime(state.execution.experts);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
+        if (boundary) card.set_current_layer_query_boundary(boundary);
+        card.set_layerwise_output_batch_observer(state.execution.layerwise_output_observer);
+        card.set_layerwise_graph_capture(state.execution.graph_attention);
         DFlashFeatureSink sink =
             batch_feature_sink_impl(state, active_lanes, valid_columns, width, batch_size);
         {
@@ -853,7 +896,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                                    : Tensor{},
                     .proposal_q =
                         frame.proposal_q.data ? frame.proposal_q.slice(2, 0, batch_size) : Tensor{},
-                    .frontiers       = frontiers,
+                    // Sampling keys remain logical when KVMem compacts target KV positions.
+                    .frontiers = state.execution.parameters.model.config().draft->dflash2
+                                     ? draft_frontiers : frontiers,
                     .anchors         = anchors,
                     .licensed_tokens = licensed_tokens,
                     .licensed_counts = licensed_counts,
@@ -906,6 +951,73 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                          DecodeGraphExecutable* executable) {
     auto body = dflash_decode_batch_body(state, batch_size, k, envelopes, target_envelope);
     run_prepared(state, executable, body);
+}
+void dflash_decode_batch(DFlashBatchContext& state,std::int32_t batch_size,std::uint32_t k,
+    DFlashEnvelopes envelopes,ops::CausalAttentionExecutionEnvelope target_envelope,
+    DecodeGraphExecutable* executable,const CurrentLayerQueryBoundary* boundary) {
+    if (boundary) {
+        if (executable || batch_size!=1) throw std::logic_error("native DFlash feedback requires one eager owner");
+        require_current_layer_query_eager(state.execution.device.stream);
+    }
+    auto body=dflash_decode_batch_body(state,batch_size,k,envelopes,target_envelope,boundary);
+    run_prepared(state,executable,body);
+}
+
+void dflash_decode_layerwise_copy_batch(DFlashBatchContext& state,std::int32_t batch_size,
+    std::uint32_t copy_drafts,DFlashEnvelopes envelopes,
+    ops::CausalAttentionExecutionEnvelope target_envelope,const CurrentLayerQueryBoundary& boundary) {
+    const auto& draft=state.execution.parameters.model.config().draft;
+    if (batch_size!=1 || !state.ngram || !boundary.owner || !boundary.attended ||
+        !draft || !draft->dflash2.has_value() || !copy_drafts || copy_drafts>kDFlashVerifyMaximumDrafts ||
+        copy_drafts>static_cast<std::uint32_t>(state.frame.draft_tokens.ne[0]) ||
+        !state.neural_proposal_drafts || state.neural_proposal_drafts>kDFlashDecodeMaximumDrafts)
+        throw std::logic_error("layerwise copy requires its actual single DF2 owner");
+    require_current_layer_query_eager(state.execution.device.stream);
+    auto body=dflash_decode_batch_body(state,batch_size,copy_drafts,envelopes,target_envelope,&boundary,true);
+    run_prepared(state,nullptr,body);
+}
+void dflash_decode_layerwise_mixed_copy_batch(DFlashBatchContext& state,std::int32_t batch_size,
+    std::uint32_t copy_drafts,DFlashEnvelopes envelopes,
+    ops::CausalAttentionExecutionEnvelope target_envelope,const LayerwiseOutputBatchObserver& cohort) {
+    const auto& draft=state.execution.parameters.model.config().draft;
+    if (batch_size<2 || batch_size>static_cast<std::int32_t>(kMaximumConcurrency) || !state.ngram ||
+        !cohort.owner || !cohort.attended || cohort.batch_size!=static_cast<std::uint32_t>(batch_size) ||
+        cohort.physical_rows!=copy_drafts+1U || state.execution.layerwise_output_observer!=&cohort ||
+        !draft || !draft->dflash2.has_value() || !copy_drafts || copy_drafts>kDFlashDecodeMaximumDrafts ||
+        copy_drafts>static_cast<std::uint32_t>(state.frame.draft_tokens.ne[0]) ||
+        !state.neural_proposal_drafts || state.neural_proposal_drafts>kDFlashDecodeMaximumDrafts)
+        throw std::logic_error("mixed copy requires its explicit native DF2 owner cohort");
+    require_current_layer_query_eager(state.execution.device.stream);
+    auto body=dflash_decode_batch_body(state,batch_size,copy_drafts,envelopes,target_envelope,nullptr,true);
+    run_prepared(state,nullptr,body);
+}
+
+namespace {
+void validate_layerwise_graph_copy(DFlashBatchContext& state,std::int32_t batch,std::uint32_t copy,
+    const LayerwiseGraphExecutionPermit& permit) {
+    permit.validate(state.execution.graph_attention,copy+1U,static_cast<std::uint32_t>(batch));
+    const auto& draft=state.execution.parameters.model.config().draft;
+    if (batch<=0 || batch>static_cast<std::int32_t>(kMaximumConcurrency) || !state.ngram ||
+        state.execution.layerwise_output_observer || !draft || !draft->dflash2.has_value() ||
+        !copy || copy>kDFlashVerifyMaximumDrafts || (batch>1 && copy>kDFlashDecodeMaximumDrafts) ||
+        copy>static_cast<std::uint32_t>(state.frame.draft_tokens.ne[0]) ||
+        !state.neural_proposal_drafts || state.neural_proposal_drafts>kDFlashDecodeMaximumDrafts)
+        throw std::logic_error("graph copy does not match its native DF2 physical proposal and target frames");
+}
+}
+void capture_dflash_layerwise_graph_copy_batch(DFlashBatchContext& state,std::int32_t batch,
+    std::uint32_t copy,DFlashEnvelopes envelopes,ops::CausalAttentionExecutionEnvelope target,
+    DecodeGraphDefinition& definition,const LayerwiseGraphExecutionPermit& permit) {
+    validate_layerwise_graph_copy(state,batch,copy,permit);
+    auto body=dflash_decode_batch_body(state,batch,copy,envelopes,target,nullptr,true);
+    capture_graph(state,definition,body);
+}
+void dflash_decode_layerwise_graph_copy_batch(DFlashBatchContext& state,std::int32_t batch,
+    std::uint32_t copy,DFlashEnvelopes envelopes,ops::CausalAttentionExecutionEnvelope target,
+    DecodeGraphExecutable* executable,const LayerwiseGraphExecutionPermit& permit) {
+    validate_layerwise_graph_copy(state,batch,copy,permit);
+    auto body=dflash_decode_batch_body(state,batch,copy,envelopes,target,nullptr,true);
+    run_prepared(state,executable,body);
 }
 
 } // namespace ninfer::models::qwen3_5::execution

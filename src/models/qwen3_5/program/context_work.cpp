@@ -1,3 +1,4 @@
+#include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
@@ -307,11 +308,24 @@ execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint3
     return mtp_causal_attention_envelopes(max_frontier, k, k, capacity);
 }
 
+execution::MtpCausalAttentionEnvelopes layerwise_mtp_causal_attention_envelopes(
+    std::uint32_t frontier,std::uint32_t verify,std::uint32_t drafts,MtpGraphCapacities cap) {
+    if (!cap.main || cap.own<cap.main) throw std::logic_error("native MTP graph capacities are invalid");
+    auto result=mtp_causal_attention_envelopes(frontier,verify,drafts,cap.own);
+    result.target_verify=mtp_causal_attention_envelopes(frontier,verify,drafts,cap.main).target_verify;
+    return result;
+}
+
 execution::DFlashEnvelopes dflash_envelopes(std::uint32_t min_frontier,
-                                            std::uint32_t max_frontier) {
+                                            std::uint32_t max_frontier,
+                                            std::uint32_t local_absolute_max) {
     (void)min_frontier;
     return execution::DFlashEnvelopes{
-        .local = {0, max_frontier},
+        // The cyclic ring is addressed by absolute logical positions (`p mod S`), so the local
+        // sliding-window envelope's max_context bounds the query's absolute position, not the
+        // ring or the device window. A value below the logical frontier makes the attention
+        // kernel short-circuit every query past it, silently zeroing the draft.
+        .local = {0, local_absolute_max},
         .full  = {0, max_frontier},
     };
 }

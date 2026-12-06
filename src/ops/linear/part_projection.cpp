@@ -47,7 +47,7 @@ void project_parts(const Tensor& x, const PartProjectionWeights& weights,
             product.row    = part.row;
             products.push_back(product);
         }
-        gguf_project(x, products, workspace, stream);
+        gguf_project(x, products, workspace, stream, nullptr, weights.policy);
         return;
     }
     const std::int32_t columns = x.ne[1];

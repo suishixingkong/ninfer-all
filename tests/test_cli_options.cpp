@@ -4,6 +4,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -156,6 +157,133 @@ int launch_configuration_tests() {
 
 int run_tests() {
     int failures = 0;
+    failures += check(parse({"ninfer", "model.ninfer", "--prompt", "x"}).kvmem.cache_min_tokens == 0,
+                      "cache admission must default to disabled");
+    for (const auto value : {"0", "4096", "2147483647"}) {
+        const auto options = parse({"ninfer", "model.ninfer", "--prompt", "x", "--kvmem",
+                                   "--max-context", "65536", "--kvmem-cache-min-tokens", value});
+        failures += check(options.kvmem.cache_min_tokens == std::stoul(value), "CLI cache minimum was lost");
+    }
+    for (const auto value : {"-1", "4k", "1.5", "2147483648", ""}) {
+        failures += check(rejects([&] {
+            (void)parse({"ninfer", "model.ninfer", "--prompt", "x", "--kvmem",
+                         "--max-context", "65536", "--kvmem-cache-min-tokens", value});
+        }), "invalid CLI cache minimum was accepted");
+    }
+    const auto layerwise_args=[] {
+        return std::vector<std::string>{"ninfer-cli","model.ninfer","--prompt","x",
+            "--max-context","2048","--kvmem-budget","128","--kvmem-gen-reserve","256",
+            "--kvmem-host-mib","512","--kvmem-recall-strategy","layerwise",
+            "--kvmem-sink-tokens","0","--kvmem-recent-tokens","0"};
+    };
+    {
+        auto args=layerwise_args();
+        args.insert(args.end(),{"--kvmem-reselect","force","--kvmem-query-begin","0","--kvmem-query-end","19"});
+        const auto parsed=parse(args);
+        failures+=check(parsed.layerwise_request && parsed.layerwise_request->reselect==ninfer::KvmemReselect::Force &&
+            parsed.layerwise_request->query && parsed.layerwise_request->query->begin==0 &&
+            parsed.layerwise_request->query->end==19,"CLI lost typed original Query policy/span");
+        for (const auto mode : {"auto","off"}) {
+            auto flags=layerwise_args();flags.insert(flags.end(),{"--kvmem-reselect",mode});
+            const auto value=parse(flags);
+            failures+=check(value.layerwise_request && !value.layerwise_request->query &&
+                value.layerwise_request->reselect==(std::string_view(mode)=="off" ? ninfer::KvmemReselect::Off : ninfer::KvmemReselect::Auto),
+                "CLI changed an explicit policy or invented token coordinates");
+        }
+        auto span_only=layerwise_args();span_only.insert(span_only.end(),{"--kvmem-query-begin","3","--kvmem-query-end","9"});
+        const auto automatic=parse(span_only);
+        failures+=check(automatic.layerwise_request && automatic.layerwise_request->reselect==ninfer::KvmemReselect::Auto &&
+            automatic.layerwise_request->query && automatic.layerwise_request->query->begin==3,
+            "explicit token span silently changed auto to force");
+        for (const auto& extra : std::vector<std::vector<std::string>>{
+            {"--kvmem-reselect","bad"},{"--kvmem-query-begin","1"},{"--kvmem-query-end","2"},
+            {"--kvmem-query-begin","4","--kvmem-query-end","4"},
+            {"--kvmem-reselect","off","--kvmem-query-begin","0","--kvmem-query-end","1"},
+            {"--kvmem-recall-strategy","legacy","--kvmem-reselect","auto"},
+            {"--no-kvmem","--kvmem-reselect","off"}}) {
+            auto invalid=layerwise_args();invalid.insert(invalid.end(),extra.begin(),extra.end());
+            failures+=check(rejects([&]{(void)parse(invalid);}),"CLI accepted invalid or inapplicable Query policy");
+        }
+    }
+    {
+        auto args=layerwise_args();
+        args.insert(args.end(),{"--kvmem-sink-tokens","0","--kvmem-recent-tokens","0",
+            "--kvmem-layerwise-activation-ram-mib","64","--kvmem-layerwise-activation-disk-mib","32",
+            "--kvmem-disk-path","activation-only","--kvmem-layerwise-staging-mib","8",
+            "--kvmem-layerwise-metadata-mib","1024","--kvmem-layerwise-activation-metadata-mib","96",
+            "--kvmem-query-max-tokens","1","--kvmem-query-replay-max-tokens","17"});
+        const auto parsed=parse(args);const auto & memory=parsed.kvmem;
+        failures+=check(memory.recall_strategy==kvmem::RecallStrategy::Layerwise &&
+            memory.selected_tokens==128 && memory.reserve_tokens==256 && memory.host_bytes==(512ULL<<20) &&
+            memory.disk_bytes==0 && memory.disk_path=="activation-only" &&
+            memory.layerwise_sink_tokens==0 && memory.layerwise_recent_tokens==0 &&
+            memory.sink_tokens==64 && memory.recent_tokens==64 &&
+            memory.sink_is_auto() && memory.recent_is_auto() &&
+            memory.layerwise.activation_ram_bytes==(64ULL<<20) && memory.layerwise.activation_disk_bytes==(32ULL<<20) &&
+            memory.layerwise.staging_bytes==(8ULL<<20) && memory.layerwise.metadata_bytes==(1024ULL<<20) &&
+            memory.layerwise.activation_metadata_bytes==(96ULL<<20) && memory.query_max_tokens==1 &&
+            memory.query_replay_max_tokens==17,"CLI lost explicit strategy/resource/legacy-cap values");
+        failures+=check(parsed.kv_capacity.mode==ninfer::KvCapacityMode::Explicit &&
+            parsed.kv_capacity.explicit_tokens==384 && parsed.max_context==2048 && parsed.prefill_chunk==256,
+            "CLI did not distinguish logical context, native K+G capacity and admitted prefill bound");
+        failures+=check(parsed.speculative.backend==ninfer::SpeculativeBackend::None &&
+            !parsed.speculative.automatic && parsed.speculative.ngram_draft_tokens==0 &&
+            memory.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::Unspecified,
+            "Layerwise CLI invented a neural drafter/history or implicit copy drafts");
+    }
+    {
+        auto args=layerwise_args();args.insert(args.end(),{"--spec","mtp","--draft-tokens","3",
+            "--kvmem-layerwise-checkpoint-target","3","--kvmem-layerwise-metadata-mib","auto",
+            "--kvmem-layerwise-staging-mib","24","--kvmem-layerwise-staging-mib","auto"});
+        const auto parsed=parse(args);
+        failures+=check(parsed.kvmem.checkpoint_target==3 && parsed.kvmem.layerwise.metadata_bytes==0 &&
+            parsed.kvmem.layerwise.staging_bytes==0 && parsed.kvmem.layerwise_sample_thinking &&
+            parsed.kvmem.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::FirstLayer,
+            "CLI lost explicit auto retention/staging, thinking sampling default or first-layer default");
+        auto no_think=layerwise_args();no_think.push_back("--no-kvmem-layerwise-sample-thinking");
+        failures+=check(!parse(no_think).kvmem.layerwise_sample_thinking,
+            "CLI --no-kvmem-layerwise-sample-thinking did not disable thinking sampling");
+        no_think.push_back("--kvmem-layerwise-sample-thinking");
+        failures+=check(parse(no_think).kvmem.layerwise_sample_thinking,
+            "CLI --kvmem-layerwise-sample-thinking did not re-enable thinking sampling");
+        failures+=check(rejects([&]{
+            (void)parse({"ninfer-cli","model.ninfer","--prompt","x","--kvmem-budget","128","--no-kvmem-layerwise-sample-thinking"});
+        }),"CLI legacy recall accepted layerwise thinking sampling flag");
+    }
+    for (const auto * policy:{"first-layer","upstream-global"}) {
+        auto args=layerwise_args();args.insert(args.end(),{"--spec","mtp","--draft-tokens","3",
+            "--kvmem-layerwise-mtp-history",policy});
+        const auto parsed=parse(args);
+        failures+=check(parsed.speculative.backend==ninfer::SpeculativeBackend::Mtp &&
+            parsed.speculative.draft_tokens==3 && parsed.speculative.ngram_draft_tokens==0 &&
+            parsed.kvmem.layerwise_mtp_history==(std::string_view(policy)=="first-layer" ?
+                kvmem::LayerwiseMtpHistory::FirstLayer:kvmem::LayerwiseMtpHistory::UpstreamGlobal),
+            "CLI did not preserve the explicit OWN history policy");
+    }
+    for (const std::vector<std::string> tail:{
+            std::vector<std::string>{"--kvmem-layerwise-mtp-history","first-layer"},
+            {"--kvmem-layerwise-checkpoint-target","0"},
+            {"--kv-capacity","512"},{"--kvmem-budget","129"},
+            {"--kvmem-disk-path","unused-directory"},
+            {"--kvmem-layerwise-staging-mib","0"},{"--use-alt-prefix-caching"}}) {
+        auto args=layerwise_args();args.insert(args.end(),tail.begin(),tail.end());
+        failures+=check(rejects([&]{(void)parse(args);}),"CLI accepted contradictory or incomplete KVMem options");
+    }
+    {
+        auto args=layerwise_args();args.insert(args.end(),{"--kvmem-budget","448","--kvmem-gen-reserve","64","--prefill-chunk","128"});
+        const auto parsed=parse(args);
+        failures+=check(parsed.prefill_chunk==64 && parsed.kv_capacity.explicit_tokens==512,
+            "Layerwise G=one native page was blocked by the legacy128-token chunk rule");
+    }
+    failures+=check(parse({"ninfer-cli","model.ninfer","--prompt","x"}).speculative.automatic,
+        "Ordinary CLI automatic speculation changed while adding the new strategy");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision-cpu"}).cpu_vision_idle_seconds == 300,
+                      "CPU Vision CLI default idle timeout is not five minutes");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision-cpu", "--cpu-vision-idle-seconds", "0"}).cpu_vision_idle_seconds == 0,
+                      "CPU Vision CLI cannot disable idle eviction");
+    failures += check(rejects([] { (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--cpu-vision-idle-seconds", "-1"}); }),
+                      "CLI accepted a negative CPU Vision idle timeout");
+
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--gpu-clock-floor",
                              "1500"}).gpu_clock_floor_mhz == 1500 &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
@@ -460,6 +588,91 @@ int run_tests() {
                          option.second});
         }), "CLI accepted an invalid on/off or kernel value");
     }
+    const auto memory_defaults = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
+    failures += check(memory_defaults.cuda_memory_policy == ninfer::CudaMemoryPolicy::DriverDefault &&
+                          memory_defaults.cuda_vram_reserve_bytes == 0 &&
+                          memory_defaults.cuda_memory_probe_step_bytes == 0 &&
+                          !memory_defaults.use_alt_prefix_caching &&
+                          memory_defaults.kv_capacity.mode == ninfer::KvCapacityMode::Explicit,
+                      "CUDA memory policy defaults changed");
+    const auto resident = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--cuda-memory-policy", "strict", "--kv-capacity", "auto"});
+    failures += check(resident.cuda_memory_policy == ninfer::CudaMemoryPolicy::StrictVram &&
+                          resident.cuda_vram_reserve_bytes == (64ULL << 20) &&
+                          resident.cuda_memory_probe_step_bytes == (128ULL << 20) &&
+                          resident.use_alt_prefix_caching &&
+                          resident.kv_capacity.automatic_headroom_bytes == (64ULL << 20),
+                      "strict must enable hybrid caching and use its own automatic reserve");
+    const auto mixed = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                              "--cuda-memory-policy", "mixed", "--kv-capacity", "auto"});
+    failures += check(mixed.cuda_memory_policy == ninfer::CudaMemoryPolicy::Mixed &&
+                          mixed.cuda_vram_reserve_bytes == 0 &&
+                          mixed.cuda_memory_probe_step_bytes == 0 &&
+                          mixed.kv_capacity.automatic_headroom_bytes == 0,
+                      "mixed must not inherit strict probing or default-policy headroom");
+    const auto ordinary = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--cuda-memory-policy", "default", "--kv-capacity", "auto",
+                                 "--kv-headroom-mib", "100"});
+    failures += check(ordinary.cuda_memory_policy == ninfer::CudaMemoryPolicy::DriverDefault &&
+                          ordinary.kv_capacity.automatic_headroom_bytes == (100ULL << 20),
+                      "default policy must retain explicit automatic-KV headroom");
+    const auto custom = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                               "--cuda-memory-policy", "strict-0-1", "--kv-capacity", "auto"});
+    failures += check(custom.cuda_vram_reserve_bytes == 0 &&
+                          custom.cuda_memory_probe_step_bytes == (1ULL << 20) &&
+                          custom.kv_capacity.automatic_headroom_bytes == 0,
+                      "strict custom reserve and step minimum were not preserved");
+    const auto custom_auto = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                    "--cuda-memory-policy", "strict-00072-00256", "--kv-capacity", "auto"});
+    failures += check(custom_auto.cuda_vram_reserve_bytes == (72ULL << 20) &&
+                          custom_auto.cuda_memory_probe_step_bytes == (256ULL << 20) &&
+                          custom_auto.kv_capacity.automatic_headroom_bytes == (72ULL << 20),
+                      "custom strict decimal values must control auto-KV headroom");
+    const auto maximum_mib = std::numeric_limits<std::size_t>::max() >> 20;
+    const auto memory_boundaries = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                          "--cuda-memory-policy", "strict-" + std::to_string(maximum_mib) + "-16384"});
+    failures += check(memory_boundaries.cuda_memory_policy == ninfer::CudaMemoryPolicy::StrictVram &&
+                          memory_boundaries.cuda_vram_reserve_bytes == (maximum_mib << 20) &&
+                          memory_boundaries.cuda_memory_probe_step_bytes == (16384ULL << 20),
+                      "valid CUDA memory parameter boundaries were rejected or truncated");
+    const auto reset_policy = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                     "--cuda-memory-policy", "strict-7-8", "--cuda-memory-policy", "default"});
+    failures += check(reset_policy.cuda_memory_policy == ninfer::CudaMemoryPolicy::DriverDefault &&
+                          reset_policy.cuda_vram_reserve_bytes == 0 &&
+                          reset_policy.cuda_memory_probe_step_bytes == 0 &&
+                          !reset_policy.use_alt_prefix_caching,
+                      "last policy selection must not retain strict side effects");
+    for (const auto& extra : std::vector<std::vector<std::string>>{
+             {"--cuda-memory-policy", "unknown"},
+             {"--cuda-memory-policy", "strict-64"}, {"--cuda-memory-policy", "strict--128"},
+             {"--cuda-memory-policy", "strict-64-"}, {"--cuda-memory-policy", "strict-64-0"},
+             {"--cuda-memory-policy", "strict-64-16385"}, {"--cuda-memory-policy", "strict-64-128-1"},
+             {"--cuda-memory-policy", "strict-+64-128"}, {"--cuda-memory-policy", "strict- 64-128"},
+             {"--cuda-memory-policy", "strict-1.5-128"}, {"--cuda-memory-policy", "strict-64--1"},
+             {"--cuda-memory-policy", "strict-18446744073709551615-128"},
+             {"--cuda-memory-policy", "strict-" + std::to_string(maximum_mib + 1) + "-128"},
+             {"--cuda-memory-policy", "strict-64-18446744073709551615"},
+             {"--cuda-memory-policy", "strict", "--vision"},
+             {"--cuda-memory-policy", "mixed", "--vision"},
+             {"--cuda-memory-policy", "strict", "--wddm-evictable-budget"},
+             {"--cuda-memory-policy", "mixed", "--wddm-evictable-budget"},
+             {"--cuda-memory-policy", "strict", "--devices", "0,1"},
+             {"--cuda-memory-policy", "mixed", "--devices", "0,1"},
+             {"--cuda-memory-policy", "strict", "--use-original-prefix-caching"},
+             {"--no-prefix-reuse", "--cuda-memory-policy", "strict"},
+             {"--cuda-memory-policy", "strict", "--kv-capacity", "auto", "--kv-headroom-mib", "64"},
+             {"--cuda-memory-policy", "mixed", "--kv-capacity", "auto", "--vram-headroom-mib", "0"}}) {
+        std::vector<std::string> arguments{"ninfer-cli", "model.ninfer", "--prompt", "x"};
+        arguments.insert(arguments.end(), extra.begin(), extra.end());
+        bool rejected = false;
+        try {
+            (void)parse(arguments);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "invalid or conflicting CUDA residency options admitted");
+    }
+    const auto memory_help = ninfer::cli::usage_text("ninfer");
+    failures += check(memory_help.find("strict-RESERVE-STEP") != std::string::npos,
+                      "CLI help omits custom strict policy syntax");
     for (const auto* backend : {"mtp", "dflash", "dflash2"}) {
         for (unsigned width = 0; width <= 63; ++width) {
             const auto mixed =

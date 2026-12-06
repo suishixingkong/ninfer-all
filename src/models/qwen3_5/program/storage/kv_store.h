@@ -22,6 +22,7 @@ class KVAddressSpaceStore;
 class HostKVExtentStore;
 class KVPrefixForkReservation;
 class KVActiveSnapshotReservation;
+class KVLayerStripeWrite;
 
 class HostKVExtentCapability {
 public:
@@ -815,6 +816,7 @@ public:
     }
 
 private:
+    friend class KVLayerStripeWrite;
     struct Page {
         std::uint32_t generation        = 1;
         std::uint64_t content_epoch     = 0;
@@ -1871,6 +1873,10 @@ public:
         return *address.row;
     }
 
+    [[nodiscard]] Tensor device_page_table(KVAddressSpaceHandle handle) const {
+        return tables_->row(execution_row(handle).handle());
+    }
+
     [[nodiscard]] DeviceKVPageHandle physical_page(KVAddressSpaceHandle handle,
                                                    std::uint32_t logical_page) const {
         const Address& address = require(handle);
@@ -1951,6 +1957,7 @@ public:
     }
 
 private:
+    friend class KVLayerStripeWrite;
     struct Address {
         std::uint32_t generation          = 1;
         std::uint32_t page_count          = 0;

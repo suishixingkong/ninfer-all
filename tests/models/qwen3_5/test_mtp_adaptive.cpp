@@ -25,6 +25,7 @@ using ninfer::runtime::MtpAdaptiveSignal;
 using ninfer::runtime::MtpPackedPlanner;
 using ninfer::runtime::MtpRoundCostModel;
 using ninfer::runtime::SpeculationGate;
+using ninfer::runtime::NgramCopySignal;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -44,6 +45,37 @@ void survival_follows_acceptance() {
     MtpAdaptiveSignal rejecting;
     for (int round = 0; round < 40; ++round) { rejecting.observe(5, 0); }
     require(rejecting.expected_tokens(5, 5) < 1.1F, "no acceptance expects only the bonus token");
+}
+
+void copy_yield_gates_and_recovers() {
+    NgramCopySignal copy;
+    require(!copy.should_copy(0, 1.0F), "an empty match cannot replace neural drafting");
+    require(copy.should_copy(15, 10.0F), "the first copy round must measure yield");
+    copy.observe(15, 0);
+    require(copy.should_copy(15, 10.0F), "one sample must not disable cold-start measurement");
+    copy.observe(15, 0);
+    for (int skipped = 0; skipped < 8; ++skipped) {
+        require(!copy.should_copy(15, 1.0F), "unproductive copies must yield to the neural drafter");
+    }
+    require(copy.should_copy(15, 1.0F), "starved copy sources must receive a bounded probe");
+    copy.observe(15, 15);
+    require(copy.should_copy(15, 1.0F), "a productive probe must reopen copying");
+
+    NgramCopySignal productive;
+    productive.observe(10, 10);
+    productive.observe(10, 10);
+    require(productive.should_copy(10, 7.0F), "long productive copies should beat neural yield");
+    require(!productive.should_copy(2, 7.0F), "a shorter match must be priced at its actual length");
+    require(!productive.should_copy(10, 10.0F / 1.3F), "equal yield at the margin must keep neural drafting");
+    productive.reset();
+    require(productive.expected(10) == 0.0F && productive.should_copy(10, 100.0F),
+            "a new request must not inherit another request's yield or rejection streak");
+
+    NgramCopySignal independent;
+    independent.observe(15, 0);
+    independent.observe(15, 0);
+    require(!independent.should_copy(15, 1.0F) && productive.should_copy(15, 100.0F),
+            "concurrent request estimates must remain independent");
 }
 
 void costs_are_measured_then_scaled() {
@@ -288,6 +320,7 @@ void the_gate_runs_the_faster_mode() {
 int main() {
     try {
         survival_follows_acceptance();
+        copy_yield_gates_and_recovers();
         costs_are_measured_then_scaled();
         the_controller_widens_and_narrows();
         the_masked_width_follows_survival_and_cost();
@@ -298,6 +331,6 @@ int main() {
         return 1;
     }
     std::puts("adaptive MTP: survival, costs, width selection, masked widths, packed plans and the "
-              "speculation gate ok");
+              "speculation gate and copy arbitration ok");
     return 0;
 }

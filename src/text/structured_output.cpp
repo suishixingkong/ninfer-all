@@ -312,6 +312,7 @@ struct GrammarState::Impl {
     BadWordsFilter::State banned_at = BadWordsFilter::kStart;
     std::uint64_t accepted          = 0;
     bool ban_completions            = true;
+    std::optional<TokenId> forbidden_token;
     // The bans of one generated position (ban_at).
     std::uint64_t ban_position     = ~std::uint64_t{0};
     std::vector<TokenId> ban_tokens;
@@ -343,6 +344,7 @@ std::unique_ptr<GrammarState> GrammarState::fork() const {
     impl->banned_at                = impl_->banned_at;
     impl->accepted                 = impl_->accepted;
     impl->ban_completions          = impl_->ban_completions;
+    impl->forbidden_token          = impl_->forbidden_token;
     impl->ban_position             = impl_->ban_position;
     impl->ban_tokens               = impl_->ban_tokens;
     impl->ban_position_completions = impl_->ban_position_completions;
@@ -370,6 +372,13 @@ std::uint64_t GrammarState::accepted_tokens() const noexcept { return impl_->acc
 
 void GrammarState::ban_completions(bool banned) noexcept { impl_->ban_completions = banned; }
 
+void GrammarState::suppress_token(TokenId token) {
+    if (token < 0 || token >= impl_->vocab_size) {
+        throw std::invalid_argument("suppressed token is outside the vocabulary");
+    }
+    impl_->forbidden_token = token;
+}
+
 void GrammarState::ban_at(std::uint64_t position, std::span<const TokenId> tokens,
                           bool completions) {
     if (position != impl_->ban_position) {
@@ -391,6 +400,9 @@ void GrammarState::ban_at(std::uint64_t position, std::span<const TokenId> token
 
 void GrammarState::accept(std::span<const TokenId> tokens) {
     for (TokenId token : tokens) {
+        if (token == impl_->forbidden_token) {
+            throw GrammarViolation("generated token is suppressed for this request");
+        }
         if (token < 0 || token >= impl_->vocab_size ||
             (impl_->matcher && impl_->matcher->IsTerminated()))
             throw GrammarViolation("generated token violates the structured output grammar");
@@ -442,7 +454,8 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
                            banned_at});
         if (col == drafts.size()) break;
         const TokenId token = drafts[col];
-        if (token < 0 || token >= impl_->vocab_size || (matcher && !matcher->AcceptToken(token))) break;
+        if (token < 0 || token >= impl_->vocab_size || token == impl_->forbidden_token ||
+            (matcher && !matcher->AcceptToken(token))) break;
         if (strings && !strings->accept(impl_->semantic_bytes(token))) break;
         if (impl_->banned) {
             const auto next = impl_->banned->advance(banned_at, token);
@@ -463,6 +476,10 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
         if (impl_->vocab_size % 32)
             masks[(col + 1) * words - 1] &= (1U << (impl_->vocab_size % 32)) - 1;
         auto row = masks.subspan(col * words, words);
+        if (impl_->forbidden_token) {
+            const auto token = static_cast<std::size_t>(*impl_->forbidden_token);
+            row[token / 32] &= ~(1U << (token % 32));
+        }
         const bool ban_position = impl_->accepted + col == impl_->ban_position;
         if (impl_->banned &&
             (impl_->ban_completions || (ban_position && impl_->ban_position_completions)))
@@ -650,5 +667,33 @@ StructuredCompiler::compile_format(const std::string& format,
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("cannot compile tool calls: ") + e.what());
     }
+}
+std::shared_ptr<GrammarState> StructuredCompiler::compile_model(
+    const std::string& source, const StructuredOutputOptions& body, const std::string& close,
+    const std::string& continuation) {
+    validate_structured_output(body);
+    std::lock_guard lock(impl_->mutex);
+    auto compiled = impl_->compiler.CompileGrammar(source);
+    if (!close.empty()) {
+        Json content{{"type", "grammar"}, {"grammar", source}};
+        content = Json{{"type", "sequence"}, {"elements", Json::array({
+            Json{{"type", "any_text"}, {"excludes", Json::array({close})}},
+            Json{{"type", "const_string"}, {"value", close}},
+            Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,8}"}}, content})}};
+        compiled = impl_->compiler.CompileStructuralTag(
+            Json{{"type", "structural_tag"}, {"format", content}}.dump());
+    }
+    std::unique_ptr<StringConstraintState> strings;
+    if (body.kind == StructuredOutputKind::JsonSchema) {
+        strings = std::make_unique<StringConstraintState>(normalize_json_schema(body.schema), close);
+        if (!strings->has_constraints()) strings.reset();
+    }
+    xgrammar::GrammarMatcher matcher(compiled);
+    if (!continuation.empty() && !matcher.AcceptString(continuation))
+        throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                           "assistant continuation is not a prefix of the tool grammar");
+    return std::shared_ptr<GrammarState>(new GrammarState(std::make_unique<GrammarState::Impl>(
+        std::move(matcher), impl_->tokenizer.GetVocabSize(),
+        impl_->vocabulary, impl_->stops, std::move(strings))));
 }
 } // namespace ninfer::text

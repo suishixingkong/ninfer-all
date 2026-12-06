@@ -1,13 +1,18 @@
 #pragma once
 
-// Products of GGUF block matrices (QType::GGUF_*, QuantLayout::GgufBlocks). Every product quantizes
+// Products of GGUF block matrices (QType::GGUF_*, QuantLayout::GgufBlocks). The default route quantizes
 // its activation to ggml's q8_1 exactly as llama.cpp does -- that is the format's arithmetic, so it
 // happens whatever the Use's policy says -- and accumulates in FP32: ggml's vector kernel through
 // eight columns (PTQ1_0's own kernels through gguf::vector_columns), its integer tensor-core kernel
 // above.
+// Explicit experiment NINFER_GGUF_PREFILL_MXFP8=1 admits per-32 E4M3/E8M0 operands
+// at >=256 columns on sm120, with FP32 accumulation; default off. Narrow calls and
+// unsupported formats/devices retain q8_1. This adds quantization error, including
+// for A16Only Uses whose GGUF arithmetic already otherwise requires q8_1.
 
 #include "core/arena.h"
 #include "core/qtype.h"
+#include "ninfer/ops/linear_policy.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -58,6 +63,10 @@ struct GgufShape {
                                                        std::int32_t min_tokens,
                                                        std::int32_t max_tokens);
 
+[[nodiscard]] std::size_t gguf_linear_add_workspace_bytes(const GgufShape& shape,
+                                                           std::int32_t first,
+                                                           std::int32_t last);
+
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
 // (and once more per distinct input gather). A caller that already holds x's vector activation
 // (gguf::quantize_vector_activation of x without a gather, not transposed) passes it as
@@ -66,7 +75,8 @@ struct GgufShape {
 // (gguf::vector_activation_transposed).
 void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                   WorkspaceArena& workspace, cudaStream_t stream,
-                  const void* quantized_x = nullptr);
+                  const void* quantized_x = nullptr,
+                  LinearPolicy policy = LinearPolicy::A16Only);
 
 // One product of gguf_vector_project: `weight` times a planar vector activation
 // (gguf::quantize_vector_activation, transposed where gguf::vector_activation_transposed says so)
@@ -86,15 +96,17 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
                          cudaStream_t stream);
 
 void gguf_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
-                 cudaStream_t stream);
+                 cudaStream_t stream, LinearPolicy policy = LinearPolicy::A16Only);
 void gguf_linear_add(const Tensor& x, const Weight& w, Tensor& residual,
-                     WorkspaceArena& workspace, cudaStream_t stream);
+                     WorkspaceArena& workspace, cudaStream_t stream,
+                  LinearPolicy policy = LinearPolicy::A16Only);
 
 // out = act(gate x) * (up x), act SiLU unless `activation` says GELU (tanh). `up` null means
 // `gate` is one [gate; up] parent of 2 * out rows.
 void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& out,
                  WorkspaceArena& workspace, cudaStream_t stream,
-                 gguf::GateActivation activation = gguf::GateActivation::Silu);
+                 gguf::GateActivation activation = gguf::GateActivation::Silu,
+                 LinearPolicy policy = LinearPolicy::A16Only, void* output_activation = nullptr);
 // `up` null: `gate` is the one [gate; up] parent.
 [[nodiscard]] std::size_t gguf_swiglu_workspace_bytes(const GgufShape& gate, const GgufShape* up,
                                                       std::int32_t min_tokens,

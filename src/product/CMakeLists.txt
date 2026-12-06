@@ -20,7 +20,7 @@ add_library(ninfer_product_logging STATIC
   logging/startup_log.cpp
 )
 ninfer_internal_includes(ninfer_product_logging)
-target_link_libraries(ninfer_product_logging PUBLIC spdlog::spdlog PRIVATE ninfer_media_decode)
+target_link_libraries(ninfer_product_logging PUBLIC spdlog::spdlog kvmem PRIVATE ninfer_media_decode)
 
 # Launch configuration files (--config) and their option layers. Plain C++: the portable launcher
 # reads the same files before it loads a CUDA backend.

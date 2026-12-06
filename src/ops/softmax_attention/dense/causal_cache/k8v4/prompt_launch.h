@@ -11,7 +11,15 @@ struct PagedKVLayerView;
 struct PagedKVBatchLayerView;
 } // namespace ninfer
 
+namespace ninfer::ops { struct PromptPageLseTile; }
+
 namespace ninfer::ops::detail {
+
+void causal_attention_prompt_k8v4_launch(const Tensor& q, const Tensor& k, const Tensor& v,
+                                         const Tensor& positions, const Tensor& valid_columns,
+                                         const Tensor& table_rows, float scale,
+                                         PagedKVBatchLayerView cache, Tensor& out,
+                                         cudaStream_t stream, const PromptPageLseTile& page_lse);
 
 void causal_attention_prompt_k8v4_launch(const Tensor& q, const Tensor& k, const Tensor& v,
                                         const Tensor& positions, const Tensor& valid_columns,

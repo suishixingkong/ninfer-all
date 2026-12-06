@@ -1,4 +1,8 @@
+#include "models/qwen3_5/program/native_feedback_workspace.h"
+#include "models/qwen3_5/program/native_graph_feedback.h"
 #pragma once
+#include "models/qwen3_5/program/storage/kvmem_snapshot.h"
+#include "kvmem/query_policy.hpp"
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "models/qwen3_5/program/internal.h"
@@ -7,6 +11,16 @@
 #include "core/device_snapshot.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
+#include "kvmem/memory_contract.hpp"
+#include "kvmem/prefix_checkpoint.hpp"
+#include "kvmem/checkpoint_policy.hpp"
+#include "kvmem/checkpoint_image.hpp"
+#include "kvmem/raw_kv_store.hpp"
+#include "kvmem/kvmem_store.hpp"
+#include "kvmem/mean_key_retrieval.hpp"
+#include "kvmem/graph_recall.hpp"
+#include "kvmem/page_softmax_cuda.hpp"
+#include "kvmem/spill_io.hpp"
 #include "core/disk_kv_bridge.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_kv_arena.h"
@@ -18,12 +32,17 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/program/graft_injection.h"
+#include "models/qwen3_5/program/native_query_owner.h"
+#include "models/qwen3_5/program/native_layerwise_request.h"
+#include "models/qwen3_5/program/storage/layerwise_source.h"
 
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/storage/draft_context.h"
 #include "models/dspine/drafter.h"
 #include "models/qwen3_5/program/storage/host_kv_store.h"
 #include "models/qwen3_5/program/storage/kv_store.h"
+#include "models/qwen3_5/program/storage/layerwise_kv_state.h"
+#include "models/qwen3_5/program/storage/checkpoint_buffer_pool.h"
 #include "models/qwen3_5/program/storage/state_store.h"
 #include "models/qwen3_5/program/prefix/hybrid_cache.h"
 #include "models/qwen3_5/program/prefix_identity.h"
@@ -57,11 +76,13 @@
 #include <vector>
 
 namespace ninfer::models::qwen3_5::detail {
+class KvmemPayloadBudget;
 
 using runtime::MaskedWidthController;
 using runtime::MaskedWidthSignal;
 using runtime::MtpAdaptiveBatchController;
 using runtime::MtpAdaptiveSignal;
+using runtime::NgramCopySignal;
 using PreparedPromptData    = qwen3_5::PreparedPromptData;
 using RewriteCheckpointKind = qwen3_5::RewriteCheckpointKind;
 using RewriteCheckpointSpec = qwen3_5::RewriteCheckpointSpec;
@@ -226,6 +247,8 @@ branch_extent(const std::vector<runtime::ReadBranch>* branches) noexcept {
 }
 
 struct RequestBasePlanImpl {
+    std::uint64_t memory_payload_reservation = 0, publication_order = 0;
+    std::uint64_t memory_payload_envelope = 0;
     runtime::RequestPlanSummary summary;
     detail::PhysicalDemand root_demand;
     runtime::PrefillWork root_rebuild_work;
@@ -233,6 +256,7 @@ struct RequestBasePlanImpl {
     qwen3_5::PreparedContextCache context_cache;
     ops::SamplingConfig sampling;
     std::shared_ptr<text::GrammarState> grammar;
+    std::optional<TokenId> suppressed_tool_open;
     // The request asked for each generated token's log probability.
     bool logprobs = false;
     // With logprobs: the token ids read out exactly on the first generated token.
@@ -254,6 +278,7 @@ struct RequestBasePlanImpl {
     qwen3_5::detail::PrefixShortlistDigests prefix_digests;
     std::uint32_t prefix_identity_tag = 0;
     bool allow_prefix_reuse           = false;
+    bool allow_memory_reuse = false;
 };
 
 // Program-owned physical planning state shared by request materialization and active capture.
@@ -303,6 +328,9 @@ struct ResourceCandidateState {
 };
 
 struct AdmissionCandidateImpl : ResourceCandidateState {
+    std::uint64_t memory_payload_reservation = 0, publication_order = 0;
+    std::uint64_t memory_payload_envelope = 0;
+    std::uint64_t memory_payload_root_envelope = 0;
     MtpBridgeMode mtp_bridge = MtpBridgeMode::None;
     bool prepare_mtp         = false;
     std::optional<VisionPrefillPlan> vision;
@@ -310,6 +338,7 @@ struct AdmissionCandidateImpl : ResourceCandidateState {
     std::vector<CaptureGroup> shared_candidates;
     ops::SamplingConfig sampling;
     std::shared_ptr<text::GrammarState> grammar;
+    std::optional<TokenId> suppressed_tool_open;
     bool logprobs                             = false;
     std::vector<TokenId> readout_tokens;
     std::uint32_t penalized_prompt_tokens     = 0;
@@ -323,6 +352,9 @@ struct AdmissionCandidateImpl : ResourceCandidateState {
     std::uint32_t root_rebuild_tail_begin = 0;
     // A root whose prefix [0, frontier) the disk tier can restore; zero otherwise.
     std::uint32_t disk_restore_frontier   = 0;
+    std::uint32_t memory_restore_frontier = 0;
+    std::uint64_t memory_restore_generation = 0;
+    bool allow_memory_reuse = false;
     bool text_retained_tail_release       = false;
     bool backend_retained_tail_release    = false;
     std::optional<std::uint32_t> graft_shared_slot_index;
@@ -336,6 +368,7 @@ struct HybridQuoteImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
     std::shared_ptr<text::GrammarState> grammar;
+    std::optional<TokenId> suppressed_tool_open;
     bool logprobs                             = false;
     std::vector<TokenId> readout_tokens;
     std::uint32_t penalized_prompt_tokens     = 0;
@@ -521,6 +554,243 @@ struct DecodeGraphFamily {
 // Target model continuation for one logical sequence. This state remains meaningful after the
 // request which produced it has finished, so it is deliberately separate from request lifecycle,
 // output, sampling, and round-control state.
+struct KvmemPrefixCheckpoint {
+    // A capture origin denotes the entire sealed recovery point, including
+    // its native/policy state. Forks preserve it; a new capture gets a new one.
+    std::uint64_t immutable_origin = 0, last_used = 0;
+    std::shared_ptr<const kvmem::KvSnapshot> kv_snapshot;
+    kvmem::LrfuState history;
+    kvmem::GraphSnapshot graph;
+    kvmem::AttentionFeedbackSnapshot feedback;
+    kvmem::OutputSampleState attention_scope;
+    kvmem::CheckpointIdentity identity;
+    std::vector<TokenId> prefix;
+    ResidentPrefixIdentity prefix_identity;
+    std::array<std::uint64_t, 2> prefix_digest{};
+    std::vector<std::uint64_t> resident_pages;
+    KvmemLayerViews layer_views;
+    frontend::Sha256Digest layer_view_digest{};
+    std::shared_ptr<const NativeCanonicalHistoryVersion> canonical_source;
+    std::shared_ptr<NativeSourceVersionCharge> metadata_charge;
+    std::vector<float> mean_tail;
+    std::shared_ptr<PinnedHostBuffer> state;
+    // Native images share the KV disk account. Spread also demotes inactive
+    // records within the active history; execution leases stay pinned.
+    kvmem::SpillExtent cold_state;
+    std::uint64_t cold_tag = 0, cold_payload_bytes = 0;
+    static std::uint64_t identity_bytes(const kvmem::CheckpointIdentity& value) noexcept {
+        return value.backend.backend.capacity() + value.backend.revision.capacity() +
+            value.backend.model.capacity() + value.backend.state_schema.capacity() +
+            value.layout.format.capacity() + 5 + value.layout.planes.capacity()*sizeof(kvmem::PayloadPlane);
+    }
+    std::uint64_t metadata_bytes() const noexcept {
+        return sizeof(*this) + (kv_snapshot ? kv_snapshot->metadata_bytes() : 0) +
+            identity_bytes(identity) + prefix_identity.allocated_bytes() +
+            prefix.capacity()*sizeof(TokenId) + resident_pages.capacity()*sizeof(uint64_t) +
+            mean_tail.capacity()*sizeof(float) + history.scores->capacity()*sizeof(double) + graph.bytes() + feedback.bytes() +
+            layer_views.allocated_bytes()-(layer_views.feedback?layer_views.feedback->allocated_bytes():0);
+    }
+    std::uint64_t state_bytes() const noexcept { return state ? state->size() : cold_tag ? cold_payload_bytes : cold_state.size(); }
+    void read_state(void* destination, size_t bytes) const {
+        if (bytes != state_bytes()) throw std::logic_error("checkpoint state size mismatch");
+        if (cold_tag) kvmem::read_checkpoint_image(cold_state, cold_tag, {{destination, bytes}});
+        else cold_state.read(0, destination, bytes);
+    }
+};
+
+struct KvmemCheckpointRecord {
+    kvmem::CheckpointPurpose purposes = kvmem::CheckpointPurpose::None;
+    std::shared_ptr<KvmemPrefixCheckpoint> data;
+    kvmem::CheckpointInfo checkpoint_info() const {
+        return {data ? data->prefix.size() : 0, purposes, data.get(),
+                data ? data->state_bytes() + data->metadata_bytes() : 0};
+    }
+};
+enum class KvmemCheckpointKind : std::uint16_t { Base, Endpoint, InputFallback, Reconstruction, ReuseAnchor, PromptTail, InputReuse, CoverageBegin = 16 };
+// Lookup priority for equal frontiers.
+inline constexpr std::array kKvmemCheckpointKinds{
+    KvmemCheckpointKind::Endpoint, KvmemCheckpointKind::Reconstruction,
+    KvmemCheckpointKind::InputFallback, KvmemCheckpointKind::Base, KvmemCheckpointKind::ReuseAnchor,
+    KvmemCheckpointKind::PromptTail, KvmemCheckpointKind::InputReuse};
+struct KvmemHistoryMatch {
+    std::size_t history;
+    KvmemCheckpointKind kind;
+    std::uint32_t frontier;
+    bool fork = false; // anonymous/shared discovery never consumes its source
+};
+
+using KvmemHostRecord = kvmem::HostKvRecord;
+
+// CPU-only preparation owns its inputs independently of the sequence. New
+// mutable buffers are published on the engine thread before GPU append begins.
+struct KvmemAppendPreparation {
+    struct Work {
+        std::vector<std::uint32_t> ids;
+        std::vector<kvmem::HostKvSource> sources;
+        std::vector<KvmemHostRecord> records;
+    };
+    std::shared_ptr<Work> work;
+    kvmem::StorageTicket ticket;
+    ~KvmemAppendPreparation() {
+        ticket.cancel();
+        try { ticket.wait(); } catch (...) {}
+    }
+};
+
+struct KvmemWindowState;
+struct NativeLayerwiseAdmission;
+enum class NativeLayerwiseCheckpointRole : std::uint8_t;
+struct KvmemHistoryPreparation {
+    struct Work {
+        kvmem::SpillExtent state_source;
+        uint64_t state_tag = 0, state_payload_bytes = 0;
+        KvmemHostRecord state;
+        std::vector<std::uint32_t> ids;
+        std::vector<kvmem::HostKvSource> sources;
+        std::vector<KvmemHostRecord> records;
+        std::vector<kvmem::HostKvLease> leases;
+        // Immutable engine-side quote: workers mutate records/leases only while
+        // this ticket is pending. Keep this quote until a cancelled read drains.
+        std::vector<std::pair<const void*,std::uint64_t>> payload_inputs;
+        std::uint64_t payload_growth = 0;
+        kvmem::StorageTicket accounting_ticket;
+        // Program-owned Waiting admission, transferred to the active owner only
+        // after the independently held source has been restored.
+        std::shared_ptr<NativeLayerwiseAdmission> layerwise_admission;
+        NativeSourceVersionCharge layerwise_restore_metadata;
+        std::shared_ptr<const NativeCanonicalHistoryVersion> layerwise_restore_source;
+        std::uint64_t layerwise_restore_epoch=0,layerwise_restore_copy_bytes=0;
+        std::uint32_t layerwise_restore_frontier=0;
+    };
+    std::shared_ptr<Work> work;
+    kvmem::StorageTicket ticket;
+    std::size_t history = 0;
+    std::uint64_t generation = 0;
+    std::optional<KvmemCheckpointKind> checkpoint;
+    KvmemCheckpointKind selected = KvmemCheckpointKind::Base;
+    std::unique_ptr<KvmemWindowState> fork;
+    bool native_ready = false;
+    // Source identity remains diagnostic provenance after this borrow ends.
+    // The independent fork then owns all bytes needed by restoration.
+    bool directory_borrowed = true;
+    // Workers own only CPU buffers/leases. Cancellation can release the engine
+    // transaction while a started read safely drains its independent sources.
+    ~KvmemHistoryPreparation();
+};
+
+struct KvmemIdleTransfer {
+    struct Work {
+        kvmem::SpillExtent destination;
+        const void* data = nullptr;
+        std::size_t bytes = 0;
+        std::uint64_t tag = 0;
+    };
+    // Only the engine owns this CUDA host allocation. A worker borrows its
+    // immutable bytes; this owner survives history eviction until completion.
+    std::shared_ptr<PinnedHostBuffer> source;
+    std::shared_ptr<Work> work;
+    kvmem::StorageTicket ticket;
+    std::size_t history = 0;
+    std::uint64_t generation = 0;
+    KvmemCheckpointKind kind = KvmemCheckpointKind::Base;
+};
+
+inline qwen3_5::TokenSpan bounded_memory_query(const PreparedPromptData& prompt, uint32_t limit) {
+    const auto source=prompt.memory_query.value_or(qwen3_5::TokenSpan{});
+    auto bounded=kvmem::bounded_query(source.begin,source.count,prompt.token_ids.size(),limit ? limit : UINT32_MAX);
+    for(const auto& item:prompt.vision_items) for(const auto& span:item.token_spans)
+        if(span.begin<=bounded.begin && bounded.begin<span.begin+span.count)
+            bounded.begin=std::min(bounded.end,span.begin+span.count);
+    return {bounded.begin,bounded.end-bounded.begin};
+}
+
+struct KvmemWindowState {
+    // Internal retention grouping only. It never authorizes native restore and
+    // has no relation to a caller's conversation/cache key.
+    std::uint64_t cache_group = 0;
+    NativeSourceVersionCharge statistics_metadata;
+    std::optional<PreparedSessionKey> session_key;
+    std::uint64_t publication_order = 0;
+    bool update_session_index = true;
+    // Compact execution slots -> original logical pages. Host records retain native
+    // packed data AND scales. They never contain a second allocation of device KV.
+    std::vector<std::uint32_t> pages;
+    std::vector<std::uint32_t> legacy_rope_moves;
+    KvmemLayerViews layer_views;
+    // Accepted metadata remains unchanged while a private destination contains
+    // mixed layer stripes. Such a destination cannot be offered to capture,
+    // Pressure, session export or a different native request.
+    bool layerwise_rewrite_pending = false;
+    std::vector<std::uint32_t> media_pages;
+    std::vector<KvmemHostRecord> archive;
+    std::vector<std::uint64_t> host_versions;
+    kvmem::MemoryStamp stamp;
+    std::uint64_t payload_bytes = 0;
+    std::uint64_t spilled_bytes = 0, restored_bytes = 0;
+    std::uint32_t removed_tokens = 0;
+    std::uint32_t swaps = 0;
+    std::unique_ptr<kvmem::RawKvStore> statistics;
+    std::unique_ptr<kvmem::KvMemStore> selector;
+    std::vector<std::vector<float>> query_rows;
+    // Mean-Q keeps the chronological FP32 sum instead of retaining token rows.
+    // The per-step device accumulator is always reseeded from this accepted state.
+    std::vector<float> query_sums;
+    kvmem::GraphSnapshot graph;
+    kvmem::AttentionFeedback feedback;
+    kvmem::OutputSampleState attention_scope;
+    std::uint32_t output_begin=0;
+    std::shared_ptr<const std::vector<kvmem::GraphMessageSpan>> request_messages;
+    std::int32_t think_open=-1,think_close=-1;
+    std::uint32_t statistics_frontier = 0;
+    std::uint32_t query_tokens = 0;
+    std::uint32_t query_begin = 0, query_end = 0;
+    // QueryReplay owns the exact pre-Query execution state. PromptTail is a
+    // separate optional reuse point, or an alias leasing its earlier substitute.
+    // InputReuse independently retains a deeper structural input boundary when
+    // conservative template rewrite recovery requires an earlier InputFallback.
+    kvmem::CheckpointCatalog<KvmemCheckpointRecord> checkpoints{kvmem::CheckpointLimits{7}};
+    // Required by the current Query/restore, independently of cache directory
+    // aliases. Released only after accepted Begin (or drained cancellation).
+    std::shared_ptr<KvmemPrefixCheckpoint> execution_checkpoint;
+    // Native Query owns this mutable unpublished record. Quote it without
+    // creating another HostKvRecord alias (which would force a second COW).
+    std::uint64_t execution_auxiliary_bytes = 0;
+    kvmem::CheckpointArchive<KvmemCheckpointRecord> coverage;
+    kvmem::CheckpointCapturePlan capture_plan;
+    std::uint32_t reuse_anchor = 0;
+    std::uint32_t reconstruction_frontier = 0;
+    bool query_replayed = false;
+    bool query_capture = false;
+    bool query_replay_active = false;
+    std::uint32_t query_probe_swaps = 0;
+    std::vector<std::uint32_t> query_selected;
+    std::vector<std::uint32_t> query_required;
+    std::uint32_t pending_window_begin = 0, pending_window_end = 0;
+    std::uint64_t pending_io_epoch = 0;
+    std::unique_ptr<KvmemAppendPreparation> pending_append;
+    std::unique_ptr<NativeLayerwiseRequest> layerwise_request;
+    std::shared_ptr<NativeSourceVersionAccount> source_versions;
+    // Non-null only while this accepted canonical prefix remains unchanged.
+    std::shared_ptr<const NativeCanonicalHistoryVersion> canonical_source;
+    kvmem::StorageTicket pending_window_io;
+    std::uint64_t pending_window_payload_growth = 0;
+    // Last member: abort/drain the transaction before its source archive dies.
+    std::unique_ptr<kvmem::MemorySession> pending_window;
+};
+inline std::vector<KvmemCheckpointKind> checkpoint_kinds(const KvmemWindowState& window) {
+    std::vector<KvmemCheckpointKind> result(kKvmemCheckpointKinds.begin(), kKvmemCheckpointKinds.end());
+    for (size_t i=0; i<window.coverage.slots(); ++i) if (window.coverage.at(i) && window.coverage.at(i)->record.data)
+        result.push_back(KvmemCheckpointKind(unsigned(KvmemCheckpointKind::CoverageBegin)+i));
+    return result;
+}
+struct KvmemCoverageTransfer {
+    std::shared_ptr<KvmemPrefixCheckpoint> checkpoint;
+    std::shared_ptr<PinnedHostBuffer> source;
+    kvmem::SpillExtent destination;
+    kvmem::StorageTicket ticket;
+    ~KvmemCoverageTransfer() { ticket.cancel(); try { ticket.wait(); } catch (...) {} }
+};
+
 struct SequenceState {
     std::optional<SequenceKVBundle> kv;
     ActiveStateBinding state;
@@ -536,9 +806,12 @@ struct SequenceState {
     qwen3_5::detail::ResidentPrefixIdentity prefix_identity;
     qwen3_5::detail::PrefixShortlistDigests prefix_digests;
     std::int32_t rope_delta               = 0;
+    KvmemWindowState window;
     std::uint32_t text_kv_valid           = 0;
     std::uint32_t mtp_kv_valid            = 0;
     std::uint32_t dflash_context_frontier = 0;
+    // Logical lower bound of the continuous DFlash2 conditioning suffix.
+    std::uint32_t dflash_context_floor = 0;
     std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> mtp_drafts{};
     std::uint32_t mtp_draft_count = 0;
     // runtime::lookup_draft's copy source, as its distance from the end of `ledger`.
@@ -600,10 +873,8 @@ struct RequestControl {
     // runtime::draft_sampling(sampling_host): the request's MTP proposal sampler.
     ops::SamplingConfig draft_sampling_host;
     std::shared_ptr<text::GrammarState> grammar;
-    // With a grammar: whether its masks are cheap enough for its rounds to verify drafts, and
-    // while they are not, the mask of its next token computing ahead of its next round, started
-    // at the ledger frontier it was computed for.
-    runtime::GrammarMaskCost mask_cost;
+    std::optional<TokenId> suppressed_tool_open;
+    // An ordinary decoder's next mask computed ahead at its committed ledger frontier.
     std::shared_ptr<runtime::GrammarMaskJob> next_mask;
     std::uint32_t next_mask_frontier = 0;
     std::chrono::steady_clock::time_point next_mask_started;
@@ -619,9 +890,13 @@ struct RequestControl {
     MtpAdaptiveSignal mtp_signal;
     // Adaptive MTP with a masked drafter: what this request's rounds commit at either width.
     MaskedWidthSignal masked_signal;
+    NgramCopySignal ngram_signal;
     detail::PhysicalResources active_resources;
     detail::PhysicalResources optional_resources;
     bool publish_continuation = true;
+    bool allow_memory_reuse = false;
+    std::uint64_t memory_payload_reservation = 0;
+    std::uint64_t memory_payload_envelope = 0;
     // The sequence's own output ceiling: the largest frontier its lease may ever cover, so
     // on-demand growth never leases pages the request cannot reach.
     std::uint32_t lease_ceiling = 0;
@@ -636,6 +911,9 @@ struct RequestControl {
 
     struct Prefill {
         PreparedPromptData prompt;
+        // Declared after prompt: drain/retire execution before its immutable
+        // public-input owner is destroyed. No caller-selected tensor survives.
+        std::unique_ptr<NativeLayerwiseProgramQuery> layerwise_query;
         std::optional<VisionPrefillPlan> vision_plan;
         std::unique_ptr<execution::VisionPrefillSession> vision;
         std::vector<CaptureGroup> capture_groups;
@@ -647,7 +925,11 @@ struct RequestControl {
         // not the restore succeeds; after a failed restore the prefill recomputes [0, frontier)
         // and keeps those tokens out of its reports, so the admitted suffix stays exact.
         std::uint32_t disk_restore_frontier = 0;
+        std::uint32_t memory_restore_frontier = 0;
+        std::uint64_t memory_restore_generation = 0;
+        bool waiting_for_storage = false;
         std::uint32_t hidden_replay_tokens  = 0;
+        std::optional<std::uint32_t> actual_reused_prompt_tokens;
         std::uint32_t prompt_tokens         = 0;
         std::uint32_t initial_mtp_extent    = 0;
         // A request without drafting runs the drafter's prompt work (the MTP bridge and KV, the
@@ -657,6 +939,7 @@ struct RequestControl {
         double elapsed_seconds              = 0.0;
         bool prepare_mtp                    = false;
         ReusePath reuse                     = ReusePath::Root;
+        PrefixReusePath reported_reuse_path  = PrefixReusePath::Root;
         MtpBridgeMode mtp_bridge            = MtpBridgeMode::None;
         // Set once a batched pass (advance_prefill_batch) has computed the rest of the prompt:
         // the KV and state reach the prompt frontier, and the sampled token waits here for the
@@ -680,25 +963,32 @@ struct RequestControl {
 
     std::optional<Prefill> prefill;
 
+    // Snapshot completed prefill work before normal completion or cancellation retires it.
+    void snapshot_prefill_timings() noexcept;
+
     // Returns the request slot to Empty once its lane's resources have been released. Nothing of
-    // the request survives into the lane's next one: its grammar and its logprob switch belong to
-    // the request, whichever admission path installs the next.
+    // the request survives into the lane's next one: its grammar, its tool-open ban, and its
+    // logprob switch belong to the request, whichever admission path installs the next.
     void retire() noexcept {
         prefill.reset();
+        ngram_build.reset();
         lifecycle            = Lifecycle::Empty;
         pending              = {};
-        mask_cost            = {};
         next_mask_frontier   = 0;
         logprobs             = false;
         branches.reset();
         active_resources     = {};
         optional_resources   = {};
         publish_continuation = true;
+        allow_memory_reuse = false;
+        memory_payload_reservation = 0;
+        memory_payload_envelope = 0;
         lease_settled        = false;
         lease_space_limited  = false;
         lease_minimum_target = {};
         lease_ceiling        = 0;
         grammar.reset();
+        suppressed_tool_open.reset();
         next_mask.reset();
     }
 };
@@ -801,6 +1091,12 @@ public:
     // True while this sequence waits for a media item submitted to a concurrent overlay window:
     // the lane must not be given a prefill unit, and every other lane keeps running.
     [[nodiscard]] bool vision_pending(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] bool memory_pending(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] bool prepare_decode_memory(SequenceHandle sequence);
+    [[nodiscard]] std::uint32_t memory_control_chunk() const noexcept;
+    [[nodiscard]] std::uint32_t memory_control_chunk(SequenceHandle) const noexcept;
+    [[nodiscard]] bool prepare_control_memory(SequenceHandle sequence, std::uint32_t tokens);
+    [[nodiscard]] bool cancel_memory_ready(SequenceHandle sequence) noexcept;
     void update_sampling(SequenceHandle sequence, const ResolvedSamplingParameters& sampling);
     [[nodiscard]] StructuredReadiness structured_readiness(SequenceHandle sequence);
     [[nodiscard]] bool wait_context_transfer() noexcept;
@@ -881,6 +1177,7 @@ public:
     // prefix cache's tail copies.
     [[nodiscard]] KVPageEntitlement prefix_cache_copy_headroom() const noexcept;
     [[nodiscard]] bool isolated_request_feasible(const RequestBasePlan& base) const noexcept;
+    [[nodiscard]] bool temporary_request_feasible(const RequestBasePlan& base) const noexcept;
 
     [[nodiscard]] bool hybrid_prefix_cache() const noexcept { return hybrid_ != nullptr; }
 
@@ -939,11 +1236,44 @@ public:
     void reset_memory_peaks() noexcept;
 
     friend struct qwen3_5::detail::PressurePlanningSessionImpl;
+    friend class WindowMemoryBackend;
+    friend class WindowMemoryTransfer;
+    friend class NativeLayerwiseProgramQuery;
+    friend class NativeLayerwiseQueryFixture;
+    friend class NativeLayerwiseRequest;
+    friend class NativeLayerwiseResidentPressure;
+    friend class NativeLayerwiseDecodePreparation;
+    friend class NativeLayerwiseOutputCohort;
+    // This internal boundary owner admits its Host COW before native writes.
+    friend class NativeLayerwiseMtpBoundary;
 
     const execution::Parameters& parameters;
     DeviceContext& device;
     const std::uint32_t capacity;
     const std::uint32_t kv_capacity;
+    const std::uint32_t kvmem_window_tokens;
+    KvmemOptions kvmem_options;
+    std::uint32_t estimated_hot_capacity = 0;
+    bool automatic_checkpoint_budget = false;
+    bool automatic_staging_budget = false;
+    std::uint32_t layerwise_query_chunk = 0;
+    std::uint64_t layerwise_min_transfer_bytes = 0;
+    std::uint64_t count_evictions = 0, count_demotions = 0, metadata_evictions = 0;
+    const kvmem::LayerwiseKeepBands layerwise_keep_bands;
+    std::optional<Tensor> layerwise_query_storage;
+    std::vector<Tensor> layerwise_query_extra_storage;
+    kvmem::HostKvStorage memory_payload_storage;
+    uint64_t memory_snapshot_capture_bytes=0, memory_snapshot_view_bytes=0;
+    uint64_t memory_snapshot_tail_copy_bytes=0;
+    kvmem::HostKvStorage memory_transfer_storage; // bounded CPU scratch through GPU publication
+    kvmem::HostKvStorage memory_state_staging; // one admitted state-image read at a time
+    // Declared before the queue: shutdown joins workers before freeing their
+    // engine-owned pinned source, even if its original history was evicted.
+    std::unique_ptr<KvmemIdleTransfer> memory_idle_transfer;
+    std::vector<std::weak_ptr<KvmemHistoryPreparation::Work>> memory_history_work;
+    bool memory_idle_requested = false;
+    std::unique_ptr<kvmem::StorageIoQueue> memory_io;
+    std::uint64_t memory_retained_budget = 0; // logical payload; physical H/D remain separate
     const std::uint32_t max_concurrency;
     // Frozen context-cache shape: an engaged host budget has already resolved host_state_slots,
     // host_kv_capacity_bytes and the long-anchor count on the plan this Program was built from.
@@ -1054,12 +1384,51 @@ public:
     std::optional<dspine::Drafter> dspine_drafter;
     qwen3_5::RoundState io;
     Tensor prefill_hidden;
+    std::optional<execution::MemoryStatistics> memory_statistics;
+    std::optional<execution::MemoryStatistics> memory_candidate_statistics;
+    std::unique_ptr<PinnedHostBuffer> memory_candidate_host;
+    std::unique_ptr<PinnedHostBuffer> memory_statistics_host;
+    std::shared_ptr<KvmemCheckpointBufferPool> memory_checkpoint_pool =
+        std::make_shared<KvmemCheckpointBufferPool>();
+    std::unique_ptr<kvmem::PageSoftmaxCuda> memory_query_scorer;
+    std::vector<std::unique_ptr<kvmem::PageSoftmaxCuda>> memory_query_extra_scorers;
+    std::shared_ptr<kvmem::GraphStatisticsBudget> memory_graph_budget=
+        std::make_shared<kvmem::GraphStatisticsBudget>(256u<<20);
+    // One fixed partition per Program, shared by every active/retained history,
+    // immutable checkpoint and same-Program fork. Clearing a history cannot
+    // free metadata still held by an external checkpoint lease.
+    std::shared_ptr<NativeSourceVersionAccount> layerwise_source_account;
+    std::shared_ptr<NativeSourceVersionAccount> layerwise_feedback_account;
+    // One full tape/index/scorer transaction, retained through all Query yields.
+    NativeLayerwiseQueryWorkSlot layerwise_query_work;
+    NativeSourceVersionCharge layerwise_query_feedback_pool;
+    // Reused transfer staging is bounded by the physical window. Durable history
+    // uses ordinary host RAM, so pinned allocation count does not grow with H.
+    std::unique_ptr<PinnedHostBuffer> memory_kv_staging;
+    std::array<std::int32_t, 4> memory_statistics_ranges{};
+    // Immutable Program-owned source for every Output rank/owner upload.
+    // Distinct from mutable PF controls and request-private Query ranges.
+    const std::array<std::int32_t,4> memory_candidate_ranges;
+    // Program-stable Q/control and pinned epoch backing outlive ALL cached graphs.
+    // Persistent DeviceArena members precede this member too. Never move/rebind it
+    // while graph definitions/executables exist.
+    std::unique_ptr<NativeLayerwiseGraphFeedbackStorage> layerwise_graph_feedback;
+        // Inactive sealed Host snapshots. Exact content and native checkpoint
+    // identity decide reuse; client affinity keys never identify these entries.
+    std::vector<std::optional<KvmemWindowState>> memory_histories{16};
+    std::uint64_t memory_history_hits = 0, memory_history_misses = 0, memory_history_evictions = 0;
+    std::uint64_t memory_cache_below_minimum = 0, memory_cache_candidate_tokens = 0;
+    std::uint64_t memory_history_retention_evictions = 0;
+
     std::optional<Tensor> score_hidden;
     Tensor sampling_config;
     // Each lane's MTP proposal sampler; unbound without MTP or --gumbel-sampling.
     Tensor draft_sampling_config;
     Tensor token_counts;
     std::unique_ptr<qwen3_5::StructuredRound> structured_round;
+    // One allow-mask shared by every default-none request. Built on the first such request.
+    DeviceBuffer suppressed_tool_open_mask;
+    std::optional<TokenId> suppressed_tool_open_id;
 
     std::vector<SequenceState> continuation_states;
     std::vector<ContinuationSlot> continuation_slots;
@@ -1366,6 +1735,7 @@ private:
         bool cancel_pending                 = false;
         bool prepared                       = false;
         bool terminal                       = false;
+        std::unique_ptr<KvmemHistoryPreparation> memory_history;
     };
 
     std::uint64_t next_materialization_id_ = 1;
@@ -1869,6 +2239,7 @@ private:
     void install_sampling(SequenceState& sequence, RequestControl& request,
                           const ops::SamplingConfig& config,
                           std::span<const TokenId> penalized = {});
+    void ensure_suppressed_tool_open_mask(TokenId token);
     void set_device_i32(Tensor& tensor, std::int32_t value);
     // Writes the adapter scales `prompt` runs under to the lane scales of the sequence's KV table
     // row on every rank, ahead of its passes; a no-op without adapters.
@@ -1941,15 +2312,12 @@ private:
     // round's row order. wrap_pending reports them on the PendingBatch: the Engine ends those
     // requests and commits the other rows.
     std::array<bool, kMaximumConcurrency> numerical_faults{};
-    // The drafts a lane's round may verify: none for a structured lane whose masks cost more than
-    // a verification hides, so its round computes one mask for it.
-    [[nodiscard]] static std::uint32_t speculative_extent(const RequestControl& request) noexcept;
     // The lane's next mask computed ahead (structured_readiness), handed to the round when it
     // verifies no drafts; otherwise none and the round starts the lane's masks itself.
     [[nodiscard]] std::shared_ptr<runtime::GrammarMaskJob>
     take_next_mask(RequestControl& request, const SequenceState& sequence, std::uint32_t extent);
-    // After a round: rethrows a mask job's error and updates each structured lane's mask cost.
-    void observe_masks(std::span<const std::uint32_t> lanes);
+    // After a round: rethrows a mask job's error before tokens can be published.
+    void check_masks();
     void mark_workspace_usage(std::size_t phase_bytes) noexcept;
     [[nodiscard]] std::vector<NgramProposer::Match>
     propose_ngram(std::span<const std::uint32_t> lanes,
@@ -1976,6 +2344,118 @@ private:
                                         std::uint32_t backend_pages);
     void bind_sequence_kv(SequenceState& sequence);
     void unbind_sequence_kv(SequenceState& sequence) noexcept;
+    bool prepare_memory_append(SequenceState& sequence, std::uint32_t begin, std::uint32_t end,
+                               bool allow_pending);
+    bool prepare_window(SequenceState& sequence, std::uint32_t begin, std::uint32_t end,
+                        bool force_selection = false, bool allow_pending = false,
+                        kvmem::SelectionReason reason = kvmem::SelectionReason::PrefillPressure);
+    void begin_layerwise_query(SequenceState&,RequestControl&,execution::PrefillContext&,
+        std::uint64_t request_id,std::shared_ptr<KvmemPrefixCheckpoint>,NativeLayerwiseQueryResources);
+    void begin_layerwise_request(SequenceState&,RequestControl&,std::uint64_t request_id,
+        kvmem::LayerwiseRequestEnvelope,NativeLayerwiseRequestOptions);
+    kvmem::LayerwiseRequestEnvelope layerwise_envelope(const PreparedPromptData&,std::uint32_t output_tokens) const;
+    void activate_layerwise_request(SequenceState&,RequestControl&,std::uint32_t output_tokens);
+    kvmem::LayerwiseMemoryCatalog layerwise_catalog(SequenceState&);
+    std::unique_ptr<NativeLayerwisePressure> start_layerwise_pressure(SequenceState&,
+        const std::vector<kvmem::LayerwisePressureChoice>&,NativeSourceVersionCharge&);
+    void compact_layerwise_pressure(SequenceState&,const std::vector<kvmem::LayerwisePressureChoice>&);
+    std::shared_ptr<const NativeCanonicalHistoryVersion> freeze_canonical_source(SequenceState&);
+    std::shared_ptr<const NativeCanonicalHistoryVersion> freeze_canonical_source(
+        SequenceState&,NativeSourceVersionCharge* admitted);
+    void archive_memory_window(SequenceState& sequence);
+    qwen3_5::TokenSpan memory_query_span(const PreparedPromptData& prompt) const;
+    LayerwisePromptPolicy layerwise_policy_at_source(const PreparedPromptData&,std::uint32_t,const KvmemPrefixCheckpoint*) const;
+    kvmem::LayerwiseRequestEnvelope layerwise_envelope(const PreparedPromptData&,std::uint32_t,TokenSpan,bool) const;
+    void bind_layerwise_request_source(PreparedPromptData&,std::uint32_t,const KvmemPrefixCheckpoint*) const;
+    bool memory_query_probe(const SequenceState& sequence, std::uint32_t prompt_tokens) const;
+    [[nodiscard]] std::uint32_t memory_checkpoint_frontier(const SequenceState& sequence,
+        std::uint32_t prompt_tokens, bool allow_reuse) const;
+    void capture_memory_prefix(SequenceState& sequence, std::uint32_t chunk_tokens, bool query_checkpoint);
+    bool skip_memory_tail_checkpoint(SequenceState& sequence, std::uint32_t prompt_tokens);
+    std::uint32_t memory_input_reuse_frontier(const PreparedPromptData& prompt) const;
+    bool reuse_memory_input_checkpoint(SequenceState& sequence, std::uint32_t frontier,
+                                        std::uint32_t fallback, bool query_protected);
+    void capture_memory_input_reuse(SequenceState& sequence, std::uint32_t chunk_tokens,
+                                     std::uint32_t frontier, std::uint32_t fallback,
+                                     bool query_protected) noexcept;
+    bool complete_memory_checkpoint(const SequenceState& sequence, const KvmemPrefixCheckpoint& checkpoint) const;
+    void prune_completed_memory_checkpoints(SequenceState& sequence);
+    std::unique_ptr<KvmemPrefixCheckpoint> capture_memory_checkpoint(SequenceState& sequence, bool optional = false);
+    std::unique_ptr<KvmemPrefixCheckpoint> capture_memory_checkpoint(SequenceState& sequence,
+        NativeLayerwiseCheckpointRole role,bool optional = false);
+    std::uint64_t native_checkpoint_policy_bytes() const;
+    void prepare_layerwise_admission(MaterializationTransaction&,
+        const KvmemPrefixCheckpoint*,const KvmemWindowState*);
+    void capture_memory_coverage(SequenceState& sequence, uint32_t chunk_tokens) noexcept;
+    bool skip_memory_coverage(const SequenceState& sequence) const;
+    void progress_checkpoint_coverage(KvmemWindowState& window, bool force = false);
+    void checkpoint_memory_room(KvmemWindowState& window, size_t bytes, bool optional = false);
+    std::unique_ptr<KvmemCoverageTransfer> memory_coverage_transfer;
+    bool retained_history_pinned(std::size_t slot) const;
+    std::optional<std::uint64_t> oldest_retained_checkpoint(std::optional<std::uint32_t> hot_limit) const;
+    bool evict_retained_checkpoint(std::optional<std::uint32_t> hot_limit);
+    void trim_hot_checkpoints();
+    bool reclaim_idle_metadata(std::uint64_t shortfall);
+    void capture_memory_endpoint(SequenceState& sequence, const RequestControl& request) noexcept;
+    void capture_memory_rewrite(SequenceState& sequence, KvmemCheckpointKind kind) noexcept;
+    void capture_memory_reconstruction_if_ready(SequenceState& sequence);
+    std::shared_ptr<KvmemPrefixCheckpoint>& memory_checkpoint_slot(KvmemWindowState& window,
+                                                                KvmemCheckpointKind kind);
+    const KvmemPrefixCheckpoint* memory_checkpoint(const KvmemWindowState& window,
+                                                   KvmemCheckpointKind kind) const;
+    bool memory_user_already_evaluated(const PreparedPromptData& prompt, std::uint32_t frontier) const;
+    bool rewind_memory_query(SequenceState& sequence);
+    void restore_memory_prefix(SequenceState& sequence, const KvmemPrefixCheckpoint& checkpoint,
+                               bool preserve_view = false, bool allow_pending = false, bool resident_native = false);
+    // Explicit admission owner for the materialization path. Other existing
+    // callers retain their original direct restore contract and symbol.
+    void restore_memory_prefix(SequenceState& sequence, const KvmemPrefixCheckpoint& checkpoint,
+                               bool preserve_view, bool allow_pending, bool resident_native,
+                               KvmemHistoryPreparation::Work* prepared);
+    bool prepare_memory_materialization(MaterializationTransaction& transaction);
+    bool progress_memory_storage();
+    bool memory_maintenance_pending() const noexcept;
+    std::optional<KvmemHistoryMatch> memory_restorable_history(const PreparedPromptData& prompt,
+        const qwen3_5::detail::PrefixShortlistDigests* digests = nullptr) const;
+    std::unique_ptr<KvmemWindowState> fork_memory_history(const KvmemWindowState& source,
+                                                        const KvmemPrefixCheckpoint& checkpoint);
+    std::uint32_t memory_observed_prefix(const PreparedPromptData& prompt) const;
+    std::uint32_t memory_reuse_anchor(const PreparedPromptData& prompt, std::uint32_t base,
+                                     std::uint32_t observed) const;
+    void capture_memory_anchor(SequenceState& sequence, std::uint32_t chunk_tokens) noexcept;
+    void reserve_memory_history(SequenceState& sequence, RequestControl& request,
+                                uint64_t additional = 0, bool optional = false);
+    std::uint64_t borrowed_memory_history() const noexcept;
+    KvmemPayloadBudget required_memory_payload(uint64_t additional = 0,
+        const SequenceState* owner = nullptr, bool include_optional = true) const;
+    bool reclaim_optional_memory_checkpoints();
+    void enforce_memory_payload_budget(uint64_t additional = 0, bool optional = false,
+                                       bool admission = false, const SequenceState* owner = nullptr);
+    bool restore_memory_history(SequenceState& sequence, RequestControl::Prefill& staged);
+    bool admit_retained_history(std::uint32_t frontier) noexcept;
+    void retain_memory_history(SequenceState& sequence, const RequestControl& request,
+                               bool completed = false) noexcept;
+    void prepare_memory_statistics(SequenceState& sequence, std::uint32_t query_begin,
+                                   std::uint32_t query_end, std::uint32_t prompt_tokens);
+    void commit_memory_statistics(SequenceState& sequence, std::uint32_t begin,
+                                 std::uint32_t end);
+    void commit_memory_candidates(SequenceState& sequence, std::uint32_t begin,
+                                  std::uint32_t end, std::uint32_t first_column,
+                                  std::uint32_t row_width);
+    void read_memory_candidates();
+    void score_memory_query(SequenceState&, const std::vector<std::uint32_t>& mandatory,
+                            const KvmemPrefixCheckpoint* prefix = nullptr);
+    void observe_memory_attention(SequenceState&, std::uint32_t begin, std::uint32_t end,
+        std::uint32_t first_column, std::uint32_t row_width, bool prefill);
+    [[nodiscard]] std::vector<std::uint32_t> memory_image_pages(const PreparedPromptData& prompt) const;
+
+    [[nodiscard]] std::uint32_t compact_position(const SequenceState& sequence,
+                                                std::uint32_t logical) const {
+        if (logical < sequence.window.removed_tokens) {
+            throw std::logic_error("position precedes compact KV append frontier");
+        }
+        return logical - sequence.window.removed_tokens;
+    }
     void ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32_t main_tokens,
                                    std::uint32_t backend_tokens = 0);
 

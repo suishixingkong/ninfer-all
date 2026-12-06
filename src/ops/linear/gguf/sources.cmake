@@ -7,6 +7,8 @@ if(NINFER_WINDOWS_KERNEL_DLL)
 endif()
 add_library(ninfer_ggml_quants ${_ninfer_ggml_library_type}
   "${CMAKE_CURRENT_LIST_DIR}/ggml_bridge.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gguf_mxfp8.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gguf_nvfp4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_fattn.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_iq1_s.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_iq1_m.cu"
@@ -64,7 +66,7 @@ ninfer_cuda_non_rdc_archive(ninfer_ggml_quants)
 target_compile_options(ninfer_ggml_quants PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcudafe=--diag_suppress=177>)
-target_link_libraries(ninfer_ggml_quants PRIVATE ${NINFER_CUDART_TARGET} CUDA::cublas)
+target_link_libraries(ninfer_ggml_quants PRIVATE ${NINFER_CUDART_TARGET} CUDA::cublas CUDA::cublasLt)
 # In a Windows kernel-DLL build the kernel DLL links these objects (src/ops/CMakeLists.txt).
 if(NOT NINFER_WINDOWS_KERNEL_DLL)
   target_link_libraries(ninfer_ops PRIVATE ninfer_ggml_quants)

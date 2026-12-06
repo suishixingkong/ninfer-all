@@ -15,12 +15,14 @@
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/softmax_attention/dense/causal_cache/prompt_common.cuh"
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_tile.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math_constants.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 
@@ -67,13 +69,15 @@ struct CausalPromptFp8Shape {
     static_assert(SmemBytes <= shape_max_shared_bytes_per_block(TuringShapes));
 };
 
-template <typename Geometry, typename Metadata, bool TuringShapes>
+struct NoPromptPageLse {};
+
+template <typename Geometry, typename Metadata, bool TuringShapes, typename Feedback = NoPromptPageLse>
 __global__ __maxnreg__(120) void causal_attention_prompt_fp8_kernel(
     const __nv_bfloat16* __restrict__ q, const std::uint8_t* __restrict__ cache_k,
     const std::uint8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
     const __half* __restrict__ cache_v_scale, Metadata metadata,
     const std::int32_t* __restrict__ positions, float scale, __nv_bfloat16* __restrict__ out,
-    std::int32_t width) {
+    std::int32_t width, const __grid_constant__ Feedback feedback) {
     if constexpr (!shape_set_in_image(TuringShapes)) { return; } // not this image's set
     using Shape                                 = CausalPromptFp8Shape<TuringShapes>;
     constexpr int kCausalPromptFp8Br            = Shape::Br;
@@ -256,6 +260,18 @@ __global__ __maxnreg__(120) void causal_attention_prompt_fp8_kernel(
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[n][i] = 0.0F;
     }
+    // One producer lane owns two Q rows. Find their sample slots once per CTA,
+    // before the history loop. Off specialization has no row lookup or stores.
+    constexpr bool Capture = !std::is_same_v<Feedback, NoPromptPageLse>;
+    int slot0 = -1, slot1 = -1;
+    float page_sum0 = 0, page_sum1 = 0;
+    if constexpr (Capture) {
+        if (warp < ProducerWarps && !(warp & 1) && lid == 0) {
+            const int row = q0 + (warp >> 1)*16 + gid;
+            slot0 = prompt_page_lse_slot(feedback, row);
+            slot1 = prompt_page_lse_slot(feedback, row + 8);
+        }
+    }
     const float scale_l2 = scale * Log2E;
     for (int kb = 0; kb < key_blocks; ++kb) {
         const int k0 = kb * Bc;
@@ -370,6 +386,24 @@ __global__ __maxnreg__(120) void causal_attention_prompt_fp8_kernel(
                 running_m_s[row1]   = nm1;
                 alpha_s[row0]       = alpha0;
                 alpha_s[row1]       = alpha1;
+                if constexpr (Capture) {
+                    static_assert(64 % Bc == 0);
+                    // tile_l is already masked and expressed at the current running
+                    // max. When that max changes inside a page, rescale its earlier
+                    // piece by alpha; reset at each logical 64-token boundary.
+                    const bool first = k0 % 64 == 0;
+                    const bool last = (k0 + Bc) % 64 == 0 || kb + 1 == key_blocks;
+                    auto record = [&](int slot, float& acc_page, float l, float a, float m) {
+                        if (slot < 0) return;
+                        acc_page = first ? l : __fmaf_rn(acc_page, a, l);
+                        if (last) {
+                            const size_t at = (size_t(slot)*q_heads+q_head)*feedback.pages + k0/64;
+                            feedback.values[at] = acc_page > 0 ? m*scale+logf(acc_page) : -CUDART_INF_F;
+                        }
+                    };
+                    record(slot0, page_sum0, tile_l0, alpha0, nm0);
+                    record(slot1, page_sum1, tile_l1, alpha1, nm1);
+                }
             }
         } else if (!kCausalPromptFp8CompactKV && warp < ProducerWarps + VWorkerWarps) {
             const int worker_tid = tid - ProducerWarps * 32;

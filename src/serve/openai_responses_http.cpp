@@ -274,6 +274,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     GenerationService* const service = &lease.service();
     PreparedRequest prepared;
     offer_answer_now(resolved.generation);
+    monitor_media_input(req_id, "openai_responses", resolved.generation);
     try {
         prepared = service->prepare(
             resolved.generation,
@@ -297,7 +298,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
 
     const std::int64_t created = unix_time_now();
     auto lifecycle             = begin_request(make_request_log_context(
-        req_id, "openai_responses", resolved.generation, metadata, prepared));
+        req_id, "openai_responses", resolved.generation, metadata, prepared), prepared);
+    prepared.monitor_update({{"native_request_id", id}});
     resolved.generation.messages.clear();
 
     if (!request.stream) {

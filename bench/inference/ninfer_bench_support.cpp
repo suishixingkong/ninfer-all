@@ -2,6 +2,8 @@
 #include "product/hybrid_expert_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "kvmem/cli_options.h"
+#include "kvmem/keep_bands.hpp"
 #include "product/rope_yarn_options.h"
 #include "product/speculative_options.h"
 
@@ -275,6 +277,9 @@ void append_speculative_json(std::ostringstream& out, const SpeculativeStats& st
 void append_timings_json(std::ostringstream& out, const GenerationTimings& timings,
                          std::string_view indent) {
     out << indent << "\"timings\": {" << "\"prepare_seconds\": " << number(timings.prepare_seconds)
+        << ", \"first_token_seconds\": " << number(timings.first_token_seconds)
+        << ", \"prompt_wall_seconds\": " << number(timings.prompt_wall_seconds)
+        << ", \"generation_wall_seconds\": " << number(timings.generation_wall_seconds)
         << ", " << "\"vision_seconds\": " << number(timings.vision_seconds) << ", "
         << "\"prefill_seconds\": " << number(timings.prefill_seconds) << ", "
         << "\"decode_seconds\": " << number(timings.decode_seconds) << ", "
@@ -314,6 +319,12 @@ std::string usage_text(std::string_view program) {
         << "  --warmup <n>                discarded repetitions (default: " << kDefaultWarmup
         << ")\n"
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
+        << "  --kvmem-budget <B>         enable KVMem with B selected history tokens\n"
+        << "  --kvmem-gen-reserve <G>    generation reserve; Main KV capacity is B+G\n"
+        << "  --kvmem-host-mib <MiB>     host history payload budget\n"
+        << "  --kvmem-disk-path <path>   disk history directory; requires --kvmem-disk-mib\n"
+        << "  --kvmem-verify-transfers   expensive validation; do not enable for timings\n"
+        << "  Other shared --kvmem-* policy options match ninfer-serve.\n"
         << "  --rope-yarn-factor <F>      YaRN at this fixed factor, 1..4, for every position "
            "(default: 1, native RoPE)\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
@@ -376,6 +387,7 @@ constexpr product::SettingAlias kSettingAliases[] = {
 BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                              std::vector<product::OptionSpan>* spans) {
     BenchOptions options;
+    kvmem::CliOptions memory;
     bool saw_artifact         = false;
     bool ngram_width_explicit = false;
     product::OptionSpanRecorder recorder(spans);
@@ -388,6 +400,17 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
             }
             return arguments[++i];
         };
+        auto cvalue = [&](const char* flag) -> const char* {
+            if (i + 1 >= arguments.size()) {
+                throw std::invalid_argument(std::string(flag) + " requires value");
+            }
+            return arguments[++i].c_str();
+        };
+        if (memory.parse(std::string(arg), cvalue)) { continue; }
+        if (arg == "--kvmem-verify-transfers") {
+            options.kvmem.verify_transfers = true;
+            continue;
+        }
         if (arg == "-h" || arg == "--help") {
             options.help_requested = true;
             return options;
@@ -503,6 +526,40 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
     }
     recorder.finish(arguments.size());
     if (recorder.splitting()) { return options; }
+    memory.resolve();
+    options.kvmem.selected_tokens = memory.budget;
+    options.kvmem.reserve_tokens = memory.gen_reserve;
+    options.kvmem.host_bytes = static_cast<std::size_t>(memory.payload_host_bytes);
+    options.kvmem.disk_bytes = memory.payload_disk_bytes;
+    options.kvmem.disk_path = std::filesystem::u8path(memory.payload_disk_dir);
+    options.kvmem.sink_tokens = memory.sink_tokens;
+    options.kvmem.recent_tokens = memory.recent_tokens;
+    options.kvmem.retained_sessions = memory.sessions;
+    options.kvmem.lrfu = memory.lrfu;
+    options.kvmem.lrfu_lambda = memory.lrfu_lambda;
+    options.kvmem.lrfu_top_fraction = memory.lrfu_top_fraction;
+    options.kvmem.score_agg_max = memory.score_agg == 1;
+    options.kvmem.query_meanq_cosine = memory.query_scorer == kvmem::QueryScorer::MeanQCosine;
+    options.kvmem.recall_strategy=memory.recall_strategy;options.kvmem.layerwise=memory.layerwise;
+    options.kvmem.layerwise_mtp_history=memory.layerwise_mtp_history;
+    kvmem::validate_layerwise_mtp_history(memory.recall_strategy,
+        options.speculative.backend==SpeculativeBackend::Mtp,memory.layerwise_mtp_history);
+    if (memory.enabled) {
+        const auto keep = kvmem::resolve_unified_keep_allocation(
+            64u, memory.budget, -1, -1,
+            memory.requested_sink_tokens > 0 ? static_cast<std::int64_t>(memory.requested_sink_tokens) : -1,
+            memory.requested_recent_tokens > 0 ? static_cast<std::int64_t>(memory.requested_recent_tokens) : -1);
+        options.kvmem.sink_tokens = keep.sink_effective_tokens;
+        options.kvmem.recent_tokens = keep.recent_effective_tokens;
+        options.kvmem.layerwise_sink_tokens =
+            keep.sink_source == kvmem::KvMemKeepSource::Auto ? 0U : keep.sink_effective_tokens;
+        options.kvmem.layerwise_recent_tokens =
+            keep.recent_source == kvmem::KvMemKeepSource::Auto ? 0U : keep.recent_effective_tokens;
+    } else {
+        options.kvmem.sink_tokens = 0;
+        options.kvmem.recent_tokens = 0;
+    }
+    options.kvmem.graph_alpha = memory.graph_alpha;
     if (!saw_artifact) { throw std::invalid_argument("--weights is required"); }
     if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
@@ -859,7 +916,12 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"kv_capacity_headroom_bytes\": " << env.memory.kv_capacity_headroom_bytes << ",\n"
         << "    \"planned_slack_bytes\": " << env.memory.planned_slack_bytes << ",\n"
         << "    \"cuda_graph_allowance_bytes\": " << env.memory.cuda_graph_allowance_bytes << ",\n"
-        << "    \"kv_payload_bytes\": " << env.memory.kv_payload_bytes << "\n"
+        << "    \"kv_payload_bytes\": " << env.memory.kv_payload_bytes << ",\n"
+        << "    \"kvmem\": {\"enabled\": " << (env.memory.kvmem.enabled ? "true" : "false")
+        << ", \"selected_tokens\": " << env.memory.kvmem.selected_tokens
+        << ", \"reserve_tokens\": " << env.memory.kvmem.reserve_tokens
+        << ", \"host_payload_bytes\": " << env.memory.kvmem.host_payload_bytes
+        << ", \"disk_payload_bytes\": " << env.memory.kvmem.disk_payload_bytes << "}\n"
         << "  },\n"
         << "  \"config\": {\n"
         << "    \"max_context\": " << env.max_context << ",\n"
@@ -933,7 +995,12 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
                                              : "null")
                 << ",\n";
             append_timings_json(out, rep.timings, "          ");
-            out << ",\n";
+            out << ",\n          \"generated_token_ids\": [";
+            for (std::size_t t = 0; t < rep.generated_token_ids.size(); ++t) {
+                if (t) out << ',';
+                out << rep.generated_token_ids[t];
+            }
+            out << "],\n";
             append_speculative_json(out, rep.speculative, "          ");
             out << "\n        }" << (r + 1 == result.reps.size() ? "" : ",") << '\n';
         }

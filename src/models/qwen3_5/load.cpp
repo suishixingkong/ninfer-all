@@ -1,4 +1,6 @@
 #include "models/qwen3_5/load.h"
+#include "models/qwen3_5/program/planning/memory_statistics_layout.h"
+#include "models/qwen3_5/state/decoder_state.h"
 
 #include "artifact/reader.h"
 #include "core/dtype.h"
@@ -8,7 +10,7 @@
 #include "core/stage_plan.h"
 #include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
-#include "models/qwen3_5/load/vision_cpu.h"
+#include "models/qwen3_5/load/vision_cpu_cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,7 +31,7 @@ struct LoadPlan::Impl {
     artifact::MaterializationPlan materialization;
     FrontendResources resources;
     InstanceInfo info;
-    std::shared_ptr<const CpuVisionWeights> cpu_vision;
+    std::shared_ptr<CpuVisionCache> cpu_vision;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -75,6 +77,12 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     out->resources = loading::bind_resources(binder, out->config);
     loading::Bindings bindings(binder, options);
     const auto& text = out->config.text;
+    if (options.tensor_parallel && options.tensor_attention == TensorAttention::Positions &&
+        text.attention && text.attention->num_attention_heads ==
+                              4 * text.attention->num_key_value_heads) {
+        throw std::invalid_argument(
+            "GQA4 dense models require --tensor-attention heads; positions is not implemented");
+    }
     if (options.expert_residency == ExpertResidency::Disk && out->artifact_path.empty()) {
         throw std::invalid_argument("disk expert residency requires the artifact entry path");
     }
@@ -100,7 +108,20 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         throw std::invalid_argument("--vision-residency cpu requires a Vision artifact");
     }
     if (options.cpu_vision()) {
-        out->cpu_vision = loading::load_cpu_vision(binder, *out->config.vision, text);
+        if (out->artifact_path.empty()) {
+            throw std::invalid_argument("CPU Vision lazy loading requires the artifact entry path");
+        }
+        loading::validate_cpu_vision(binder, *out->config.vision, text);
+        out->cpu_vision = std::make_shared<CpuVisionCache>(
+            [path = std::filesystem::absolute(out->artifact_path), id = reader.artifact_id(),
+             vision = *out->config.vision, target = text] {
+                artifact::Reader source(path);
+                if (source.artifact_id() != id) {
+                    throw artifact::ArtifactError("CPU Vision artifact changed since model loading");
+                }
+                artifact::Binder source_bindings(source);
+                return loading::load_cpu_vision(source_bindings, vision, target);
+            }, std::chrono::seconds(options.cpu_vision_idle_seconds));
     } else if (out->config.vision) {
         out->weights.vision = loading::bind_vision(
             bindings, *out->config.vision, text.hidden_size,
@@ -290,9 +311,22 @@ std::uint64_t mtp_kv_bytes_per_token(const Config& config, KvCacheStorage kv_sto
 
 } // namespace
 
-std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
+static std::uint64_t layerwise_auxiliary_split_bytes(const Config& config, const StageSizing& sizing) {
+    if (!config.text.attention || !sizing.memory_statistics.window_tokens ||
+        !sizing.memory_statistics.max_concurrency ||
+        sizing.memory_statistics.max_concurrency > static_cast<std::uint32_t>(INT32_MAX)) {
+        throw std::invalid_argument("layerwise MTP split lacks its native scratch geometry");
+    }
+    return layerwise_mtp_scratch_device_bytes(sizing.memory_statistics.window_tokens,
+        static_cast<std::int32_t>(config.text.attention->num_key_value_heads),
+        static_cast<std::int32_t>(config.text.attention->head_dim), sizing.kv_storage,
+        static_cast<std::int32_t>(sizing.memory_statistics.max_concurrency));
+}
+
+static std::vector<std::uint32_t> default_stage_layers_impl(const artifact::Reader& reader,
                                                 LoadOptions options, const StageSizing& sizing,
-                                                std::span<const std::uint64_t> free_bytes) {
+                                                std::span<const std::uint64_t> free_bytes,
+                                                bool auxiliary_scratch) {
     if (free_bytes.size() < 2) {
         throw std::invalid_argument("default stage layers need at least two devices");
     }
@@ -320,6 +354,27 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
             cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
                                            text.attention->num_key_value_heads *
                                            storage.physical_bytes_per_token_head();
+            if (sizing.memory_statistics.layerwise_graph_capture) {
+                // The split is an estimate, while final Program rank arenas are
+                // authoritative. Use the SAME actual allocation recipe for the
+                // graph increment; one-layer alignment is a conservative bound
+                // when several layers share rank control regions. Legacy and
+                // graph-disabled estimates retain their existing byte costs.
+                const auto bytes=[&](bool capture) {
+                    auto input=sizing.memory_statistics;input.layerwise_graph_capture=capture;
+                    detail::MemoryStatisticsLayout layout;layout.layers=1;LayoutBuilder builder;
+                    detail::plan_memory_statistics_shard(layout,input,text.attention->key_width(),
+                        text.attention->query_width(),text.attention->num_attention_heads,
+                        [&](detail::MemoryStatisticsOwner,DType type,std::initializer_list<std::int32_t> shape,const char* label) {
+                            return builder.add_tensor(type,shape,256,label);
+                        });
+                    return builder.finish(256);
+                };
+                const auto before=bytes(false),after=bytes(true);
+                if (after<before || after-before>UINT64_MAX-cost.state_bytes)
+                    throw std::length_error("pipeline graph capture estimate overflows");
+                cost.state_bytes+=after-before;
+            }
         } else if (text.gdn) {
             // The convolution window and the recurrent matrix of every state slot.
             const auto& gdn = *text.gdn;
@@ -336,7 +391,8 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
 
     // The head stage keeps the embedding, the head, the final norm and what drafts and Vision add,
     // and MTP's KV for every page group. Automatic KV capacity keeps headroom free on every device.
-    const std::uint64_t head_bytes = head_stage_bytes(reader, bindings, config, weights, options);
+    const std::uint64_t head_bytes = head_stage_bytes(reader, bindings, config, weights, options) +
+        (auxiliary_scratch ? layerwise_auxiliary_split_bytes(config, sizing) : 0);
     const std::uint64_t mtp_kv     = static_cast<std::uint64_t>(kPagedKVPageSize) *
                                      mtp_kv_bytes_per_token(config, sizing.kv_storage);
     const std::uint64_t headroom   = sizing.automatic_kv ? sizing.kv_headroom_bytes : 0;
@@ -446,6 +502,13 @@ SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
     out.divided += gdn_state_bytes(text, options, sizing.state_slots);
     if (text.attention) {
         out.divided += attention_kv_bytes(text, sizing, text.attention->num_key_value_heads);
+        const auto statistics = detail::memory_statistics_budget(sizing.memory_statistics,
+            text.full_attention_layers, text.attention->key_width(), text.attention->query_width(),
+            text.attention->num_attention_heads, text.attention->num_key_value_heads,
+            text.attention->head_dim);
+        out.divided += statistics.divided;
+        out.every += statistics.every;
+        out.first += statistics.first;
     }
     // Rank 0 also holds the head stage's parts.
     std::uint64_t proposal_head = 0;
@@ -467,6 +530,22 @@ SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
     } else {
         out.first -= mtp_attention;
         out.divided += mtp_attention + mtp_kv;
+    }
+    if (sizing.layerwise_mtp_scratch) {
+        const auto total = layerwise_auxiliary_split_bytes(config, sizing);
+        if (options.tensor_attention == TensorAttention::Positions) {
+            out.first += total;
+        } else {
+            // Native pages divide by KV head; execution-table controls are local
+            // on each participating rank. Keep their aligned cost separate.
+            const auto& a = *text.attention;
+            const auto payload = std::uint64_t(kPagedKVPageSize) * a.num_key_value_heads *
+                paged_kv_storage_layout(sizing.kv_storage, static_cast<std::int32_t>(a.head_dim))
+                    .physical_bytes_per_token_head() * sizing.memory_statistics.max_concurrency;
+            if (payload > total) throw std::logic_error("layerwise MTP scratch page cost exceeds native layout");
+            out.divided += payload;
+            out.every += total - payload;
+        }
     }
     return out;
 }
@@ -499,6 +578,12 @@ RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
         const TextConfig part    = tensor_parallel_share(text, share);
         out.kv.push_back(attention_kv_bytes(text, sizing, share.kv_head_end - share.kv_head_begin) +
                          mtp_kv_head * (share.kv_head_end - share.kv_head_begin));
+        if (sizing.layerwise_mtp_scratch && mtp_divided && share.kv_head_end > share.kv_head_begin) {
+            out.kv.back() += layerwise_mtp_scratch_device_bytes(sizing.memory_statistics.window_tokens,
+                static_cast<std::int32_t>(share.kv_head_end - share.kv_head_begin),
+                static_cast<std::int32_t>(text.attention->head_dim), sizing.kv_storage,
+                static_cast<std::int32_t>(sizing.memory_statistics.max_concurrency));
+        }
         out.bytes.push_back(plan.materialization().device_capacity(rank) +
                             gdn_state_bytes(part, options, sizing.state_slots) + out.kv.back());
     }
@@ -507,14 +592,16 @@ RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
 
 } // namespace
 
-std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOptions options,
+static std::vector<double> default_tensor_split_impl(const artifact::Reader& reader, LoadOptions options,
                                          const StageSizing& sizing,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed, bool auxiliary_scratch) {
     if (free_bytes.size() < 2 || speed.size() != free_bytes.size()) {
         throw std::invalid_argument("a tensor split needs the free bytes and speed of each rank");
     }
-    const SplitSizes sizes = split_sizes(reader, std::move(options), sizing);
+    auto actual_sizing = sizing;
+    actual_sizing.layerwise_mtp_scratch |= auxiliary_scratch;
+    SplitSizes sizes = split_sizes(reader, options, actual_sizing);
     if (sizes.divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
 
     // Automatic KV capacity keeps headroom free on every device, and its KV shrinks to what fits.
@@ -528,6 +615,23 @@ std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOpt
                              : 0.0;
     }
     return fill_shares(speed, capacity, sizing.automatic_kv);
+}
+
+std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
+    LoadOptions options, const StageSizing& sizing, std::span<const std::uint64_t> free_bytes) {
+    return default_stage_layers_impl(reader, std::move(options), sizing, free_bytes, false);
+}
+std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOptions options,
+    const StageSizing& sizing, std::span<const std::uint64_t> free_bytes, std::span<const double> speed) {
+    return default_tensor_split_impl(reader, std::move(options), sizing, free_bytes, speed, false);
+}
+std::vector<std::uint32_t> default_layerwise_stage_layers(const artifact::Reader& reader,
+    LoadOptions options, const StageSizing& sizing, std::span<const std::uint64_t> free_bytes) {
+    return default_stage_layers_impl(reader, std::move(options), sizing, free_bytes, true);
+}
+std::vector<double> default_layerwise_tensor_split(const artifact::Reader& reader, LoadOptions options,
+    const StageSizing& sizing, std::span<const std::uint64_t> free_bytes, std::span<const double> speed) {
+    return default_tensor_split_impl(reader, std::move(options), sizing, free_bytes, speed, true);
 }
 
 std::optional<std::vector<double>>

@@ -8,6 +8,7 @@
 // (kernel_unit.cu.in; sources.cmake gives why).
 
 #include "ops/softmax_attention/dense/causal_cache/int8/coding.h"
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_tile.h"
 
 #include <cuda_runtime_api.h>
 
@@ -27,6 +28,7 @@ struct PromptLaunch {
     void* out                     = nullptr; // BF16 [D, q_heads, tokens]
     std::int32_t tokens           = 0;
     std::int32_t q_heads          = 0;
+    std::int32_t kv_heads         = 0;
     const void* cache_k           = nullptr;
     const void* cache_v           = nullptr;
     const void* cache_k_scale     = nullptr; // scales, or a bf16p cache's side records
@@ -49,6 +51,7 @@ struct PromptLaunch {
     float* split_rows     = nullptr;
     float2* split_stats   = nullptr;
     cudaStream_t stream   = nullptr;
+    PromptPageLseTile page_lse{};
 };
 
 // The BF16 kernel (bf16/prompt.cuh) in the current device's shape set, over BF16 or bf16p planes.

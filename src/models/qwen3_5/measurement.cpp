@@ -1,6 +1,10 @@
 #include "models/qwen3_5/measurement.h"
 
 #include "models/qwen3_5/frontend/digest.h"
+#include "ops/linear/gguf/gguf_mxfp8.h"
+#include "ops/linear/gguf/gguf_prefill_route.h"
+#include "core/device.h"
+#include "ops/linear/gguf/gguf_nvfp4.h"
 
 #include <nlohmann/json.hpp>
 
@@ -22,6 +26,30 @@ std::string prefill_signature(const Model& model) {
                {"num_hidden_layers", t.num_hidden_layers},
                {"rms_norm_eps", t.rms_norm_eps},
                {"layer_types", t.layer_types}};
+    // This opt-in changes both prefill arithmetic and its measured cost. Keep the default
+    // signature stable, and isolate MXFP8 state/cost presets from the q8_1 profile.
+    if (ops::gguf::mxfp8::enabled()) {
+        std::vector<int> devices;
+        for (const auto& arena : model.device_weight_arenas()) {
+            cudaPointerAttributes attributes{};
+            CUDA_CHECK(cudaPointerGetAttributes(&attributes, arena.span.data));
+            devices.push_back(attributes.device);
+        }
+        if (devices.empty()) {
+            int device = 0;
+            CUDA_CHECK(cudaGetDevice(&device));
+            devices.push_back(device);
+        }
+        facts["gguf_prefill_compute"] = ops::gguf::mxfp8::prefill_profile_signature(devices);
+    }
+    if (ops::gguf::nvfp4_enabled()) {
+        facts["gguf_nvfp4_prefill"] = {"e2m1-e4m3-mse4-bf16-v1",129};
+    }
+    // Explicit NVFP4 weight modes alter represented activations. Bind cached state and
+    // measured prefill costs to that choice; leave the default signature unchanged.
+    if (model.options().nvfp4_w4a16 || model.options().nvfp4_w4a8_int) {
+        facts["nvfp4_weight_compute"] = model.options().nvfp4_w4a16 ? "a16" : "a8-int";
+    }
     if (t.attention) {
         const auto& a      = *t.attention;
         facts["attention"] = {a.num_attention_heads, a.num_key_value_heads, a.head_dim};

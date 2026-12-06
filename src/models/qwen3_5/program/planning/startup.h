@@ -1,5 +1,6 @@
 #pragma once
 #include "models/qwen3_5/program/internal.h"
+#include "models/qwen3_5/program/planning/memory_statistics_layout.h"
 
 #include "core/cyclic_kv_cache.h"
 #include "core/dtype.h"
@@ -56,6 +57,12 @@ struct SteeringRankLayout {
 };
 
 struct PersistentLayout {
+    std::optional<TensorLayout> memory_query_workspace;
+    std::optional<TensorLayout> memory_layerwise_query_storage;
+    // Later pipeline ranks own stable current-Q planes and scoring workspace;
+    // these bytes are part of each rank's ordinary persistent capacity curve.
+    std::vector<TensorLayout> memory_layerwise_extra_storage;
+    std::vector<std::optional<TensorLayout>> memory_layerwise_extra_workspace;
     qwen3_5::DecoderStateLayout decoder;
     qwen3_5::StateImageDeviceLayout state_images;
     // ReplaySSM records, one layout per state shard: the first here, the rest in `extra`.
@@ -64,6 +71,7 @@ struct PersistentLayout {
     std::optional<DFlashPersistentLayout> dflash;
     qwen3_5::RoundStateLayout round;
     TensorLayout prefill_hidden;
+    std::vector<MemoryStatisticsLayout> memory_statistics;
     std::optional<TensorLayout> score_hidden;
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
@@ -120,6 +128,8 @@ struct WorkspacePlan {
 struct SequencePlanningInputs {
     const execution::Parameters* parameters = nullptr;
     std::uint32_t capacity                  = 0;
+    std::uint32_t kvmem_window_tokens = 0;
+    KvmemOptions kvmem;
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
     bool fast_prefill_kernel                = false;
@@ -163,6 +173,8 @@ namespace ninfer::models::qwen3_5::detail {
 struct SequencePlanImpl {
     const execution::Parameters* parameters = nullptr;
     std::uint32_t capacity                  = 0;
+    std::uint32_t kvmem_window_tokens = 0;
+    KvmemOptions kvmem;
     std::uint32_t kv_capacity               = 0;
     std::uint32_t main_page_groups          = 0;
     std::uint32_t max_concurrency           = 1;
@@ -260,6 +272,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
                             std::uint32_t main_page_groups);
+
+[[nodiscard]] std::unique_ptr<SequencePlanImpl>
+make_graph_probe_plan(const execution::Parameters&, DeviceContext&, const EngineOptions&);
 
 // Resolves the single Host RAM budget into the plan's context-cache shape: one StateImage per
 // position it retains and Host KV for everything else. StateImages are the fixed per-position cost

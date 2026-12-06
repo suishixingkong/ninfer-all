@@ -63,7 +63,37 @@ enum class QType : std::uint16_t {
     // values 16 t + i, byte i >= 16 values 80 + 8 t + i - 16 (digit t = 0..4), qh byte h values
     // 120 + 2 t + h (t = 0..3); digit t of byte q is ((q * 3^t) mod 256) * 3 >> 8, value digit - 1.
     GGUF_PTQ1_0 = 34,
+    // KVMem's native row-split PTQ1_0 and T5 share the ternary values with the GGUF format.
+    PTQ1_G128_FP16 = 35,
+    T5_G128_FP16 = 36,
 };
+
+// The native ternary kernels consume these row-split formats.
+[[nodiscard]] constexpr bool is_ternary(QType format) {
+    return format == QType::T2_G128_FP16 || format == QType::PTQ1_G128_FP16 ||
+           format == QType::T5_G128_FP16;
+}
+
+struct RowSplitFormat {
+    int group = 0;
+    int code_bytes = 0;
+    int high_bytes = 0;
+    int scale_bytes = 0;
+};
+
+[[nodiscard]] constexpr RowSplitFormat row_split_format(QType format) {
+    switch (format) {
+    case QType::Q2_G64_FP16: return {64, 16, 0, 2};
+    case QType::Q4_G64_FP16: return {64, 32, 0, 2};
+    case QType::Q5_G64_FP16: return {64, 32, 8, 2};
+    case QType::Q6_G64_FP16: return {64, 32, 16, 2};
+    case QType::Q8_G32_FP16: return {32, 32, 0, 2};
+    case QType::T2_G128_FP16: return {128, 32, 0, 2};
+    case QType::PTQ1_G128_FP16: return {128, 24, 2, 2};
+    case QType::T5_G128_FP16: return {128, 26, 0, 2};
+    default: return {};
+    }
+}
 
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||

@@ -5,12 +5,15 @@
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/cuda_memory_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
 #include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
 #include "text/bad_words.h"
+#include "product/kvmem_cli_options.h"
+#include "kvmem/token_options.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -190,8 +193,39 @@ std::string usage_text(const char* argv0) {
            "  --chat-template FILE          replace the artifact's chat template\n"
            "\n"
            "CONTEXT\n"
+           "  --kvmem / --no-kvmem          sparse native history (default off)\n"
+           "  --kvmem-budget N              selected history K; positive K enables KVMem\n"
+           "  --kvmem-gen-reserve N         append reserve G; K/G align to native 64-token pages\n"
+           "  --kvmem-recall-strategy NAME legacy (default) | layerwise current-layer Q\n"
+           "  --kvmem-layerwise-mtp-history NAME upstream-global | first-layer; default first-layer with layerwise MTP\n"
+           "                                layerwise without --spec starts with no drafter\n"
+           "  --kvmem-layerwise-activation-ram-mib N   Query tape RAM (default 256)\n"
+           "  --kvmem-layerwise-activation-disk-mib N  Query tape SSD (default 0)\n"
+           "  --kvmem-layerwise-staging-mib auto|N     bounded transfer staging in MiB (default auto)\n"
+           "  --kvmem-layerwise-score-tokens N   Mean-K statistics per 64-token page: 32 or 64 (default 64)\n"
+           "  --kvmem-layerwise-half-reduce MODE   32-token half-page scores: sum (default) or max\n"
+           "  --kvmem-re-rope                    Rotate KVMem keys at compact positions\n"
+           "  --kvmem-re-rope-source MODE        native (default) or bf16 reference\n"
+           "  --kvmem-re-rope-reuse-limit N      Resident moves before reload (default by KV format)\n"
+           "  --kvmem-layerwise-unique-query-anchor    keep a long unique exact match within the history budget\n"
+           "  --kvmem-layerwise-checkpoint-target N    retained hot checkpoints per instance (default 10, 1..256)\n"
+           "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking  sample decode attention inside <think> for layerwise Pressure (default on)\n"
+           "  --kvmem-layerwise-metadata-mib auto|N    model-sized budget or hard cap in MiB (default auto)\n"
+           "  --kvmem-layerwise-activation-metadata-mib N tape descriptors (default 128)\n"
+           "  --kvmem-host-mib N            canonical native KV RAM quota (default 16384)\n"
+           "  --kvmem-cache-min-tokens N    minimum complete restorable history to retain (default 0, disabled)\n"
+           "  --kvmem-disk-path PATH        native KV/activation spill directory\n"
+           "  --kvmem-disk-mib N            canonical native KV SSD quota (default 0)\n"
+           "  --kvmem-sink-tokens N         kept prefix; omitted/0/auto = unified auto (1% B in [1024,2048], <= B/4, >= 1 page)\n"
+           "  --kvmem-recent-tokens N       kept suffix; omitted/0/auto = unified auto (symmetric with sink)\n"
+           "  --kvmem-query-max-tokens N    legacy Query tail cap (default 0: full Query)\n"
+           "  --kvmem-query-replay-max-tokens N legacy replay cap (default 0: unlimited)\n"
+           "  --kvmem-reselect MODE         per-request auto (default) | force | off; layerwise only\n"
+           "  --kvmem-query-begin N         original token Query begin; requires --kvmem-query-end\n"
+           "  --kvmem-query-end N           original token Query end, exclusive\n"
+           "  --kvmem-verify-transfers      native transfer correctness diagnostics\n"
            "  --max-context N               context ceiling in tokens (default 2048)\n"
-           "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
+           "  --prefill-chunk N             prefill tokens; align128, layerwise align64\n"
            "                                (default 1024; 4096 for native MoE experts\n"
            "                                in host memory or files; 2048 for\n"
            "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
@@ -238,8 +272,8 @@ std::string usage_text(const char* argv0) {
            "\n"
            "KV CACHE\n"
            "  --kv-capacity N|auto          KV capacity in tokens (default --max-context);\n"
-           "                                auto sizes the pool from free memory\n"
-           "  --kv-headroom-mib N           memory --kv-capacity auto leaves free (default\n"
+           "                                auto follows --cuda-memory-policy\n"
+           "  --kv-headroom-mib N           default policy only: auto KV leaves free (default\n"
            "                                " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            "); alias --vram-headroom-mib\n"
@@ -346,6 +380,25 @@ std::string usage_text(const char* argv0) {
            "  --rope-scaling-original-context N\n"
            "                                the interpolation threshold (default: the\n"
            "                                model's native window)\n"
+           "  --cuda-memory-policy MODE    behavior when dedicated GPU memory is insufficient:\n"
+           "    default                     plan against CUDA-reported free memory; ordinary\n"
+           "                                driver behavior, no dedicated-residency guarantee\n"
+           "    mixed                       attempt requested allocations beyond CUDA free;\n"
+           "                                allow Windows to borrow system RAM for device data.\n"
+           "                                Placement is driver-managed, not forced to Shared;\n"
+           "                                inference may become much slower. Auto KV is capped\n"
+           "                                at one page-rounded context window per concurrent\n"
+           "                                request; allocation failure is reported, not retried\n"
+           "    strict                      require observed dedicated-VRAM residency; equals\n"
+           "                                strict-64-128 (64 MiB reserve, 128 MiB probe step)\n"
+           "    strict-RESERVE-STEP          customize both values in MiB; RESERVE >= 0,\n"
+           "                                STEP 1..16384. Example: strict-128-64. Reserve is\n"
+           "                                verified at startup, not permanently locked; step\n"
+           "                                controls probes, final device arenas stay contiguous\n"
+           "                                strict selects its required cache automatically.\n"
+           "                                mixed/strict: Windows single-GPU text, no WDDM mode.\n"
+           "  --use-alt-prefix-caching     hybrid device context cache\n"
+           "                                CLI uses no persistent Host retention tier\n"
            "  --wddm-evictable-budget       Windows builds: budget against dedicated\n"
            "                                memory, committing arenas at startup\n"
            "\n"
@@ -403,6 +456,7 @@ std::string usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+           "  --cpu-vision-idle-seconds N    Qwen CPU Vision unload after N idle seconds (300; 0 retains)\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
            "\n"
@@ -432,6 +486,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     bool kv_dtype_explicit          = false;
     bool vision_max_merged_explicit = false;
     std::optional<std::size_t> kv_headroom_mib;
+    const char* unsupported_prefix_flag = nullptr;
+    kvmem::CliOptions memory;
+    product::NativeRetentionOptions retention;
+    std::optional<std::uint64_t> query_begin,query_end;
 
     product::OptionSpanRecorder recorder(spans);
     for (std::size_t i = 0; i < arguments.size(); ++i) {
@@ -452,6 +510,34 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                        [&] { return value(arg); })) {
             continue;
         }
+        if (retention.parse(std::string(arg),value, memory) || memory.parse(std::string(arg),value)) continue;
+        if (arg == "--kvmem-reselect") {
+            const std::string_view mode(value(arg));
+            const auto policy = mode=="auto" ? KvmemReselect::Auto :
+                mode=="force" ? KvmemReselect::Force : mode=="off" ? KvmemReselect::Off :
+                throw std::invalid_argument("--kvmem-reselect requires auto|force|off");
+            if (!options.layerwise_request) options.layerwise_request.emplace();
+            options.layerwise_request->reselect=policy;
+            continue;
+        }
+        if (arg == "--kvmem-query-begin" || arg == "--kvmem-query-end") {
+            const auto coordinate=parse_u64(value(arg),arg);
+            (arg=="--kvmem-query-begin" ? query_begin : query_end)=coordinate;
+            continue;
+        }
+        if (arg == "--kvmem-query-max-tokens") {
+            options.kvmem.query_max_tokens=kvmem::CliOptions::integer(std::string(arg),value(arg),1);
+            continue;
+        }
+        if (arg == "--kvmem-query-replay-max-tokens") {
+            options.kvmem.query_replay_max_tokens=kvmem::CliOptions::integer(std::string(arg),value(arg),1);
+            continue;
+        }
+        if (arg == "--kvmem-verify-transfers") {
+            options.kvmem.verify_transfers=true;
+            continue;
+        }
+
         if (arg == "--prompt") {
             options.prompt = value(arg);
         } else if (arg == "--chat-template") {
@@ -582,6 +668,15 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (arg == "--rope-scaling-original-context") {
             options.rope_scaling_original_context =
                 product::parse_rope_scaling_original_context(value(arg));
+        } else if (arg == "--use-alt-prefix-caching") {
+            options.use_alt_prefix_caching = true;
+        } else if (arg == "--use-original-prefix-caching" || arg == "--no-prefix-reuse") {
+            unsupported_prefix_flag = arguments[i].c_str();
+        } else if (arg == "--cuda-memory-policy") {
+            const auto policy = product::parse_cuda_memory_options(value(arg));
+            options.cuda_memory_policy = policy.policy;
+            options.cuda_vram_reserve_bytes = policy.reserve_bytes;
+            options.cuda_memory_probe_step_bytes = policy.probe_step_bytes;
         } else if (product::switch_option(arg, "wddm-evictable-budget",
                                           [&](bool on) { options.wddm_evictable_budget = on; })) {
         } else if (product::switch_option(arg, "mlp-a8-decode",
@@ -641,6 +736,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.reasoning_effort = parse_reasoning_effort(value(arg));
         } else if (product::switch_option(arg, "vision",
                                           [&](bool on) { options.enable_vision = on; })) {
+        } else if (arg == "--cpu-vision-idle-seconds") {
+            options.cpu_vision_idle_seconds = parse_u32(value(arg), "cpu-vision-idle-seconds", true);
         } else if (arg == "--vision-residency") {
             const std::string_view mode = value(arg);
             if (mode == "resident") {
@@ -744,11 +841,94 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     recorder.finish(arguments.size());
     if (recorder.splitting()) { return options; }
 
-    if (!kv_capacity_explicit) {
+    memory.resolve();
+    if (memory.enabled) {
+        if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
+            kvmem::normalize_memory_tokens(memory.budget,memory.gen_reserve,memory.sink_tokens,
+                                          memory.recent_tokens,64,false,false);
+        } else {
+            if (memory.budget < 128u || memory.budget%64 || !memory.gen_reserve || memory.gen_reserve%64) {
+                throw std::invalid_argument("layerwise K/G must align to native 64-token pages with K>=128 and G>=64");
+            }
+            try {
+                const auto keep = kvmem::resolve_unified_keep_allocation(
+                    64u, memory.budget, -1, -1,
+                    memory.requested_sink_tokens > 0 ? static_cast<std::int64_t>(memory.requested_sink_tokens) : -1,
+                    memory.requested_recent_tokens > 0 ? static_cast<std::int64_t>(memory.requested_recent_tokens) : -1);
+                memory.sink_tokens = keep.sink_effective_tokens;
+                memory.recent_tokens = keep.recent_effective_tokens;
+            } catch (const std::runtime_error& error) {
+                throw std::invalid_argument(error.what());
+            }
+        }
+        const auto requested=options.prefill_chunk ? options.prefill_chunk:1024U;
+        options.prefill_chunk=kvmem::normalize_prefill(requested,memory.gen_reserve,
+            memory.recall_strategy==kvmem::RecallStrategy::Layerwise ? 64U:128U);
+    }
+    if (options.layerwise_request || query_begin || query_end) {
+        if (!memory.enabled || memory.recall_strategy!=kvmem::RecallStrategy::Layerwise)
+            throw std::invalid_argument("per-request Query policy requires enabled layerwise KVMem");
+        if (query_begin.has_value()!=query_end.has_value())
+            throw std::invalid_argument("--kvmem-query-begin and --kvmem-query-end require a complete pair");
+        if (!options.layerwise_request) options.layerwise_request.emplace();
+        if (query_begin) {
+            if (*query_begin>=*query_end)
+                throw std::invalid_argument("Query token span must be a nonempty half-open interval");
+            if (options.layerwise_request->reselect==KvmemReselect::Off)
+                throw std::invalid_argument("--kvmem-reselect off forbids an explicit Query span");
+            options.layerwise_request->query=KvmemQuerySpan{*query_begin,*query_end};
+        }
+    }
+    product::apply_kvmem_cli_options(memory,options.kvmem);
+    options.kvmem.layerwise.staging_bytes = retention.staging_bytes;
+    options.kvmem.layerwise.metadata_bytes = retention.metadata_bytes;
+    options.kvmem.checkpoint_target = retention.target;
+    options.kvmem.layerwise_sample_thinking = retention.sample_thinking;
+    options.kvmem.layerwise_unique_query_anchor = retention.query_anchor;
+    options.kvmem.layerwise_score_tokens = retention.score_tokens;
+    options.kvmem.layerwise_half_max = retention.half_max;
+    options.kvmem.layerwise_compact_rope = retention.compact_rope;
+    options.kvmem.compact_rope_bf16_source = retention.compact_rope_bf16_source;
+    options.kvmem.compact_rope_reuse_limit = retention.compact_rope_reuse_limit;
+    (void)options.kvmem.mean_key_block_tokens();
+    if (memory.enabled) {
+        const auto window=options.kvmem.device_tokens();
+        if (window>options.max_context || window>std::numeric_limits<std::uint32_t>::max() ||
+            (kv_capacity_explicit && (options.kv_capacity.mode!=KvCapacityMode::Explicit ||
+                options.kv_capacity.explicit_tokens!=window))) {
+            throw std::invalid_argument("KVMem device capacity must equal K+G and fit --max-context");
+        }
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(window));
+        if (options.use_alt_prefix_caching || options.cuda_memory_policy!=CudaMemoryPolicy::DriverDefault) {
+            throw std::invalid_argument("KVMem owns sparse history and cannot use hybrid prefix caching or mixed/strict CUDA memory");
+        }
+    } else if (!kv_capacity_explicit) {
         options.kv_capacity = KvCapacityPolicy::explicit_capacity(options.max_context);
     }
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
+    }
+    if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault &&
+        (options.wddm_evictable_budget || options.enable_vision || options.devices.size() > 1)) {
+        throw std::invalid_argument(
+            "--cuda-memory-policy mixed/strict requires one GPU, text-only inference and "
+            "ordinary CUDA allocation (no --wddm-evictable-budget)");
+    }
+    if (unsupported_prefix_flag != nullptr) {
+        throw std::invalid_argument(
+            std::string(unsupported_prefix_flag) +
+            (options.cuda_memory_policy == CudaMemoryPolicy::StrictVram
+                 ? " conflicts with --cuda-memory-policy strict, which enables hybrid prefix caching"
+                 : " is not supported by ninfer CLI"));
+    }
+    if (options.cuda_memory_policy == CudaMemoryPolicy::StrictVram) {
+        options.use_alt_prefix_caching = true;
+    } else {
+        options.cuda_vram_reserve_bytes = 0;
+        options.cuda_memory_probe_step_bytes = 0;
+    }
+    if (options.use_alt_prefix_caching && options.devices.size() > 1) {
+        throw std::invalid_argument("--use-alt-prefix-caching requires one GPU");
     }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw product::OptionConflict(
@@ -766,11 +946,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     ninfer::product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
                                                     options.tensor_parallel);
     if (kv_headroom_mib.has_value()) {
+        if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
+            throw std::invalid_argument("--kv-headroom-mib is available only with --cuda-memory-policy default");
+        }
         if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
             throw product::OptionConflict({"kv-headroom-mib", "kv-capacity"},
                                           "--kv-headroom-mib requires --kv-capacity auto");
         }
         options.kv_capacity = KvCapacityPolicy::automatic(*kv_headroom_mib << 20);
+    } else if (options.kv_capacity.mode == KvCapacityMode::Automatic &&
+               options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
+        options.kv_capacity = KvCapacityPolicy::automatic(options.cuda_vram_reserve_bytes);
     }
 
     const bool has_prompt   = !options.prompt.empty();
@@ -779,18 +965,36 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         throw product::OptionConflict({"prompt", "messages"},
                                       "pass exactly one of --prompt or --messages");
     }
-    if (options.prefill_chunk % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
+    const auto prefill_alignment=memory.enabled && memory.recall_strategy==kvmem::RecallStrategy::Layerwise ? 64U:128U;
+    if (options.prefill_chunk % prefill_alignment != 0) {
+        throw std::invalid_argument("--prefill-chunk must align to "+std::to_string(prefill_alignment)+" tokens");
     }
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
+    if (!memory.enabled && options.kv_capacity.mode == KvCapacityMode::Explicit &&
         options.kv_capacity.explicit_tokens < options.max_context) {
         throw product::OptionConflict({"kv-capacity", "max-context"},
                                       "--kv-capacity must be at least --max-context");
     }
-    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    if (memory.recall_strategy!=kvmem::RecallStrategy::Layerwise || ngram_width_explicit)
+        product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
+    if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise && !spec_explicit &&
+        options.speculative.backend==SpeculativeBackend::None && !options.speculative.draft_tokens) {
+        // The new strategy does not invent an OWN history policy through the
+        // CLI's otherwise automatic drafter selection. Its text start is none.
+        options.speculative.automatic=false;
+    }
     product::validate_speculative_cli_options(options.speculative);
+    if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise &&
+        options.speculative.backend==SpeculativeBackend::Mtp &&
+        options.kvmem.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::Unspecified)
+        options.kvmem.layerwise_mtp_history=kvmem::LayerwiseMtpHistory::FirstLayer;
+    kvmem::validate_layerwise_mtp_history(options.kvmem.recall_strategy,
+        options.speculative.backend==SpeculativeBackend::Mtp,options.kvmem.layerwise_mtp_history);
+    if (memory.enabled && memory.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+        (void)kvmem::resolve_layerwise_keep_bands(64,memory.budget,
+            options.kvmem.layerwise_sink_tokens,options.kvmem.layerwise_recent_tokens);
+    }
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");

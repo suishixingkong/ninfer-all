@@ -75,6 +75,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                                       .output_tokens_explicit = request.output_tokens_explicit};
     PreparedRequest prepared;
     offer_answer_now(request.generation);
+    monitor_media_input(req_id, "anthropic_messages", request.generation);
     try {
         prepared            = service->prepare(request.generation,
                                                request.stream ? GenerationConsumerMode::Streaming
@@ -104,7 +105,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     const int input_tokens = prepared.prompt_tokens;
 
     auto lifecycle = begin_request(make_request_log_context(
-        req_id, "anthropic_messages", request.generation, metadata, prepared));
+        req_id, "anthropic_messages", request.generation, metadata, prepared), prepared);
 
     if (!request.stream) {
         GenerationOutcome outcome;

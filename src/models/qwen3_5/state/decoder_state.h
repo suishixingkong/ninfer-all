@@ -42,6 +42,8 @@ struct DecoderStateSpec {
     // calls split their keys into fixed segments for the capacity
     // (ops::causal_attention_invariant_segment_keys).
     bool invariant_attention = false;
+    bool retain_raw_keys = false;
+    bool native_key_positions = false;
 };
 
 struct PagedKVCacheLayout {
@@ -59,6 +61,7 @@ struct PagedKVCacheLayout {
     std::uint32_t position_ranks = 0;
     // Invariant attention reductions: the keys of one split, 0 for the tuned splits.
     std::uint32_t attention_segment_keys = 0;
+    bool retain_raw_keys = false;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pages.payload_bytes(); }
 };
@@ -74,6 +77,7 @@ public:
     [[nodiscard]] std::uint32_t max_context() const noexcept;
     // `rank`: a tensor-parallel rank's heads of the layer; 0 otherwise.
     [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, std::size_t rank = 0) const;
+    [[nodiscard]] const Tensor* raw_key_pages(std::uint32_t layer) const;
 
 private:
     friend class PagedKVCache;
@@ -99,6 +103,9 @@ public:
     [[nodiscard]] std::uint32_t max_context() const noexcept { return max_context_; }
 
     [[nodiscard]] std::uint32_t layers() const noexcept { return layers_; }
+    [[nodiscard]] KvCacheStorage storage() const noexcept { return storage_; }
+    [[nodiscard]] bool retains_raw_keys() const noexcept { return retain_raw_keys_; }
+    [[nodiscard]] const Tensor* raw_key_pages(std::uint32_t layer) const;
 
     [[nodiscard]] DeviceKVPagePool& page_pool() noexcept { return pages_; }
 
@@ -138,7 +145,7 @@ private:
     friend class PagedKVCacheView;
     [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, const KVExecutionRowHandle* row,
                                               std::size_t rank) const;
-    // A rank's plane of a layer: `kind` 0 K, 1 V, 2 K scales, 3 V scales.
+    // A rank's plane of a layer: K, V, optional scales, then optional pre-RoPE K.
     [[nodiscard]] std::size_t plane_index(std::uint32_t layer, std::size_t rank,
                                           std::size_t kind) const;
 
@@ -152,6 +159,7 @@ private:
     std::vector<std::int32_t> head_shares_;
     std::uint32_t position_ranks_         = 0;
     std::uint32_t attention_segment_keys_ = 0;
+    bool retain_raw_keys_ = false;
 };
 
 struct DecoderStateLayout {
@@ -167,6 +175,19 @@ struct DecoderStateLayout {
 // that rank's own backing.
 [[nodiscard]] DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
                                                     const DecoderStateSpec& spec);
+
+// Native auxiliary proposals can write past the accepted Main window. This
+// separate address domain never changes Main capacity or committed coverage.
+// The existing planner and its value layouts retain their original contract.
+[[nodiscard]] DecoderStateLayout plan_decoder_state_with_auxiliary_capacity(
+    std::span<LayoutBuilder* const> builders, const DecoderStateSpec& spec,
+    std::uint32_t auxiliary_capacity);
+[[nodiscard]] std::uint32_t layerwise_mtp_auxiliary_capacity(std::uint32_t main_capacity);
+// Additional device bytes for one rank's KV heads over a nominal Main-sized auxiliary pool,
+// including native page-pool and execution-table allocation/padding.
+[[nodiscard]] std::size_t layerwise_mtp_scratch_device_bytes(
+    std::uint32_t main_capacity, std::int32_t kv_heads, std::int32_t head_dim,
+    KvCacheStorage storage, std::int32_t table_rows);
 
 struct DecoderState {
     PagedKVCache text_kv;

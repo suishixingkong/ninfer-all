@@ -36,13 +36,23 @@ another. The minimum match defaults to 12 and its supported range is 4..64.
 
 At `--max-concurrency > 1` each round is a batch of up to `--max-concurrency` active requests.
 The GDN conv-record workspace behind the recurrent state admits at most 16 verification columns
-once the batch holds more than one request, so a verify width above 15 is admitted only at
-`--max-concurrency 1`. This caps the ngram width the same way for every backend.
+once the batch holds more than one request. At startup, the server and Engine automatically
+reduce a requested width of 16..63 to 15 when `--max-concurrency > 1`, and emit a warning with
+the requested and effective widths. This caps the ngram width the same way for every backend.
+The width stays fixed even while only one request is active; concurrency one preserves widths
+up to 63. Zero remains off, and values outside 0..63 remain invalid.
 
 `--lookup-ngram N` is a different, older source: it replaces an MTP round's neural drafts with
 what followed the last `N` tokens earlier in the sequence, inside the neural window. Copy
 proposals match at least `--ngram-min-match` tokens, reach past the neural window and draw on
 tool results and retained sessions as well; the two can be combined.
+
+The KVMem integration disables the legacy lookup source by policy. A nonzero
+`--lookup-ngram` fails at both serving and Engine validation, including without MTP and
+when the new copy proposer is also enabled. Use `--ngram-draft-tokens` and
+`--ngram-min-match` instead. The Windows KVMem launcher rejects explicit lookup flags
+in `WorkerArgs`, including the `--lookup-ngram=N` spelling, and advertises this source
+as disabled. Ordinary NInfer without KVMem retains its existing lookup behavior.
 
 ## Round shapes
 
@@ -72,6 +82,19 @@ does not promise identical floating-point results between different widths.
 
 ## Operation
 
+Qwen3.5-core requests compare lookup-copy yield with their measured neural draft yield.
+`ninfer-serve --ngram-arbitration on|off` controls this gate and defaults to `on`.
+The first two completed copy rounds establish an estimate. Later matches run when their
+estimated accepted-token count exceeds 1.3 times the neural round's expected committed tokens;
+after eight skipped matches, one probe is allowed. Rejecting a match also discards its archive
+continuation cursor. Estimates reset for each request, and target verification still decides
+which tokens are accepted. `off` retains direct lookup-copy admission for comparisons.
+
+The gate changes proposal selection, so it does not guarantee identical generated text or a
+speedup on every workload. It adds CPU request state and leaves the draft KV representation
+unchanged. The setting applies to the Qwen3.5-core MTP, DFlash and DFlash2 paths; it does not
+change other model families' lookup policies.
+
 Each request owns a bounded CPU index of source positions. Lookups use 16-, 8- and 4-token
 suffixes, compare hits exactly and extend matches backward through up to 64 committed
 tokens to select a source. A proposal
@@ -87,12 +110,15 @@ no GPU graph family. It is not a guarantee of correct file contents: every outpu
 still needs the same caller-side validation as ordinary generation.
 
 The index includes the prepared prompt and committed output, never rejected or pending
-verification columns. Known special tokens end source spans. Prompt preparation builds the
-prompt part on the calling thread, hashing each window once and prefetching its bucket, so
-admission on the Engine worker only moves the index into the request; the worker then indexes
-committed output as it is generated. The default index has about 36 MiB of token and bucket
-storage per prepared or active request (queued requests hold theirs too), plus bounded
-proposal-only sources in the prepared prompt. This index is released with the request.
+verification columns. Known special tokens end source spans. Prompt preparation starts a CPU
+worker with owned copies of the prompt tokens, source spans and boundaries. It builds the index
+beside admission and prefill, hashing each window once and prefetching its bucket. Admission
+moves the build handle into the request; the first copy proposal waits for completion and takes
+the index once, propagating a build failure. The Engine worker then indexes committed output as
+it is generated. The default index has about 36 MiB of token and bucket storage per prepared or
+active request (queued requests hold theirs too), plus bounded proposal-only sources and the
+worker's temporary input copies. Retirement releases the request's handle; an already running
+build finishes with its own inputs and releases its result when no consumer remains.
 Optional session retention uses a separate bounded CPU archive, described below; unrelated
 clients never share it.
 The prompt is indexed before derived tool sources. The larger index retains useful old

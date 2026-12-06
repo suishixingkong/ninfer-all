@@ -79,9 +79,19 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_flash_next_gguf_preserve` | [Native-source preservation](flash-next-native-dflash2.md): encoded expert grids, FP32 norm gamma and decay, Basalt HC8 rounding and BF16 prefill injection; explicit `--compat-bf16` for the source recipe's compatibility casts | `gguf`, `ngram` (GGUF or NVIDIA FP8 PLE safetensors), optional `vision` and `mtp` |
 | `edge0_pack`, `edge0_pack_q8`, `edge0_pack_q4` | Edge0-145B and Edge0-120B from an Edge0 release folder: the Flash-Next skeleton GGUF as `qwen3_8_flash_next_gguf` reads it, every latent expert row (NVFP4, Q3_K, IQ4_NL) and encoder and decoder row (Q8_0 or Q4_0: the release's choice, or the one the recipe names) byte for byte, the labels, the NVFP4 experts' FP32 multipliers or the reciprocals of the Q3_K builds' column scales; the FP8 n-gram table's codes in the artifact or in a table artifact of their own; the release's MTP block | `pack` (the release folder); `gguf`, `ngram`, `mtp` override its files |
 | `gemma4_gguf` | Gemma 4 26B-A4B or the dense 31B from Google's QAT GGUF (or a mixed-format GGUF of it): every matrix in its block format (Q4_0, the tied token table Q6_K), byte for byte, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] MLP projections always, the vectors and expert scales as FP32; with `--components text,mtp` the assistant from its own GGUF the same way, with `vision` the tower from the release's mmproj | `gguf`, `mtp`, `vision` (mmproj GGUF) |
+| `bonsai2_27b_ternary_gguf_mtp` | T2 text and byte-preserving dense GGUF MTP blocks | `ternary`, `gguf` (MTP GGUF), `mtp` (geometry companion) |
+| `qwen3_5_dense_gguf` | Every text, embedding, head and MTP tensor in its GGUF block format, byte for byte; an untied BF16 head as exact BF16 words | `gguf` (GGUF), `vision` (mmproj GGUF) |
+| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next: every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's IQ4_NL rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16 ones re-quantised); the MTP block from an MTP GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF) |
+| `gemma4_gguf` | Gemma 4 26B-A4B from Google's QAT GGUF (or a mixed-format GGUF of it): every matrix in its block format (Q4_0, the tied token table Q6_K), byte for byte, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] MLP projections always, the vectors and expert scales as FP32; with `--components text,mtp` the assistant from its own GGUF the same way | `gguf`, `mtp` |
 | `flint_gguf` | Flint from a llama.cpp GGUF (Unsloth's UD-Q4_K_XL or another quantization): every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] rows of the dense MLP and the shared expert always, the router (BF16 in the GGUF), norms and sinks as FP32 | `gguf` |
 | `deepseek_v41_gguf` | DeepSeek-V4.1-Flash from ISTA-DASLab's split GSQ-RCO GGUF, in llama.cpp's layout or the earlier one: every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, the BF16 and F32 tensors (router, compressors, indexers, hyper-connection matrices, norms, sinks) as FP32, the Engram gate as the FP32 product of its BF16 factors; the Engram GGUF's IQ4_NL rows in the same artifact or in a table artifact of their own | `gguf` (the first shard), `engram` (the Engram GGUF), `dspark`, `vision`, `bias_vl` (the earlier layout's image routing bias) |
 | `inkling2_gguf` | Inkling 2 Mini from a llama.cpp GGUF (Unsloth's UD-IQ4_XS to UD-IQ1_M, IsValorum's APEX-I MiniPlus or another quantization), in llama.cpp's 24-block layout or the earlier 48-block one: every matrix in its block format, row for row, byte for byte (an MXFP4 expert bank as the same values in Q8_0 blocks), the BF16, F32 and Q8_0 vectors and small matrices (router, convolutions, clips, distance tables, mixing queries, controllers, norms, expert scales, sink and tap projections) as FP32; with `vision` the tower from the release's mmproj (BF16 matrices, or a Q8_0 mmproj's blocks), with `dspark` the release's drafter from its GGUF | `gguf`, `vision` (mmproj GGUF), `dspark` (the drafter's GGUF) |
+
+Qwen tokenizers occur with two word-splitting rules. The Qwen2 rule groups Unicode letters.
+The newer rule groups both letters and combining marks. For a run that received token IDs from
+Hugging Face `AutoTokenizer`, pass its serialized effective tokenizer as the conversion's
+`tokenizer.json` resource when it differs from the checkpoint file. The vocabulary, merge table
+and model weights can stay identical while these two rules produce different token positions.
 
 The QUASAR Qwen3.8-27B NVFP4 checkpoint, which quantizes every Linear layer to NVFP4, has a driver
 of its own, `python3 -m tools.convert.quasar_nvfp4 --model DIR --dflash2 REFERENCE.ninfer --out
@@ -175,7 +185,10 @@ whose text tower comes from PrismML's `Ternary-Bonsai-2-27B-PQ2_0.gguf`, or from
 release in either of its two ternary forms. Every text projection except the GDN A/B controls, the
 output head and the token-embedding table are stored without rounding: PQ2_0 rows as
 `t2_g128_fp16` (the ternary codes and their per-128 scales), PTQ1_0 rows as `gguf_ptq1_0`, their
-28-byte blocks byte for byte ([GGUF block formats](gguf.md#formats)). Those
+28-byte blocks byte for byte ([GGUF block formats](gguf.md#formats)).
+The `bonsai2_27b_ptq1` recipe uses the KVMem layout `ptq1_g128_fp16`, and
+`bonsai2_27b_t5` uses `t5_g128_fp16`. Both preserve ternary values, row order,
+per-group scales and Hadamard signs. Those
 matrices are Hadamard-rotated in the checkpoint, so each projection's Uses carry the
 `hadamard_signs` auxiliary of its input width (three shared vectors in total), and the runtime
 rotates the matching activations. The token table has no Use of its own: the runtime restores each
@@ -240,16 +253,41 @@ ternary values and scales; PTQ1_0 packs them in 1.75 bits per weight instead of 
 A named source whose path ends in `.gguf` opens as a GGUF file; the recipe validates its header,
 tensor set and Hadamard metadata before reading anything.
 
+### Ternary text with GGUF MTP blocks
+
+`bonsai2_27b_ternary_gguf_mtp` keeps the Bonsai text tower in T2 and imports the dense
+`blk.64.*` MTP matrices from `--source gguf` in their registered GGUF block formats.
+The separate text GGUF must contain only the validated text tensor set. The HF MTP
+companion supplies the component geometry; its projection values are replaced by the
+explicitly selected GGUF source. The recipe uses the dense exporter's `1 + w` norm
+convention, verified against the Bonsai r3 companion. It does not claim that arbitrary
+MTP exporters use this convention.
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B-config-and-tokenizer \
+  --recipe bonsai2_27b_ternary_gguf_mtp --components text,mtp \
+  --source ternary=/path/to/Ternary-Bonsai-2-27B-PTQ1_0.gguf \
+  --source mtp=/path/to/bonsai-mtp-r3/model_mtp.safetensors \
+  --source gguf=/path/to/Ternary-Bonsai-2-27B-PTQ1_0-MTP-r3-Q4_0.gguf \
+  --device cpu --out models/bonsai2-q4-mtp.ninfer
+```
+
+The local Windows/SM120 qualification used actual Q4_0 MTP weights. Q2_0 and Q5_0
+have artifact and numerical operator checks, with no local real-model samples.
+Weight-format support does not imply KVMem support for `qwen4_exp` or any other
+unadapted model architecture.
+
 ### A mixed-precision Qwen3.8-27B GGUF
 
-`qwen3_8_27b_gguf` ([`gguf_blocks.py`](../tools/convert/gguf_blocks.py)) imports a Qwen3.8-27B GGUF
+`qwen3_5_dense_gguf` ([`gguf_blocks.py`](../tools/convert/gguf_blocks.py)) imports a dense Qwen3.5-family GGUF
 that assigns its own ggml block type to every tensor, such as ISTA-DASLab's [GSQ-RCO
 releases](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF). The text projections, token
 table, output head and, in an `-mtp` file, the MTP head keep their blocks: each is stored as the
 matching `gguf_*` format in the `gguf_blocks_v1` layout, so a row of the artifact is a row of the
 GGUF, byte for byte, and nothing is requantized. The one exception is the GDN controls
 (`ssm_alpha`, `ssm_beta`), which the Engine takes in BF16: an export that stores them as Q8_0
-blocks, as Underdog-Saluki's releases do, has their values rounded to BF16. An untied BF16 output
+F32, F16 or quantized blocks has their values rounded to BF16. An untied BF16 output
 head, which some community builds keep beside their blocks, is stored as `bf16` with the same
 words; no other unquantized type is accepted. All eighteen `gguf_*` block types are supported:
 Q8_0, Q2_0, Q4_0, Q5_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL
@@ -261,14 +299,14 @@ them gives the Use an `input_columns` auxiliary: the runtime reads the activatio
 permutation when it quantizes it. The source's values, like every source's, are in the grouped
 order of the logical parameter. Only the GGUF linears read a gather, so the converter refuses an
 `input_columns` auxiliary on any other format and the loader refuses an artifact that has one.
-Vision comes from the release's `mmproj` file in the official Vision formats, DFlash2 from
+The DFlash2 source accepts Safetensors directories or a separate GGUF. Vision comes from the release's `mmproj` file in the official Vision formats, DFlash2 from
 `--source dflash2`, and `--proposal` gathers the proposal head's rows from the output head in its
 own block format.
 
 ```bash
 python3 -m tools.convert \
   --model /path/to/Qwen3.8-27B \
-  --recipe qwen3_8_27b_gguf \
+  --recipe qwen3_5_dense_gguf \
   --source gguf=/path/to/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf \
   --source vision=/path/to/mmproj-Qwen3.8-27B-BF16.gguf \
   --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
@@ -282,20 +320,42 @@ python3 -m tools.convert \
 `--model` needs only the base checkpoint's configuration and tokenizer files. The products that
 serve these formats are described in [GGUF block formats](gguf.md).
 
-A recipe file can start from `qwen3_8_27b_gguf` and give some parameters native formats. A
+A recipe file can start from `qwen3_5_dense_gguf` and give some parameters native formats. A
 value-reading method (`grouped_absmax`, `grouped_search`, `cast_direct`) quantizes the GGUF's
 represented values, a second rounding, in the grouped column order, and the native matrix needs no
 gather. `grouped_search` can weight them with an imatrix from `tools.convert.imatrix`, whose
 `ssm_out` vectors are in the same grouped order:
 
 ```python
-from tools.convert.gguf_blocks import qwen3_8_27b_gguf
+from tools.convert.gguf_blocks import qwen3_5_dense_gguf
 
 
 def configure(model, recipe, sources):
-    qwen3_8_27b_gguf(model, recipe, sources)
+    qwen3_5_dense_gguf(model, recipe, sources)
     recipe.assign("text/layers/*/gdn/output", format="q6_g64_fp16", method="grouped_absmax")
 ```
+
+The same recipe accepts dense 0.8B, 2B, 4B, 9B and 27B text configurations. It validates layer
+count, attention and GDN head dimensions, MLP dimensions, vocabulary and the complete tensor
+inventory. A tied output head shares the embedding object; it is not duplicated on disk. An
+embedded MTP head must occupy the block immediately following the text layers and match the
+text dimensions. MoE, a different layer layout, or a mismatching head is rejected.
+
+For example, reuse one quantized 4B file in both backends:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.5-4B-config-and-tokenizer \
+  --recipe qwen3_5_dense_gguf --components text,mtp \
+  --source gguf=/path/to/Qwen3.5-4B-Q4_K_M.gguf \
+  --device cpu --out models/qwen3_5_4b_mtp.ninfer
+```
+
+The source must contain the native MTP tensors; a text-only GGUF is insufficient for
+`--components text,mtp`. Supply `generation_config.json` with the tokenizer resources. If the
+publisher only supplies `eos_token_id` in the official text configuration, an explicit resource
+containing that value is sufficient; record its provenance rather than borrowing another
+model's generation settings. No full-precision checkpoint or vision projector is needed.
 
 #### A condensed vocabulary
 
@@ -744,13 +804,15 @@ normal multi-component conversion, though each component needs its own wiring:
   argument reassembles by reading both from the underlying `GGUFSource` and
   stacking them -- see its docstring if you need the same pattern elsewhere.
 
-- **DFlash2** needs no GGUF-specific code at all in the cases seen so far: it's
-  a small enough draft head that a plain Safetensors checkpoint for it is the
-  normal way to get one, and `tools.convert` already reads that natively via
-  `--source dflash2=PATH` plus `--components ...,dflash2` -- the same mechanism
-  `qwen3_8_27b_nvfp4`'s example in this doc already uses. An override recipe
-  only needs to touch `dflash2/*` parameters if you actually have a GGUF export
-  of the draft head to source them from instead.
+- **DFlash2** accepts either a Safetensors directory or the separate `dflash`
+  architecture GGUF, such as `Qwen3.8-27B-DFlash2-Q4_K_M.gguf`, through
+  `--source dflash2=PATH` and `--components ...,dflash2`. With
+  `qwen3_5_dense_gguf`, its `dflash.*` metadata supplies geometry and conditioning
+  taps. Feature projection, compatible gate/up pairs and selector hidden
+  projection retain their ggml blocks. Attention input, attention output and
+  MLP down projections use Q8; convolution kernels, kernel projections and
+  selector codebooks use BF16. The draft remains a mixed-format companion;
+  it does not change the target model's block formats.
 
 All three name maps above were checked against a real checkpoint/GGUF pair on
 this machine the same way `qwen35_linear_attention_name_map` was (see its

@@ -14,13 +14,15 @@ TEXT_RESOURCES = (
 )
 VISION_RESOURCES = ("preprocessor_config.json", "video_preprocessor_config.json")
 
-# Must stay byte-identical to kQwenSplitPattern in
-# src/models/qwen3_5/frontend/tokenizer.cpp: the runtime tokenizer validates
-# tokenizer.json's Split pattern for exact equality and rejects any artifact whose
-# pattern differs.
+# Match the two implemented Split patterns in the Qwen runtime tokenizer.
 STD_QWEN_SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
     r"|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+QWEN2_SPLIT_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 
 # Qwen3.5 tokenizer_config.json invariants the runtime frontend hard-requires
@@ -82,15 +84,7 @@ def _dump_json(value: dict) -> bytes:
 
 
 def _normalize_qwen_split(tokenizer: dict) -> bool:
-    """Normalize a drifted pre-tokenizer split pattern to the standard Qwen one.
-
-    The runtime tokenizer pre-tokenizes with its own hardcoded \\p{L}\\p{M} logic
-    (not the JSON regex) but validates the stored Split pattern for exact equality
-    against kQwenSplitPattern, so a drifted pattern (some third-party Qwen
-    checkpoints drop \\p{M}) makes the artifact unloadable without changing
-    tokenization. Rewriting it to the standard pattern is safe. Returns True if the
-    pattern changed.
-    """
+    """Keep both supported Qwen word rules and canonicalize equivalent spellings."""
     pre = tokenizer.get("pre_tokenizer")
     if not isinstance(pre, dict) or pre.get("type") != "Sequence":
         return False
@@ -103,9 +97,11 @@ def _normalize_qwen_split(tokenizer: dict) -> bool:
     pattern = split.get("pattern")
     if not isinstance(pattern, dict):
         return False
-    if pattern.get("Regex") == STD_QWEN_SPLIT_PATTERN:
+    expression = pattern.get("Regex")
+    if expression in (STD_QWEN_SPLIT_PATTERN, QWEN2_SPLIT_PATTERN):
         return False
-    pattern["Regex"] = STD_QWEN_SPLIT_PATTERN
+    qwen2_class_spelling = QWEN2_SPLIT_PATTERN.replace(r"\p{L}+", r"[\p{L}]+")
+    pattern["Regex"] = QWEN2_SPLIT_PATTERN if expression == qwen2_class_spelling else STD_QWEN_SPLIT_PATTERN
     split["behavior"] = "Isolated"
     split["invert"] = False
     return True
@@ -213,7 +209,7 @@ def load_resources(
     if _normalize_qwen_split(tokenizer_json):
         payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
         print(
-            "normalized tokenizer.json split pattern to the standard Qwen pattern",
+            "normalized tokenizer.json split pattern to a supported Qwen spelling",
             flush=True,
         )
     config_changed = False

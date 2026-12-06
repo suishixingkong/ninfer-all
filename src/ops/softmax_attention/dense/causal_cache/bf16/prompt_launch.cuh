@@ -33,7 +33,7 @@ void launch_prompt_bf16(const PromptLaunch& launch) {
         kernel<<<grid, kCausalPromptThreads, smem, launch.stream>>>(
             static_cast<const __nv_bfloat16*>(launch.q), plane_k, plane_v, metadata,
             launch.positions, launch.scale, static_cast<__nv_bfloat16*>(launch.out),
-            launch.tokens);
+            launch.tokens, launch.page_lse);
     };
     // A bf16p cache's kernels decode its rows to the BF16 a bf16 cache holds.
     const auto planes = [&]<typename Plane>(Plane plane_k, Plane plane_v) {

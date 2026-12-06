@@ -14,6 +14,7 @@
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/softmax_attention/dense/causal_cache/prompt_shape.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_common.cuh"
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_tile.cuh"
 
 #include <cstdint>
 
@@ -157,7 +158,7 @@ __global__ __maxnreg__(NINFER_PROMPT_I8_MAXNREG) void causal_attention_prompt_i8
     const std::int8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
     const __half* __restrict__ cache_v_scale, Metadata metadata,
     const std::int32_t* __restrict__ positions, float scale, __nv_bfloat16* __restrict__ out,
-    std::int32_t width) {
+    std::int32_t width, const __grid_constant__ PromptPageLseTile feedback) {
     if constexpr (!shape_set_in_image(false)) { return; } // not this image's set
     constexpr bool PackedKeys   = Keys != KvKeyCoding::Int8;
     constexpr int D             = kCausalPromptHeadDim;
@@ -436,6 +437,8 @@ __global__ __maxnreg__(NINFER_PROMPT_I8_MAXNREG) void causal_attention_prompt_i8
     float running_l0     = 0.0f;
     float running_l1     = 0.0f;
     const float scale_l2 = scale * Log2E;
+    const int sample_row = warp * 16 + gid;
+    const PromptPageLseRows page_rows(feedback, row_token(sample_row), row_token(sample_row + 8));
     const auto step = [&]<bool FullTile>(int kb) {
         const int k0 = kb * Bc;
         if (warp < ProducerWarps) {
@@ -563,6 +566,9 @@ __global__ __maxnreg__(NINFER_PROMPT_I8_MAXNREG) void causal_attention_prompt_i8
             }
             bl0        = warp_sum<4>(bl0, FullMask);
             bl1        = warp_sum<4>(bl1, FullMask);
+            if (lid == 0 && page_rows.sampled && kb < feedback.pages)
+                page_rows.store_reduced(feedback, kb, row_head(row0), row_head(row1),
+                                        q_heads, nm0 * scale, nm1 * scale, bl0, bl1);
             running_l0 = __fmaf_rn(running_l0, alpha0, bl0);
             running_l1 = __fmaf_rn(running_l1, alpha1, bl1);
             running_m0 = nm0;

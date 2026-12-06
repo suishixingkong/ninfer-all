@@ -6,9 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <vector>
 
 namespace ninfer {
+
+namespace core { class ResidentMemorySession; }
 
 struct DeviceSpan {
     void* data        = nullptr;
@@ -100,6 +103,7 @@ private:
     // arena while a borrowed rank is active frees storage this arena does not own and leaks the
     // rank-0 allocation it does.
     void* owned_base_ = nullptr;
+    std::shared_ptr<core::ResidentMemorySession> resident_session_;
 
     // Empty until a second rank is attached, so the single-device path carries no extra state and
     // no extra work.

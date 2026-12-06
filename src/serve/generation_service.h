@@ -6,6 +6,7 @@
 #include "ninfer/engine.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/branch_memo.h"
+#include <nlohmann/json.hpp>
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
@@ -60,7 +61,10 @@ struct GenerationMetrics {
     std::uint64_t ngram_archive_drafted_tokens  = 0;
     std::uint64_t ngram_archive_accepted_tokens = 0;
     NgramArchiveStats ngram_archive;
+    // Actual logical prefill progress, including partial progress on cancellation.
+    std::uint32_t computed_prefill_tokens     = 0;
     std::uint32_t prefix_cache_hit_tokens     = 0;
+    std::uint32_t generated_history_tokens    = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::Root;
     ninfer::MaterializationDiagnostics materialization;
 };
@@ -122,6 +126,7 @@ struct HeldBranches {
 // request keeps its ingress/response lifetime reservation until the HTTP response is released and
 // is consumed exactly once by run().
 struct PreparedRequest {
+    std::function<void(const nlohmann::json&)> monitor_update;
     ninfer::GenerationHandle generation;
     ninfer::ResolvedSamplingParameters sampling;
     double prepare_seconds     = 0.0;
@@ -201,6 +206,10 @@ public:
     }
 
     [[nodiscard]] ninfer::MemorySummary memory_summary() const { return engine_->memory_summary(); }
+
+    [[nodiscard]] std::optional<ninfer::CpuVisionStatus> cpu_vision_status() const {
+        return engine_->cpu_vision_status();
+    }
 
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
 

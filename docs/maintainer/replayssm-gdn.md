@@ -393,6 +393,11 @@ Closed-loop replay 的 record 和计算职责是：
 这使 fold 的每一步都进入与 verify 相同的 transition，并使上一步得到的 represented state 成为下一步
 correction 的直接输入。
 
+当前实现用 shared staging 复用 raw inputs，并让每个 replay CTA 处理更多 value rows；这些只改变
+数据搬运与调度，保留 normalization reduction、FMA 和 state-store 的顺序。门控的 norm reduction
+用 256 个物理线程复现原有 512 个虚拟 lane 的归约树。动态 head geometry 下，fold 的 conv-history
+发布以 replay CTA 总数为步长覆盖所有 128-channel blocks，不能假定一个 CTA 恰好覆盖一个 block。
+
 SGLang 在 Kimi K3 bring-up 中观察到了这一数值边界：早期 fold 从另一条计算路径重算 gate，虽然当时
 outputs 仍看起来正常，recurrent state 已经开始漂移。改为直接记录 verify 产生的 gate values，并在 fold
 中复刻 recurrence 后，state 与 recurrent baseline 达到 bit-identical。SGLang 的 GDN exact fold 同样对齐了

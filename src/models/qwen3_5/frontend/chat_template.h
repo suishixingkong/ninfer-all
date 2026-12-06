@@ -91,6 +91,8 @@ struct ChatMessage {
 
     [[nodiscard]] bool has_media() const noexcept;
 };
+// The same role/content classification used to derive the trusted Query span.
+[[nodiscard]] bool is_real_user_message(const ChatMessage&);
 
 // The syntax a model writes its tool calls in, which decides how a forced call is opened.
 enum class ToolCallSyntax : std::uint8_t {
@@ -128,6 +130,9 @@ struct RewriteCheckpointByteSpec {
 struct RenderedChat {
     std::string text;
     std::vector<text::ByteSpan> literal_spans;
+    // Actual last user content provenance from Jinja input regions, not text search.
+    std::optional<text::ByteSpan> memory_query;
+
     bool starts_in_reasoning = false;
     std::vector<MediaPlaceholderByteSpec> media_placeholders;
     std::vector<MediaTokenRunByteSpec> media_token_runs;
