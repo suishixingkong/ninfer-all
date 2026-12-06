@@ -262,6 +262,9 @@
   自己写着「2-byte stores，约是 Tesla V100 写速率的一半」。它只在**含这两型的产物**的 prefill slab
   路径上出现（Ternary Bonsai 2.5 27B 是 PTQ1_0），收益未测；按"不提速不进树"的判据本轮**先忽略**，
   若 Bonsai 的 pp 成为下一个目标，一轮 `ninfer_bench` 就能判定要不要补。
+  **注意别和 S5 的 IQ1_M 混起来**：IQ1_M 的 **routed 专家**已经有矩阵路线了（S5 的 ②，`a12d3bcf`），
+  这里缺的是它的 **dense** 产品的那条 slab 反量化（`kSliceDequantize` 排除它，所以 dense 的 IQ1_M
+  仍逐值 2 B 写）。两件事互不相干，routed 那条已解决。
 - **S2 收口结论（2026-12-06）**：不再在「换 GEMM 引擎 / 搬反量化 kernel」上投人力——前者实测为负、
   后者上游已有。S2 的实际基线就是 slab+cuBLAS：GSQ-RCO(IQ3_S) pp 785 tok/s @868 tok、tg 43.2，
   Bonsai(PTQ1_0) 待测。剩下的收益点按此排序：S3 融合投影（省掉中间 plane 的读写）→ S4 decode
@@ -462,13 +465,49 @@
   顺带记一个坑：`sparse_moe_prefill.h:119` 的 `max_route_jobs = assignments / 32 + 256` 把「最窄列宽」
   写死在 32 上，**任何 <32 的 tile 都会让 scan 写越 route job 表**（T≥1024 时 `cudaErrorIllegalAddress`
   就是这么来的）；改列宽必须同步改这里。
-- **② 真 tensor core：优先级下调。** 标量扫掠在 T=4096 到 7.79 TFLOP/s（FMA 峰值 50%），看起来像被
-  乘积指令封顶，但 ① 的结论说明真正卡住短 prompt 的是**权重重解码**。只把乘积换成 `mma.m8n8k4`
-  （`sm70/small_t_common.cuh` 的 `hmma()`）不会线性见效；要做就得把解码也做成 TC 友好的形态
-  （先反量化进 FP16 tile 再 hmma），那就是重写 tile、且要付 §3.5 的 BF16/FP16 数值契约。在拿到
-  qwen4 产物、看到端到端占比之前不动它。
-- **③ 端到端缺一个东西**——本机没有 qwen4-35b-a3b 产物，`pp/tg` 的三模型回归（S7）现在只有 op 级
-  证据；拿到产物后要按 §6 口径补 qwen4 那一行，S5 的退出条件才能算真正满足。
+- **② 真 tensor core：qwen4 的产物到手后，落点不在 `sparse_moe`，而在 `gguf::moe_matrix_kernel`。**
+  qwen4-35B-A3B 的产物是 gguf 块格式（gate/up 为 IQ1_S 或 IQ1_M，down 为 IQ2_XXS/Q5_K），走的是
+  `gguf::moe_matrix_product` / `moe_vector_product`，**完全不经过本节的三个标量内核**——nsys 在
+  prefill 里一次都没出现 `sparse_moe_prefill_*`。而 `moe_matrix_kernel` 本身**已经是** TC 形态：
+  `mma.m8n8k4.row.col.f32.f16.f16.f32`，每 lane 把自己的行解码成 A fragment，权重不过共享内存。
+  所以「把解码改成 TC 友好形态」这件事在 sm_70 上只差**一个类型**：IQ1_M。
+  IQ1_M 的 routed 专家在 sm_70 上被判成「无矩阵内核」，只能走 `vec::moe_kernel`——prefill 里
+  96.5 ms / 16 次（6.03 ms 一次），是 MoE 最大的单项（240 ms 里的四成）。补上之后（`a12d3bcf`）：
+
+  | 形状（qwen4：k 2048/512，256 专家，top-8） | 矩阵 | 向量 | 增益 |
+  |---|---:|---:|---:|
+  | gate_up T=512 | 2,530 µs | 3,186 | 1.26× |
+  | down T=512 | 701 | 4,051 | **5.78×** |
+  | gate_up T=2048 | 2,653 | 11,812 | **4.45×** |
+  | down T=2048 | 1,239 | 15,131 | **12.21×** |
+
+  端到端（同一产物、同一二进制 `--iq1m-experts matrix|vector`）：923 token prompt 的 prefill
+  **1.98k → 2.17k tok/s（+9.6%）**；423 token 的 prompt **不变**，因为 gate/up 的门槛是
+  「每专家 16 行以上」（`iq1m_moe_matrix_pays`，4090 上标定），423×8 pairs 摊到 256 专家只有 13 行。
+  本卡实测 gate_up 的交叉点在 **10 行左右**（T=384 首次反超，1.12×），所以那个门槛对 V100 略保守，
+  但 T=384 的余量只有 12%，没有为它加架构分支。decode 不动：它的调用按设计走向量（≤8 列的
+  exact fixed-point 契约）。
+  顺带修掉一个潜伏的错误：`slice_value` 没有 IQ1_M 分支，落到通用的 `f[0] * c`，而 IQ1_M 每块有
+  **两个乘子**（四个 word 一组、共两组），后半 slice 会读前半的乘子。之前没有任何路径走到它
+  （`kSliceDequantize` 排除 IQ1_M），新路线正好是第一个。两条路线的对照：rms **3.8e-3**、max
+  2.8e-2，比同路线的 IQ1_S（6.0e-3）还紧；`test_gguf_moe_iq1m` 也不再在 sm_70 上跳过——它的
+  矩阵 oracle 换成该路线真正乘的 FP16 plane（`Activation::Fp16`：一列一个指数、一次舍入），
+  精确权重下的界按 FP16 给（1e-3 / 4e-3，即 2^-11 量级），实测 2.1e-4 / 1.1e-3。
+- **③ 端到端：qwen4 产物已到手，S7 的那一行可以补了。** qwen4-35B-A3B 有两个文件：模型
+  `Qwen4-35B-A3B-UD-IQ1_S-ninfer-v3.ninfer`（10.09 GiB）与它的 **n-gram table**
+  `...-ngram-table-IQ4_NL-...`（10.73 GiB，全 IQ4_NL 编码，`--ngram-table` 配对用）。同一二进制实测：
+
+  | prompt | table | prefill | decode | MTP 接受率 |
+  |---|---|---:|---:|---:|
+  | 16 token | 开 | 137–138 tok/s | 143–144 | 71.2% |
+  | 16 token | 关 | 142–144 | 144–147 | 72.3% |
+  | 923 token | 开 | **2.17k** | 130–133 | **68.8%** |
+  | 923 token | 关 | 2.19k | **97–99** | **30.0%** |
+
+  即：**table 的价值在 decode 的长程接受率**（923 token 上 30% → 68.8%，decode +33%），短 prompt
+  上它只是净装载开销（prefill −4%，decode 打平）。短 prompt 的 143 tok/s 是**每层固定成本**主导
+  （423 token 已有 1.30k ⇒ 固定约 104 ms / 40 层），与 MoE 的算术量无关，所以本节的 MoE 改动
+  对它无影响——那是另一条线（每层固定 launch 与权重解码），不在这里冒充收益。
 
 ### S6 TP / QPN（按需，3–6 人日）
 
