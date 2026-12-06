@@ -88,6 +88,13 @@ void cases(const fs::path& root) {
 } // namespace
 
 int run_peer_preflight_test() {
+#if defined(_WIN32)
+    // The tree is sysfs's: a device directory is named by its PCI address, and Windows will not
+    // create a path whose component carries a colon. The probe reads that tree only on Linux, so
+    // there is nothing here to qualify on this platform.
+    std::cout << "peer preflight tests skipped: sysfs names devices by PCI address\n";
+    return 0;
+#endif
     const fs::path root =
         fs::temp_directory_path() / ("ninfer-peer-preflight-" + std::to_string(std::rand()));
     try {

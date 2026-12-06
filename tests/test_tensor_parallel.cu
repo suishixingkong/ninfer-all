@@ -152,10 +152,17 @@ int compare_replicas(const std::vector<__nv_bfloat16*>& replica, std::int64_t va
     return failures;
 }
 
-// Rank r on device r % devices, and whether every rank has a card of its own.
+// The devices this build can run on, in index order: the box may hold cards older than the code's
+// architecture (a GTX 950 beside a V100 answers cudaErrorNoKernelImageForDevice), and a case that
+// dealt onto one would fail for a reason the exchange is not responsible for.
+std::vector<int> usable_cards;
+
+// Rank r on the r % devices'th usable card, and whether every rank has a card of its own.
 std::vector<int> deal(std::size_t ranks, int devices, bool& own_cards) {
     std::vector<int> ids(ranks);
-    for (std::size_t r = 0; r < ranks; ++r) { ids[r] = static_cast<int>(r) % devices; }
+    for (std::size_t r = 0; r < ranks; ++r) {
+        ids[r] = usable_cards[r % static_cast<std::size_t>(devices)];
+    }
     own_cards = ranks <= static_cast<std::size_t>(devices);
     return ids;
 }
@@ -167,7 +174,7 @@ int run_case(const Case& c, std::mt19937& rng) {
     if (c.route.transport != TensorParallelTransport::Host && !ctx.peer_access()) { return 0; }
     const auto settle = [&] {
         for (int device = 0; device < c.devices; ++device) {
-            CUDA_CHECK(cudaSetDevice(device));
+            CUDA_CHECK(cudaSetDevice(usable_cards[static_cast<std::size_t>(device)]));
             CUDA_CHECK(cudaDeviceSynchronize());
         }
         CUDA_CHECK(cudaSetDevice(0));
@@ -929,13 +936,25 @@ int run() {
     }
     CUDA_CHECK(count_err);
     CUDA_CHECK(cudaSetDevice(0));
+    // Only the cards this image has code for: one rank per card is what lets words and scatter
+    // flags take their own forms, so a card the build cannot run would otherwise take every
+    // multi-card case down with it.
+    for (int device = 0; device < count; ++device) {
+        cudaDeviceProp properties{};
+        if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) { continue; }
+        if (properties.major * 10 + properties.minor >= 70) { usable_cards.push_back(device); }
+    }
+    if (usable_cards.empty()) {
+        std::cout << "SKIP: no device this build has code for\n";
+        return 77;
+    }
     std::mt19937 rng(20261025);
     int failures = 0;
     // A decode column of the 27B residual, a verify window, an odd size, ranges of one partial
     // block and ranks without one, and a prompt chunk; words at the sizes they take.
     std::vector<int> device_counts{1};
     for (const int devices : {2, 4}) {
-        if (count >= devices) { device_counts.push_back(devices); }
+        if (static_cast<int>(usable_cards.size()) >= devices) { device_counts.push_back(devices); }
     }
     for (const int devices : device_counts) {
         for (const TensorParallelTransport transport :
