@@ -1,9 +1,12 @@
 #include "ops/softmax_attention/dense/packed/launch.h"
 
 #include "ops/softmax_attention/dense/packed/kernel.cuh"
+#include "ops/softmax_attention/dense/packed/kernel_sm70.cuh"
 #include "core/device_launch.h"
+#include "ops/common/device_tier.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -13,10 +16,51 @@ std::int64_t stride_elements(const Tensor& tensor, int dim) {
     return tensor.nb[dim] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
 }
 
+// Whether this call runs the Volta kernel. A Volta card takes it: its sm_70 image holds the
+// m8n8k4 products this tower needs, while kernel.cuh's m16n8k16 ones are emulated on CUDA cores
+// there. Every other architecture keeps kernel.cuh, whose products are native. NINFER_PACKED_ATTN
+// picks the form by hand for an A/B: "g" the tiers' kernel, anything else this one.
+bool packed_attention_sm70() {
+    if (!current_device_volta()) { return false; }
+    if (const char* form = std::getenv("NINFER_PACKED_ATTN")) { return form[0] != 'g'; }
+    return true;
+}
+
+// The kernel's key tile: a quad pair takes eight keys, so its products cover 32 of them.
+constexpr int kPackedAttentionSm70Keys = 32;
+
+template <int Br>
+void launch_flash_sm70(const Tensor& q, const Tensor& k, const Tensor& v,
+                       const PackedAttentionTile* tiles, std::int32_t uniform_segment_length,
+                       std::int32_t query_tiles, Tensor& out, cudaStream_t stream) {
+    constexpr int kWarps   = Br / 8;
+    constexpr int kThreads = 32 * kWarps;
+    // Q and K tiles of 72 BF16 halves, V transposed (72 x 36 halves) and one FP16 P tile a warp.
+    constexpr int kSmemHalves = Br * kPackedAttentionHeadDim +
+                                kPackedAttentionSm70Keys * kPackedAttentionHeadDim +
+                                kPackedAttentionHeadDim * 36 + kWarps * 8 * 40;
+    constexpr int kSmemBytes  = kSmemHalves * static_cast<int>(sizeof(__half));
+    const dim3 grid(static_cast<unsigned>(query_tiles),
+                    static_cast<unsigned>(kPackedAttentionHeads), 1u);
+    packed_attention_flash_sm70_kernel<kWarps, kPackedAttentionSm70Keys>
+        <<<grid, kThreads, kSmemBytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
+            static_cast<const __nv_bfloat16*>(v.data), tiles, q.ne[2], uniform_segment_length,
+            static_cast<__nv_bfloat16*>(out.data), stride_elements(q, 0), stride_elements(q, 1),
+            stride_elements(q, 2), stride_elements(k, 0), stride_elements(k, 1),
+            stride_elements(k, 2), stride_elements(v, 0), stride_elements(v, 1),
+            stride_elements(v, 2));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <int Br, int Bc>
 void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
                   const PackedAttentionTile* tiles, std::int32_t uniform_segment_length,
                   std::int32_t query_tiles, Tensor& out, cudaStream_t stream) {
+    if (packed_attention_sm70()) {
+        launch_flash_sm70<Br>(q, k, v, tiles, uniform_segment_length, query_tiles, out, stream);
+        return;
+    }
     constexpr int kThreads = Br * 2;
     constexpr int kSmemBytes =
         (Br + 2 * Bc) * kPackedAttentionPaddedD * static_cast<int>(sizeof(__nv_bfloat16));
