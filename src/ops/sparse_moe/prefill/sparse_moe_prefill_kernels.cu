@@ -6,6 +6,7 @@
 #include "core/qtype.h"
 #include "ops/sparse_moe/streamed.h"
 #include "ops/common/device_multiprocessors.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -1959,6 +1960,403 @@ void launch_sparse_moe_prefill_nvfp4(const __nv_bfloat16* input, const SparseMoe
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Volta: the routed prefill GEMMs, weight-stationary and scalar.
+//
+// Every routed kernel above is written against m16n8k16, which sm_70 does not have: a 70 build
+// replaces it with the shuffle-and-FMA forms of ops/common/sm70_emulation.cuh. Those are exact,
+// but they spend most of the warp's issue slots gathering fragments, and the card pays for it.
+// Measured here with ninfer_sparse_moe_bench (q4-q5, cold, graph replay, one V100-SXM2):
+//
+//   T=512   15,652 us   1.89 TFLOP/s   (12% of the card's 15.7 FMA peak, 3% of its read bandwidth)
+//
+// The weights are read once per (expert, row tile) there, so that time is instruction-bound, not
+// bandwidth-bound, and the same card does much better with plain FMAs over decoded weights staged
+// in shared memory. That is what these kernels do -- the route ninfer-v100xN ships for this card:
+// one row tile's decoded weights are swept against a column tile of the routed tokens, so an
+// expert's codes are decoded once per (row tile, column tile) instead of once per token. They
+// reuse the routing, scan, index and reduce scaffolding unchanged, including the device-side job
+// list, which is what makes per-expert work possible without a host sync.
+//
+// Three things differ from the m16n8k16 kernels they stand beside, all of them forced by the card:
+//   - A job is (route job, row tile); the column tile is the route job's own width, so the
+//     arithmetic intensity is whatever the scan's route_job_bn gives it. The wide tile needs the
+//     columns to be there: at T=512, eight assignments over 256 experts leave about 16 live columns
+//     in a 32-wide tile, so the seam is T=2048 rather than the Ampere one at kSparseMoePrefillWideMin.
+//   - Activations stage as float with an odd stride. A packed pair cannot be read by the scalar
+//     sweep without a bank conflict at any padding that keeps the tile aligned, and the sweep reads
+//     an activation once per (column, k) for every row of the tile.
+//   - The routing weight (alpha) is applied by the reduce kernel, not here, as in the MMA form.
+constexpr int kVoltaThreads     = 256;
+constexpr int kVoltaWarps       = kVoltaThreads / 32;
+constexpr int kVoltaRowsPerCta  = 32;
+constexpr int kVoltaTileK       = 64; // one Q4/Q5/Q6 group
+constexpr int kVoltaActStride   = kVoltaTileK + 1;
+constexpr int kVoltaWideTokens  = 2048;
+
+// Eight bfloat16 activations or router weights, widened once as they are staged: the sweep reads
+// an activation once per column and k for all rows of the tile, so the widen belongs on the way in.
+__device__ __forceinline__ void stage_bf16_eight(float* dst, const __nv_bfloat16* src) {
+    SparseMoeBf16x8 bits;
+    bits.raw = load_vec<uint4>(src);
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const float2 values = __bfloat1622float2(bits.pair[pair]);
+        dst[2 * pair]       = values.x;
+        dst[2 * pair + 1]   = values.y;
+    }
+}
+
+// The sweep every kernel below runs: one activation read serves all rows of the tile, and the
+// weights come out of shared memory as broadcasts. `kColsPerLane` columns per lane and
+// `kRowsPerWarp` rows per warp keep one activation read behind eight FMAs in the gate/up form.
+
+// Router: scores [kRouterRows, tokens] = router [kRouterRows, kHidden] x x, one block per
+// (row tile, column tile). kRouterRows is 257, which is not a multiple of the row tile, so the tail
+// row block is guarded; the score row stride is the padded kSparseMoeRouterScoreRows, as in the MMA
+// form this replaces.
+template <int BN>
+__global__ __launch_bounds__(kVoltaThreads) void sparse_moe_prefill_router_volta_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ router,
+    float* __restrict__ scores, int tokens) {
+    constexpr int kRowsPerWarp  = kVoltaRowsPerCta / kVoltaWarps;
+    constexpr int kColsPerLane  = BN / 32;
+    constexpr int kGroupsPerRow = kHidden / kVoltaTileK;
+    static_assert(BN % 32 == 0);
+
+    __shared__ float As[BN][kVoltaActStride];
+    __shared__ float Ws[kVoltaRowsPerCta][kVoltaTileK];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int row0        = static_cast<int>(blockIdx.x) * kVoltaRowsPerCta;
+    const int column_base = static_cast<int>(blockIdx.y) * BN;
+    const int cols        = min(tokens - column_base, BN);
+    if (cols <= 0) { return; }
+
+    float acc[kRowsPerWarp][kColsPerLane] = {};
+
+    for (int group = 0; group < kGroupsPerRow; ++group) {
+        __syncthreads();
+        for (int item = tid; item < BN * (kVoltaTileK / 8); item += kVoltaThreads) {
+            const int c  = item / (kVoltaTileK / 8);
+            const int kk = (item % (kVoltaTileK / 8)) * 8;
+            if (c < cols) {
+                stage_bf16_eight(&As[c][kk],
+                                 x + static_cast<std::int64_t>(column_base + c) * kHidden +
+                                     group * kVoltaTileK + kk);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { As[c][kk + e] = 0.0f; }
+            }
+        }
+        for (int item = tid; item < kVoltaRowsPerCta * (kVoltaTileK / 8); item += kVoltaThreads) {
+            const int chunk     = item % (kVoltaTileK / 8);
+            const int row_local = item / (kVoltaTileK / 8);
+            const int row       = row0 + row_local;
+            if (row < kRouterRows) {
+                stage_bf16_eight(&Ws[row_local][chunk * 8],
+                                 router + static_cast<std::int64_t>(row) * kHidden +
+                                     group * kVoltaTileK + chunk * 8);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { Ws[row_local][chunk * 8 + e] = 0.0f; }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int k = 0; k < kVoltaTileK; ++k) {
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                const float a = As[lane * kColsPerLane + c][k];
+#pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r) {
+                    acc[r][c] = fmaf(Ws[warp * kRowsPerWarp + r][k], a, acc[r][c]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int row = row0 + warp * kRowsPerWarp + r;
+        if (row >= kRouterRows) { continue; }
+#pragma unroll
+        for (int c = 0; c < kColsPerLane; ++c) {
+            const int local_col = lane * kColsPerLane + c;
+            if (local_col >= cols) { continue; }
+            scores[static_cast<std::int64_t>(column_base + local_col) * kSparseMoeRouterScoreRows +
+                   row] = acc[r][c];
+        }
+    }
+}
+
+// gate/up: W [2 * Intermediate, kHidden] Q4 -> activation[slot * Intermediate + row], with the
+// SwiGLU epilogue fused, matching the m16n8k16 kernel's semantics exactly.
+template <bool Indirect, int BN, int Intermediate>
+__global__ __launch_bounds__(kVoltaThreads) void sparse_moe_prefill_q4_gate_up_volta_kernel(
+    const __nv_bfloat16* __restrict__ x, const int* __restrict__ packed_token,
+    const int* __restrict__ expert_offsets, const int* __restrict__ route_job_experts,
+    const int* __restrict__ route_job_columns, const int* __restrict__ route_job_count,
+    const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
+    __nv_bfloat16* __restrict__ activation, const void* const* tables = nullptr) {
+    constexpr int kRowsPerWarp    = kVoltaRowsPerCta / kVoltaWarps;
+    constexpr int kColsPerLane    = BN / 32;
+    constexpr int kGroupsPerRow   = kHidden / kVoltaTileK;
+    constexpr int kExpertRows     = 2 * Intermediate;
+    constexpr int kRowBlocks      = Intermediate / kVoltaRowsPerCta;
+    constexpr int kStagePerThread = BN * (kVoltaTileK / 8) / kVoltaThreads;
+    static_assert(BN % 32 == 0 && Intermediate % kVoltaRowsPerCta == 0);
+    static_assert(kStagePerThread * kVoltaThreads == BN * (kVoltaTileK / 8),
+                  "a thread stages the same columns of every k tile, so it resolves their rows once");
+
+    __shared__ float As[BN][kVoltaActStride];
+    __shared__ float Wg[kVoltaRowsPerCta][kVoltaTileK];
+    __shared__ float Wu[kVoltaRowsPerCta][kVoltaTileK];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int total_work = *route_job_count * kRowBlocks;
+    for (int work = static_cast<int>(blockIdx.x); work < total_work;
+         work += static_cast<int>(gridDim.x)) {
+        const int route_job   = work / kRowBlocks;
+        const int row_block   = work - route_job * kRowBlocks;
+        const int expert      = route_job_experts[route_job];
+        const int row0        = row_block * kVoltaRowsPerCta;
+        const int begin       = expert_offsets[expert];
+        const int count       = expert_offsets[expert + 1] - begin;
+        const int column_base = route_job_columns[route_job];
+        const int cols        = min(count - column_base, BN);
+        if (cols <= 0) { continue; }
+        // A delivered expert's planes come from the delivery tables; the arithmetic is this
+        // kernel's either way, which is what keeps a streamed call bit-identical to a resident one.
+        const auto* job_codes =
+            Indirect ? static_cast<const std::uint8_t*>(tables[0 * kExperts + expert]) : codes;
+        const auto* job_scales =
+            Indirect ? static_cast<const std::uint8_t*>(tables[(0 + 2) * kExperts + expert]) : scales;
+
+        // A packed column's token row is the same for every k tile, so it is resolved once per job
+        // instead of carrying the map lookup into the group loop. A column past the tile is clamped
+        // onto a live one and then zero-filled.
+        const __nv_bfloat16* src[kStagePerThread];
+#pragma unroll
+        for (int i = 0; i < kStagePerThread; ++i) {
+            const int c = (tid + i * kVoltaThreads) / (kVoltaTileK / 8);
+            src[i]      = x + static_cast<std::int64_t>(
+                                  packed_token[c < cols ? begin + column_base + c : begin]) *
+                                  kHidden;
+        }
+
+        float acc_g[kRowsPerWarp][kColsPerLane] = {};
+        float acc_u[kRowsPerWarp][kColsPerLane] = {};
+
+        for (int group = 0; group < kGroupsPerRow; ++group) {
+            __syncthreads();
+            for (int i = 0; i < kStagePerThread; ++i) {
+                const int item = tid + i * kVoltaThreads;
+                const int c    = item / (kVoltaTileK / 8);
+                const int kk   = (item % (kVoltaTileK / 8)) * 8;
+                if (c < cols) {
+                    stage_bf16_eight(&As[c][kk], src[i] + group * kVoltaTileK + kk);
+                } else {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) { As[c][kk + e] = 0.0f; }
+                }
+            }
+            // Weights: the block's 32 rows, gate and up, decoded once per tile.
+            for (int item = tid; item < kVoltaRowsPerCta * 2 * (kVoltaTileK / 8);
+                 item += kVoltaThreads) {
+                const int chunk     = item % (kVoltaTileK / 8);
+                const int gu        = (item / (kVoltaTileK / 8)) % 2;
+                const int row_local = item / ((kVoltaTileK / 8) * 2);
+                // A delivered table holds that expert's rows alone, so its row base is zero;
+                // the resident bank is laid out expert by expert.
+                const std::int64_t gi =
+                    (static_cast<std::int64_t>(Indirect ? 0 : expert) * kExpertRows +
+                     (gu != 0 ? Intermediate : 0) + row0 + row_local) *
+                        kGroupsPerRow +
+                    group;
+                const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
+                    job_codes + gi * Q4RowSplitStorage::kCodeBytesPerGroup + chunk * 4);
+                const auto scale_bits = *reinterpret_cast<const std::uint16_t*>(
+                    job_scales + gi * Q4RowSplitStorage::kScaleBytesPerGroup);
+                float w[8];
+                Q4SimtDecodeAtom::decode_eight(packed, scale_bits, w);
+                float* dst = gu != 0 ? &Wu[row_local][chunk * 8] : &Wg[row_local][chunk * 8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { dst[e] = w[e]; }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int k = 0; k < kVoltaTileK; ++k) {
+#pragma unroll
+                for (int c = 0; c < kColsPerLane; ++c) {
+                    const float a = As[lane * kColsPerLane + c][k];
+#pragma unroll
+                    for (int r = 0; r < kRowsPerWarp; ++r) {
+                        acc_g[r][c] = fmaf(Wg[warp * kRowsPerWarp + r][k], a, acc_g[r][c]);
+                        acc_u[r][c] = fmaf(Wu[warp * kRowsPerWarp + r][k], a, acc_u[r][c]);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + warp * kRowsPerWarp + r;
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                const int local_col = lane * kColsPerLane + c;
+                if (local_col >= cols) { continue; }
+                const std::int64_t slot = begin + column_base + local_col;
+                activation[slot * Intermediate + row] =
+                    __float2bfloat16_rn(silu(acc_g[r][c]) * acc_u[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// down: W [kHidden, Intermediate] Q5/Q6 per expert -> output[slot * kHidden + row]. The routing
+// weight (alpha) is applied by the reduce kernel, not here, matching the MMA kernel this replaces.
+struct VoltaQ5Down {
+    using Storage = Q5RowSplitStorage;
+    __device__ static __forceinline__ void decode(const std::uint8_t* codes,
+                                                  const std::uint8_t* high,
+                                                  const std::uint8_t* scales,
+                                                  std::int64_t group_index, int chunk,
+                                                  float (&w)[8]) {
+        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
+            codes + group_index * Storage::kCodeBytesPerGroup + chunk * 4);
+        const std::uint8_t high_bits = high[group_index * Storage::kHighBytesPerGroup + chunk];
+        const auto scale_bits        = *reinterpret_cast<const std::uint16_t*>(
+            scales + group_index * Storage::kScaleBytesPerGroup);
+        Q5SimtDecodeAtom::decode_eight(packed, high_bits, scale_bits, w);
+    }
+};
+
+struct VoltaQ6Down {
+    using Storage = Q6RowSplitStorage;
+    __device__ static __forceinline__ void decode(const std::uint8_t* codes,
+                                                  const std::uint8_t* high,
+                                                  const std::uint8_t* scales,
+                                                  std::int64_t group_index, int chunk,
+                                                  float (&w)[8]) {
+        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
+            codes + group_index * Storage::kCodeBytesPerGroup + chunk * 4);
+        const std::uint16_t high_bits = *reinterpret_cast<const std::uint16_t*>(
+            high + group_index * Storage::kHighBytesPerGroup + chunk * 2);
+        const auto scale_bits = *reinterpret_cast<const std::uint16_t*>(
+            scales + group_index * Storage::kScaleBytesPerGroup);
+        Q6SimtDecodeAtom::decode_eight(packed, high_bits, scale_bits, w);
+    }
+};
+
+template <class Decode, bool Indirect, int BN, int Intermediate>
+__global__ __launch_bounds__(kVoltaThreads) void sparse_moe_prefill_qx_down_volta_kernel(
+    const __nv_bfloat16* __restrict__ activation, const int* __restrict__ expert_offsets,
+    const int* __restrict__ route_job_experts, const int* __restrict__ route_job_columns,
+    const int* __restrict__ route_job_count, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales,
+    __nv_bfloat16* __restrict__ output, const void* const* tables = nullptr) {
+    constexpr int kRowsPerWarp  = kVoltaRowsPerCta / kVoltaWarps;
+    constexpr int kColsPerLane  = BN / 32;
+    constexpr int kGroupsPerRow = Intermediate / kVoltaTileK;
+    constexpr int kRowBlocks    = kHidden / kVoltaRowsPerCta;
+    static_assert(BN % 32 == 0 && kHidden % kVoltaRowsPerCta == 0 &&
+                  Intermediate % kVoltaTileK == 0);
+
+    __shared__ float As[BN][kVoltaActStride];
+    __shared__ float Ws[kVoltaRowsPerCta][kVoltaTileK];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int total_work = *route_job_count * kRowBlocks;
+    for (int work = static_cast<int>(blockIdx.x); work < total_work;
+         work += static_cast<int>(gridDim.x)) {
+        const int route_job   = work / kRowBlocks;
+        const int row_block   = work - route_job * kRowBlocks;
+        const int expert      = route_job_experts[route_job];
+        const int row0        = row_block * kVoltaRowsPerCta;
+        const int begin       = expert_offsets[expert];
+        const int count       = expert_offsets[expert + 1] - begin;
+        const int column_base = route_job_columns[route_job];
+        const int cols        = min(count - column_base, BN);
+        if (cols <= 0) { continue; }
+        const auto* job_codes =
+            Indirect ? static_cast<const std::uint8_t*>(tables[4 * kExperts + expert]) : codes;
+        const auto* job_high =
+            Indirect ? static_cast<const std::uint8_t*>(tables[5 * kExperts + expert]) : high;
+        const auto* job_scales =
+            Indirect ? static_cast<const std::uint8_t*>(tables[(4 + 2) * kExperts + expert]) : scales;
+
+        float acc[kRowsPerWarp][kColsPerLane] = {};
+
+        for (int group = 0; group < kGroupsPerRow; ++group) {
+            __syncthreads();
+            for (int item = tid; item < BN * (kVoltaTileK / 8); item += kVoltaThreads) {
+                const int c  = item / (kVoltaTileK / 8);
+                const int kk = (item % (kVoltaTileK / 8)) * 8;
+                if (c < cols) {
+                    stage_bf16_eight(
+                        &As[c][kk], activation + static_cast<std::int64_t>(begin + column_base + c) *
+                                                        Intermediate +
+                                        group * kVoltaTileK + kk);
+                } else {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) { As[c][kk + e] = 0.0f; }
+                }
+            }
+            for (int item = tid; item < kVoltaRowsPerCta * (kVoltaTileK / 8);
+                 item += kVoltaThreads) {
+                const int chunk        = item % (kVoltaTileK / 8);
+                const int row_local    = item / (kVoltaTileK / 8);
+                const std::int64_t row = static_cast<std::int64_t>(Indirect ? 0 : expert) * kHidden +
+                                         row0 + row_local;
+                float w[8];
+                Decode::decode(job_codes, job_high, job_scales, row * kGroupsPerRow + group, chunk,
+                               w);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { Ws[row_local][chunk * 8 + e] = w[e]; }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int k = 0; k < kVoltaTileK; ++k) {
+#pragma unroll
+                for (int c = 0; c < kColsPerLane; ++c) {
+                    const float a = As[lane * kColsPerLane + c][k];
+#pragma unroll
+                    for (int r = 0; r < kRowsPerWarp; ++r) {
+                        acc[r][c] = fmaf(Ws[warp * kRowsPerWarp + r][k], a, acc[r][c]);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + warp * kRowsPerWarp + r;
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                const int local_col = lane * kColsPerLane + c;
+                if (local_col >= cols) { continue; }
+                const std::int64_t slot = begin + column_base + local_col;
+                output[slot * kHidden + row] = __float2bfloat16_rn(acc[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 template <bool Indirect>
@@ -2039,10 +2437,22 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
                                   candidate != SparseMoeCandidate::PrefillNarrow &&
                                   candidate != SparseMoeCandidate::PrefillWide;
 
+        // Volta takes the scalar router, its m16n8k16 form being emulated there (see the Volta
+        // block of the routed kernels); the small-token form below stops at kRouterSimtMaxTokens
+        // columns. A streamed (Indirect) call keeps the MMA form, its weights arriving through the
+        // delivery tables rather than through the pointers these kernels take.
+        const bool volta = current_device_volta();
+
         // Only this profile: the small-token router folds the NVFP4 quantisation of the chunk
         // into its epilogue, and its reduction order differs from the MMA router's, so a
         // groupwise call would change scores for nothing.
-        if (nvfp4 && tokens <= kRouterSimtMaxTokens) {
+        if (volta) {
+            constexpr int kVoltaRouterBN = 64;
+            sparse_moe_prefill_router_volta_kernel<kVoltaRouterBN>
+                <<<dim3((kRouterRows + kVoltaRowsPerCta - 1) / kVoltaRowsPerCta,
+                        (tokens + kVoltaRouterBN - 1) / kVoltaRouterBN),
+                   kVoltaThreads, 0, stream>>>(input, router, scores, tokens);
+        } else if (nvfp4 && tokens <= kRouterSimtMaxTokens) {
             sparse_moe_prefill_router_simt_kernel<<<kRouterRows, kRouterSimtThreads, 0, stream>>>(
                 input, router, scores, tokens,
                 static_cast<std::uint8_t*>(workspace.nvfp4_input_codes.data),
@@ -2071,9 +2481,13 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
         }
         CUDA_CHECK(cudaGetLastError());
 
+        // The scalar tiles need the columns they sweep: at T=512 the assignments leave about 16
+        // live columns in a 32-wide tile, so a 64-wide one would decode the same weights for half
+        // as many useful FMAs. Volta therefore widens at 2048, where a 64-wide tile is nearly full.
         const bool wide_plan = candidate == SparseMoeCandidate::PrefillWide ||
                                (candidate != SparseMoeCandidate::PrefillNarrow &&
-                                tokens >= kSparseMoePrefillWideMin);
+                                tokens >= (volta ? kVoltaWideTokens : kSparseMoePrefillWideMin));
+
         // The NVFP4 tile is 64 columns wide at every token count, so its jobs have to be too.
         const int route_job_bn = nvfp4 ? kNvfp4JobColumns : (wide_plan ? 64 : 32);
         // The scan emits one route job per nonempty column tile of an expert, so it cannot
@@ -2156,7 +2570,21 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
             const dim3 routed_gate_grid(Intermediate / (kExpertBM / 2), kExperts);
             // Same predicate that decided whether packed_token was written above.
             if (routed_gate_up_q4) {
-                if (wide_plan) {
+                if (volta) {
+                    if (route_job_bn == 64) {
+                        sparse_moe_prefill_q4_gate_up_volta_kernel<Indirect, 64, Intermediate>
+                            <<<routed_gate_blocks, kVoltaThreads, 0, stream>>>(
+                                input, packed_token, offsets, route_job_experts,
+                                route_job_columns, route_job_count, routed_gate_codes,
+                                routed_gate_scales, routed_activation, tables);
+                    } else {
+                        sparse_moe_prefill_q4_gate_up_volta_kernel<Indirect, 32, Intermediate>
+                            <<<routed_gate_blocks, kVoltaThreads, 0, stream>>>(
+                                input, packed_token, offsets, route_job_experts,
+                                route_job_columns, route_job_count, routed_gate_codes,
+                                routed_gate_scales, routed_activation, tables);
+                    }
+                } else if (wide_plan) {
                     sparse_moe_prefill_q4_gate_up_kernel<8, 64, kExpertStages, GateUpRoute::Any, Indirect,
                                                          Intermediate>
                         <<<routed_gate_blocks, 8 * 32, 0, stream>>>(
@@ -2204,7 +2632,21 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
             const dim3 routed_down_grid(kHidden / kExpertBM, kExperts);
             switch (weights.routed_down.qtype) {
             case QType::Q5_G64_FP16:
-                if (wide_plan) {
+                if (volta) {
+                    if (route_job_bn == 64) {
+                        sparse_moe_prefill_qx_down_volta_kernel<VoltaQ5Down, Indirect, 64, Intermediate>
+                            <<<routed_down_blocks, kVoltaThreads, 0, stream>>>(
+                                routed_activation, offsets, route_job_experts, route_job_columns,
+                                route_job_count, routed_down_codes, routed_down_high,
+                                routed_down_scales, grouped_io, tables);
+                    } else {
+                        sparse_moe_prefill_qx_down_volta_kernel<VoltaQ5Down, Indirect, 32, Intermediate>
+                            <<<routed_down_blocks, kVoltaThreads, 0, stream>>>(
+                                routed_activation, offsets, route_job_experts, route_job_columns,
+                                route_job_count, routed_down_codes, routed_down_high,
+                                routed_down_scales, grouped_io, tables);
+                    }
+                } else if (wide_plan) {
                     sparse_moe_prefill_qx_down_kernel<Q5DownMma, 8, 64, Indirect, Intermediate>
                         <<<routed_down_blocks, 8 * 32, 0, stream>>>(
                             routed_activation, offsets, route_job_experts, route_job_columns,
@@ -2219,7 +2661,21 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
                 }
                 break;
             case QType::Q6_G64_FP16:
-                if (wide_plan) {
+                if (volta) {
+                    if (route_job_bn == 64) {
+                        sparse_moe_prefill_qx_down_volta_kernel<VoltaQ6Down, Indirect, 64, Intermediate>
+                            <<<routed_down_blocks, kVoltaThreads, 0, stream>>>(
+                                routed_activation, offsets, route_job_experts, route_job_columns,
+                                route_job_count, routed_down_codes, routed_down_high,
+                                routed_down_scales, grouped_io, tables);
+                    } else {
+                        sparse_moe_prefill_qx_down_volta_kernel<VoltaQ6Down, Indirect, 32, Intermediate>
+                            <<<routed_down_blocks, kVoltaThreads, 0, stream>>>(
+                                routed_activation, offsets, route_job_experts, route_job_columns,
+                                route_job_count, routed_down_codes, routed_down_high,
+                                routed_down_scales, grouped_io, tables);
+                    }
+                } else if (wide_plan) {
                     sparse_moe_prefill_qx_down_kernel<Q6DownMma, 8, 64, Indirect, Intermediate>
                         <<<routed_down_blocks, 8 * 32, 0, stream>>>(
                             routed_activation, offsets, route_job_experts, route_job_columns,
