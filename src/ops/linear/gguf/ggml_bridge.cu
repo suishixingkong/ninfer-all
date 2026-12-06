@@ -1502,7 +1502,10 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
         return detail::moe_matrix_fits_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(rows, k, tail);
     }
     if (moe_matrix_sm70()) {
-        return has_matrix_kernel(type) && rows > 0 && rows % 32 == 0 && k > 0 &&
+        // sm_70 routes by whether the routed kernel was instantiated for the type, not by
+        // has_matrix_kernel: that one answers for the dense kernels, and IQ1_M has only this one.
+        const bool routed = has_matrix_kernel(type) || type == GgmlType::IQ1_M;
+        return routed && rows > 0 && rows % 32 == 0 && k > 0 &&
                k % block_shape(type).elements == 0;
     }
 #define NINFER_GGUF_MOE_FITS_CASE(NAME)                                                            \
@@ -1752,7 +1755,10 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
             NINFER_GGUF_MOE_SM70_CASE(IQ4_NL);
             NINFER_GGUF_MOE_SM70_CASE(IQ4_XS);
             NINFER_GGUF_MOE_SM70_CASE(NVFP4);
-        case GgmlType::IQ1_M:
+            // IQ1_M's routed experts multiply FP16 operands on Volta's m8n8k4 as the others do
+            // (its 56-byte block decodes into the same fragments); its dense products still
+            // dequantise into a BF16 GEMM, which is why has_matrix_kernel keeps excluding it.
+            NINFER_GGUF_MOE_SM70_CASE(IQ1_M);
         case GgmlType::MXFP4:
         case GgmlType::PTQ1_0:
             break;

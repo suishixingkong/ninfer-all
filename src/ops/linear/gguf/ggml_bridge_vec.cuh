@@ -2611,7 +2611,11 @@ __device__ __forceinline__ float slice_value(const Slice& s, int e, int j) {
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         return s.f[0] * c - s.f[1];
     } else if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ2_XS ||
-                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4) {
+                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4 ||
+                         type == GGML_TYPE_IQ1_M) {
+        // IQ1_M splits a block's 256 values over two multipliers (its eight scale words are two
+        // groups of four), so the halves take f[0] and f[1]; without this case it took the generic
+        // f[0] * c and its second half read the wrong multiplier.
         return (e < 4 ? s.f[0] : s.f[1]) * c;
     } else if constexpr (type == GGML_TYPE_Q2_K) {
         return e < 4 ? s.f[0] * c - s.f[2] : s.f[1] * c - s.f[3];

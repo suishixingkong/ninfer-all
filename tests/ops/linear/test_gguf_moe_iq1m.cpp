@@ -8,7 +8,9 @@
 // (max|x| / 127) rounded the same way, times that scale rounded to binary16. Only a kernel's FP32
 // sums separate a route from its product. Both are also held, more loosely, against the product of
 // the BF16 activation itself, the 8-bit activation's own error; the report prints the two routes'
-// errors side by side. Off sm_70 only: there the experts take the FP16 route, which has no IQ1_M.
+// errors side by side. On sm_70 the matrix route multiplies FP16 operands on m8n8k4, so the oracle
+// it is held against is the FP16 plane that route quantises (Activation::Fp16), not the 8-bit one;
+// the looser BF16 check is unchanged.
 
 #include "core/device_buffer.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -71,11 +73,28 @@ std::vector<std::uint8_t> iq1m_rows(int rows, int k, std::mt19937& rng) {
     return bytes;
 }
 
-enum class Activation { Matrix, Vector, Exact };
+enum class Activation { Matrix, Vector, Exact, Fp16 };
 
 // The values a route multiplies for one column of k values.
 std::vector<double> activation(const float* x, int k, Activation kind) {
     std::vector<double> out(static_cast<std::size_t>(k));
+    if (kind == Activation::Fp16) {
+        // Volta's plane, as moe_sm70_activation_column builds it: one exponent a column, the least
+        // that keeps its largest magnitude below 2^15, each value rounded once to FP16 and scaled
+        // back by 2^e on the way out (moe_matrix_kernel's epilogue multiplies the factor in).
+        float largest = 0.0f;
+        for (int i = 0; i < k; ++i) {
+            if (!std::isfinite(x[i])) { largest = INFINITY; break; }
+            largest = std::max(largest, std::fabs(x[i]));
+        }
+        const int e      = std::isfinite(largest) && largest >= 32768.0f ? std::ilogb(largest) - 14 : 0;
+        const float down = std::ldexp(1.0f, -e);
+        const double up  = double(std::ldexp(1.0f, e));
+        for (int i = 0; i < k; ++i) {
+            out[std::size_t(i)] = double(__half2float(__float2half(x[i] * down))) * up;
+        }
+        return out;
+    }
     for (int b = 0; b < k; b += 32) {
         float amax = 0.0f;
         for (int i = 0; i < 32; ++i) { amax = std::max(amax, std::fabs(x[b + i])); }
@@ -197,9 +216,10 @@ int run(const char* name, int rows, int k, int tokens, int column_group, std::mt
     d_vector.copy_to_host(vector.data(), vector.size() * 4);
 
     // The FP64 products at the sampled rows.
+    const bool sm70 = gguf::moe_matrix_activation(gguf::GgmlType::IQ1_M, k, false).sm70;
     std::vector<double> got_matrix, got_vector, want_matrix, want_vector, want_exact;
-    std::vector<std::vector<double>> acts[3];
-    for (int kind = 0; kind < 3; ++kind) {
+    std::vector<std::vector<double>> acts[4];
+    for (int kind = 0; kind < 4; ++kind) {
         for (int c = 0; c < columns; ++c) {
             acts[kind].push_back(activation(xf.data() + std::size_t(c) * k, k, Activation(kind)));
         }
@@ -209,15 +229,15 @@ int run(const char* name, int rows, int k, int tokens, int column_group, std::mt
         const auto& w    = exact[std::size_t(ids[std::size_t(p)] % kBanks)];
         for (int s = 0; s < n; ++s) {
             const float* row = w.data() + std::size_t(s) * k;
-            double sums[3]   = {0.0, 0.0, 0.0};
-            for (int kind = 0; kind < 3; ++kind) {
+            double sums[4]   = {0.0, 0.0, 0.0, 0.0};
+            for (int kind = 0; kind < 4; ++kind) {
                 const auto& a = acts[kind][std::size_t(column)];
                 for (int i = 0; i < k; ++i) { sums[kind] += double(row[i]) * a[std::size_t(i)]; }
             }
             const std::size_t at = std::size_t(p) * rows + std::size_t(sampled[std::size_t(s)]);
             got_matrix.push_back(matrix[at]);
             got_vector.push_back(vector[at]);
-            want_matrix.push_back(sums[0]);
+            want_matrix.push_back(sm70 ? sums[3] : sums[0]);
             want_vector.push_back(sums[1]);
             want_exact.push_back(sums[2]);
         }
@@ -225,8 +245,11 @@ int run(const char* name, int rows, int k, int tokens, int column_group, std::mt
     const std::string what = std::string(name) + " (" + std::to_string(rows) + " x " +
                              std::to_string(k) + "), " + std::to_string(tokens) + " tokens";
     int failures = 0;
+    // sm_70's matrix route rounds both operands to FP16 (11-bit significands), so against an oracle
+    // of exact weights its product departs by about 2^-11 of the sum's magnitude; the integer
+    // kernels' bound would be an order of magnitude tighter than that format allows.
     failures += report(what + ", matrix route vs its activation", compare(got_matrix, want_matrix),
-                       1e-5, 2e-4);
+                       sm70 ? 1e-3 : 1e-5, sm70 ? 4e-3 : 2e-4);
     failures += report(what + ", vector route vs its activation", compare(got_vector, want_vector),
                        1e-5, 2e-4);
     failures += report(what + ", matrix route vs the BF16 activation",
@@ -244,10 +267,8 @@ int main() {
         check(cudaGetDevice(&device), "device");
         cudaDeviceProp properties{};
         check(cudaGetDeviceProperties(&properties, device), "device properties");
-        if (properties.major * 10 + properties.minor == 70) {
-            std::cout << "SKIP: sm_70 runs the routed experts' FP16 route, which has no IQ1_M\n";
-            return 77;
-        }
+        // sm_70 multiplies FP16 operands on m8n8k4; the matrix oracle below is that plane, so the
+        // route is checked here as well.
         if (!gguf::moe_matrix_supported(gguf::GgmlType::IQ1_M, 2 * kWidth, kHidden, true, false) ||
             !gguf::moe_matrix_supported(gguf::GgmlType::IQ1_M, kHidden, kWidth, true, false)) {
             std::cout << "FAIL: no IQ1_M matrix route at DeepSeek-V4.1's expert shapes\n";

@@ -54,7 +54,7 @@ struct BlockShape {
 
 // Whether the integer tensor-core prefill kernel exists for the type's dense products. IQ1_M's and
 // MXFP4's wide dense products dequantize and take a BF16 GEMM; IQ1_M's routed experts do have one
-// (moe_matrix_supported), off sm_70.
+// (moe_matrix_supported), including on sm_70, where it multiplies FP16 operands on m8n8k4.
 [[nodiscard]] bool has_matrix_kernel(GgmlType type);
 
 // Columns every type's vector kernel takes in one launch; wider products take the matrix kernel.
