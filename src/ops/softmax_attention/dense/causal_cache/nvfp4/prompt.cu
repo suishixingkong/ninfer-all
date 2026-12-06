@@ -17,7 +17,7 @@ template <typename Geometry, typename CacheView, typename Metadata>
 void causal_attention_prompt_nvfp4_attention_launch_for(const Tensor& q, const Tensor& positions,
                                                         float scale, const CacheView& cache,
                                                         Metadata metadata, Tensor& out,
-                                                        cudaStream_t stream) {
+                                                        cudaStream_t stream, PromptPageLseTile page_lse) {
     raise_dynamic_shared_memory(causal_attention_prompt_nvfp4_kernel<Geometry, Metadata>,
                                 kCausalPromptNvfp4SmemBytes);
 
@@ -35,7 +35,7 @@ void causal_attention_prompt_nvfp4_attention_launch_for(const Tensor& q, const T
         <<<grid, kCausalPromptNvfp4Threads, kCausalPromptNvfp4SmemBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(q.data), cache_k_ptr, cache_v_ptr, k_scale_ptr,
             v_scale_ptr, metadata, static_cast<const std::int32_t*>(positions.data), scale,
-            static_cast<__nv_bfloat16*>(out.data), tokens);
+            static_cast<__nv_bfloat16*>(out.data), tokens, page_lse);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -43,10 +43,10 @@ template <typename CacheView, typename Metadata>
 void causal_attention_prompt_nvfp4_attention_dispatch(const Tensor& q, const Tensor& positions,
                                                       float scale, const CacheView& cache,
                                                       Metadata metadata, Tensor& out,
-                                                      cudaStream_t stream) {
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+                                                      cudaStream_t stream, PromptPageLseTile page_lse = {}) {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_prompt_nvfp4_attention_launch_for<Geometry>(q, positions, scale, cache,
-                                                                     metadata, out, stream);
+                                                                     metadata, out, stream, page_lse);
     });
 }
 
@@ -64,7 +64,7 @@ void causal_attention_prompt_nvfp4_launch(const Tensor& q, const Tensor& k, cons
                                           const Tensor& positions, const Tensor& valid_columns,
                                           const Tensor& table_rows, float scale,
                                           PagedKVBatchLayerView cache, Tensor& out,
-                                          cudaStream_t stream) {
+                                          cudaStream_t stream, const PromptPageLseTile& page_lse) {
     kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache, stream);
     const auto launch = [&]<bool Masked>() {
         const PagedKVBatchMetadata<Masked> metadata{
@@ -75,13 +75,21 @@ void causal_attention_prompt_nvfp4_launch(const Tensor& q, const Tensor& k, cons
             .table_stride = cache.block_tables.ne[0],
         };
         causal_attention_prompt_nvfp4_attention_dispatch(q, positions, scale, cache, metadata, out,
-                                                         stream);
+                                                         stream, page_lse);
     };
     if (valid_columns.data == nullptr) {
         launch.template operator()<false>();
     } else {
         launch.template operator()<true>();
     }
+}
+
+void causal_attention_prompt_nvfp4_launch(const Tensor& q, const Tensor& k, const Tensor& v,
+                                          const Tensor& positions, const Tensor& valid_columns,
+                                          const Tensor& table_rows, float scale,
+                                          PagedKVBatchLayerView cache, Tensor& out, cudaStream_t stream) {
+    causal_attention_prompt_nvfp4_launch(q, k, v, positions, valid_columns, table_rows, scale,
+                                           cache, out, stream, {});
 }
 
 } // namespace ninfer::ops::detail

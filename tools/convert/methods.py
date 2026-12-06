@@ -328,7 +328,10 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
     if (
         request.target.format not in ("nvfp4", "fp8_e4m3fn_row_bf16", "fp8_e4m3fn_row_fp16",
                                       "t2_g128_fp16", "q2_g64_fp16", "q8_g32_fp16", "mxfp8")
-        and request.target.format not in GGUF_FORMATS
+
+                                      "t2_g128_fp16", "ptq1_g128_fp16", "t5_g128_fp16",
+                                      "q2_g64_fp16", "q8_g32_fp16")
+>        and request.target.format not in GGUF_FORMATS
     ) or len(request.target.shape) != 2:
         raise ValueError("import_encoded requires a known encoded matrix target")
     _preflight(request, values=False)

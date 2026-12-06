@@ -433,6 +433,44 @@ __global__ void store_plane_kernel(const float* __restrict__ in, std::int64_t in
     vec_store(out, row, column, in[column * in_column_stride + row]);
 }
 
+// The same scalar FP32 arithmetic, eight independent rows per thread. Only the
+// aligned loads/stores are widened; BF16 is rounded once at the existing final
+// store boundary. Activation-bearing outputs keep the original scalar route.
+template <Epilogue epi>
+__global__ void store_plane_vector_kernel(const float* __restrict__ in,
+                                          std::int64_t in_column_stride, int rows, VecStore out) {
+    static_assert(epi == Epilogue::Store || epi == Epilogue::Accumulate);
+    const int first = 8 * (blockIdx.x * blockDim.x + threadIdx.x);
+    const int column = blockIdx.y;
+    if (first >= rows) { return; }
+    if (rows - first < 8) {
+        for (int row = first; row < rows; ++row) {
+            vec_store(out, row, column, in[std::int64_t(column) * in_column_stride + row]);
+        }
+        return;
+    }
+    const float* source = in + std::int64_t(column) * in_column_stride + first;
+    const float4 values[2] = {*reinterpret_cast<const float4*>(source),
+                              *reinterpret_cast<const float4*>(source + 4)};
+    uint4 prior;
+    auto* destination = out.bf16 + std::int64_t(column) * out.column_stride + first;
+    if constexpr (epi == Epilogue::Accumulate) {
+        prior = *reinterpret_cast<const uint4*>(destination);
+    }
+    uint4 packed;
+    auto* result = reinterpret_cast<__nv_bfloat16*>(&packed);
+    const auto* previous = reinterpret_cast<const __nv_bfloat16*>(&prior);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float value = reinterpret_cast<const float*>(values)[i];
+        if constexpr (epi == Epilogue::Accumulate) {
+            value += __bfloat162float(previous[i]);
+        }
+        result[i] = __float2bfloat16(value);
+    }
+    *reinterpret_cast<uint4*>(destination) = packed;
+}
+
 __global__ void gather_columns_kernel(const __nv_bfloat16* __restrict__ x, int k,
                                       const std::int32_t* __restrict__ input_columns,
                                       __nv_bfloat16* __restrict__ out) {
@@ -1818,6 +1856,27 @@ void store_plane(const float* in, std::int64_t in_column_stride, int rows, int c
     const detail::VecStore store{out.bf16,     out.f32,  out.column_stride,
                                  out.epilogue, out.gate, out.gate_column_stride,
                                  static_cast<int>(out.activation)};
+    const auto aligned = [](const void* pointer) {
+        return reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0;
+    };
+    // Keep narrow calls and every unaligned/FP32 view on the existing route.
+    // The last partial group is handled scalarly without reading its padding.
+    if (out.bf16 != nullptr &&
+        (out.epilogue == Epilogue::Store || out.epilogue == Epilogue::Accumulate) &&
+        rows >= 256 && columns >= 256 &&
+        in_column_stride % 4 == 0 && out.column_stride % 8 == 0 &&
+        aligned(in) && aligned(out.bf16)) {
+        const dim3 grid(unsigned((std::uint64_t(rows) + 1023) / 1024), columns, 1);
+        if (out.epilogue == Epilogue::Store) {
+            detail::store_plane_vector_kernel<Epilogue::Store><<<grid, 128, 0, stream>>>(
+                in, in_column_stride, rows, store);
+        } else {
+            detail::store_plane_vector_kernel<Epilogue::Accumulate><<<grid, 128, 0, stream>>>(
+                in, in_column_stride, rows, store);
+        }
+        detail::check(cudaGetLastError(), "vector store plane launch");
+        return;
+    }
     detail::store_plane_kernel<<<dim3((rows + 255) / 256, columns, 1), 256, 0, stream>>>(
         in, in_column_stride, rows, store);
     detail::check(cudaGetLastError(), "store plane launch");

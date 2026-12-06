@@ -16,6 +16,7 @@
 #include "ops/softmax_attention/dense/causal_cache/k8v4/prompt_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_kernel_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/route.h"
 
@@ -62,6 +63,7 @@ PromptLaunch prompt_launch(const Tensor& q, const Tensor& positions, float scale
     launch.out           = out.data;
     launch.tokens        = static_cast<std::int32_t>(q.ne[2]);
     launch.q_heads       = static_cast<std::int32_t>(q.ne[1]);
+    launch.kv_heads      = cache.num_kv_heads;
     launch.cache_k       = cache.k_pages.data;
     launch.cache_v       = cache.v_pages.data;
     launch.cache_k_scale = cache.k_scale_pages.data;
@@ -206,26 +208,26 @@ void causal_attention_prompt_attention_launch(const Tensor& q, const Tensor& pos
     }
     PromptLaunch launch = prompt_launch(q, positions, scale, cache, out, stream);
     launch.tables       = static_cast<const std::int32_t*>(cache.block_table.data);
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_prompt_attention_launch_for<Geometry, PromptMetadataForm::Direct>(
             cache, launch, max_visible_keys, workspace, fast);
     });
 }
 
-void causal_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tensor& v,
+static void causal_attention_prompt_launch_with_tile(const Tensor& q, const Tensor& k, const Tensor& v,
                                     const Tensor& positions, const Tensor& valid_columns,
                                     const Tensor& table_rows, float scale,
                                     PagedKVBatchLayerView cache, std::uint32_t max_visible_keys,
                                     WorkspaceArena& workspace, Tensor& out, bool fast,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream, const PromptPageLseTile& tile) {
     if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
         causal_attention_prompt_k8v4_launch(q, k, v, positions, valid_columns, table_rows, scale,
-                                            cache, out, stream);
+                                            cache, out, stream, tile);
         return;
     }
     if (cache.storage == KvCacheStorage::Nvfp4Group16) {
         causal_attention_prompt_nvfp4_launch(q, k, v, positions, valid_columns, table_rows, scale,
-                                             cache, out, stream);
+                                             cache, out, stream, tile);
         return;
     }
     if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
@@ -238,8 +240,9 @@ void causal_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tens
     launch.tables       = static_cast<const std::int32_t*>(cache.block_tables.data);
     launch.table_rows   = static_cast<const std::int32_t*>(table_rows.data);
     launch.table_stride = cache.block_tables.ne[0];
+    launch.page_lse     = tile;
     const auto attend   = [&]<PromptMetadataForm Form>() {
-        with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+        with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
             causal_attention_prompt_attention_launch_for<Geometry, Form>(cache, launch,
                                                                          max_visible_keys,
                                                                          workspace, fast);
@@ -251,6 +254,38 @@ void causal_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tens
         launch.valid_columns = static_cast<const std::int32_t*>(valid_columns.data);
         attend.template operator()<PromptMetadataForm::BatchMasked>();
     }
+}
+
+void causal_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tensor& v,
+                                    const Tensor& positions, const Tensor& valid_columns,
+                                    const Tensor& table_rows, float scale,
+                                    PagedKVBatchLayerView cache, std::uint32_t max_visible_keys,
+                                    WorkspaceArena& workspace, Tensor& out, bool fast,
+                                    cudaStream_t stream) {
+    causal_attention_prompt_launch_with_tile(q, k, v, positions, valid_columns, table_rows, scale,
+                                            cache, max_visible_keys, workspace, out, fast, stream, {});
+}
+
+bool try_dense_prompt_page_lse(const Tensor& q, const Tensor& k, const Tensor& v,
+    const Tensor& positions, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
+    std::uint32_t max_visible, WorkspaceArena& workspace, Tensor& out, bool fast,
+    cudaStream_t stream, PromptPageLse& capture, bool fast_nvfp4) {
+    if (cache.storage == KvCacheStorage::Fp8E4M3Row256) return false;
+    PromptPageLseTile tile;
+    if (!prepare_prompt_page_lse_tile(q, cache, max_visible, capture, tile, stream)) return false;
+#if defined(NINFER_SM120_NVFP4)
+    if (fast_nvfp4) {
+        kv_cache_append_batch_launch(k, v, positions, Tensor{}, table_rows, cache, stream);
+        causal_attention_prompt_nvfp4_fast_launch(q, positions, nullptr, &table_rows, scale, cache,
+                                                 max_visible, workspace, out, stream, tile);
+        return true;
+    }
+#else
+    (void)fast_nvfp4;
+#endif
+    causal_attention_prompt_launch_with_tile(q, k, v, positions, Tensor{}, table_rows, scale,
+                                            cache, max_visible, workspace, out, fast, stream, tile);
+    return true;
 }
 
 } // namespace ninfer::ops::detail

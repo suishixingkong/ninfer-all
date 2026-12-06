@@ -98,6 +98,10 @@ public:
                          DeviceSpan bridge_staging);
     ~VisionPrefillSession();
 
+    // Pure geometry query: identical cap to prepare_chunk, without advancing a
+    // session, encoding media, or acquiring/releasing a payload/handoff.
+    [[nodiscard]] std::uint32_t planned_chunk_length(std::uint32_t begin,
+                                                    std::uint32_t nominal_length) const;
     [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
     // One visual column of an encoded chunk on the device, for an MTP bridge.
     [[nodiscard]] Tensor bridge_column(const VisionChunk& chunk, std::int32_t column);
@@ -109,6 +113,8 @@ public:
     [[nodiscard]] bool vision_pending() const;
     [[nodiscard]] VisionOverlayWindowStats overlay_stats() const noexcept;
     void release_encoded_media_payloads() noexcept;
+    // KVMem query replay retains source payloads until this rewind.
+    void rewind(std::uint32_t begin);
     void retire_handoff() noexcept;
     [[nodiscard]] double elapsed_seconds() const;
 

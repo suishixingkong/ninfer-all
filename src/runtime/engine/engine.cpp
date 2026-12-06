@@ -1,8 +1,13 @@
+#include "ninfer/layerwise_request.h"
 #include "ninfer/engine.h"
 #include "text/bad_words.h"
 #include "text/structured_output.h"
+#include "ops/linear/gguf/gguf_mxfp8.h"
+#include "ops/linear/gguf/gguf_prefill_route.h"
+#include "ops/linear/gguf/gguf_nvfp4.h"
 
 #include "artifact/reader.h"
+#include "models/qwen3_5/load/vision_cpu_cache.h"
 #include "core/device.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
@@ -194,6 +199,10 @@ EngineOptions with_family_attention(EngineOptions options) {
             throw std::invalid_argument("--loop-cd-mode logits and adaptive take their weight "
                                         "from --loop-cd-omega");
         }
+    }
+    if (options.kvmem.layerwise_compact_rope && own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--kvmem-re-rope applies to Qwen3.5-core text artifacts");
+
     }
     if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {
@@ -418,6 +427,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.speculative_drafting    = options.execution.speculative_drafting;
     resolved.stop                            = std::move(options.stop);
     resolved.output                            = options.output;
+    resolved.tool_choice                       = std::move(options.tool_choice);
     resolved.ngram_session                      = std::move(options.ngram_session);
     return resolved;
 }
@@ -441,6 +451,23 @@ void require_own_core_concurrency(const EngineOptions& options, const char* fami
 std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_context) {
     return "prepared prompt has " + std::to_string(prompt_tokens) +
            " tokens, exceeding Engine max_context " + std::to_string(max_context);
+}
+
+CudaResidencySummary residency_summary(const runtime::ModelInstance& instance) {
+    if (!instance.residency) { return {}; }
+    // stats() reads the session's cached snapshot. HTTP threads never enter CUDA or PDH.
+    const auto stats = instance.residency->stats();
+    return {.enabled = true,
+            .verified = stats.verified,
+            .cuda_free_bytes = stats.cuda_free_bytes,
+            .cuda_total_bytes = stats.cuda_total_bytes,
+            .dedicated_bytes = stats.dedicated_bytes,
+            .shared_bytes = stats.shared_bytes,
+            .shared_baseline_bytes = stats.shared_baseline_bytes,
+            .device_allocated_bytes = stats.device_allocated_bytes,
+            .host_pool_bytes = stats.host_pool_bytes,
+            .host_used_bytes = stats.host_used_bytes,
+            .verified_reserve_bytes = stats.verified_reserve_bytes};
 }
 
 } // namespace
@@ -484,6 +511,11 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
 }
 
 PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
+
+void PreparedPrompt::set_layerwise_request_policy(const KvmemRequestPolicy& policy) {
+    if (!impl_) throw std::invalid_argument("PreparedPrompt is empty");
+    impl_->value.set_layerwise_request_policy(policy);
+}
 
 class GenerationHandle::Impl {
 public:
@@ -569,6 +601,14 @@ std::string slot_model_binding(const EngineOptions& options, const LoadSummary& 
     std::string binding = load.architecture + '\n' + load.model_name + '\n';
     for (const std::string& format : load.weight_formats) { binding += format + ','; }
     binding += '\n' + load.prefill_signature + '\n';
+    // Other model families have coarser load signatures. The process-wide arithmetic
+    // opt-in must still prevent their session snapshots crossing numerical profiles.
+    if (ops::gguf::mxfp8::enabled()) {
+        const std::vector<int> devices = options.devices.size() > 1 ? options.devices
+                                                                  : std::vector<int>{options.device};
+        binding += ops::gguf::mxfp8::prefill_profile_signature(devices);
+    }
+    if (ops::gguf::nvfp4_enabled()) { binding += "gguf-nvfp4-e2m1-e4m3-mse4-bf16-v1\n"; }
     std::error_code size_error;
     const std::uintmax_t size = std::filesystem::file_size(options.artifact_path, size_error);
     binding += size_error ? std::string("?") : std::to_string(size);
@@ -642,6 +682,13 @@ public:
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
+            if (options.kvmem.selected_tokens != 0) {
+                throw std::invalid_argument("KVMem is not supported for gemma4");
+            }
+            if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
+                throw std::invalid_argument("mixed/strict CUDA memory is not supported for gemma4");
+            }
+
             auto constructed    = runtime::construct_gemma4(options, device);
             gemma               = std::move(constructed.instance);
             load                = std::move(constructed.load);
@@ -662,6 +709,9 @@ public:
         }
         if (runtime::is_flint_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Flint", kMaximumConcurrency);
+            if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise)
+                throw std::invalid_argument("layerwise recall is not implemented for the separate Flint architecture");
+
             auto constructed    = runtime::construct_flint(options, device);
             flint               = std::move(constructed.instance);
             load                = std::move(constructed.load);
@@ -717,6 +767,9 @@ public:
         }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
+            if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise)
+                throw std::invalid_argument("layerwise recall is not implemented for the separate DeepSeek-V4.1 architecture");
+
             auto constructed    = runtime::construct_deepseek_v41(options, device);
             deepseek            = std::move(constructed.instance);
             load                = std::move(constructed.load);
@@ -734,6 +787,13 @@ public:
         }
         if (runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Qwen3.8-Flash-Next", kMaximumConcurrency);
+            if (options.kvmem.selected_tokens != 0) {
+                throw std::invalid_argument("KVMem is not supported for qwen4_exp");
+            }
+            if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
+                throw std::invalid_argument("mixed/strict CUDA memory is not supported for qwen4_exp");
+            }
+
             auto constructed    = runtime::construct_qwen4_exp(options, device);
             flash               = std::move(constructed.instance);
             load                = std::move(constructed.load);
@@ -809,6 +869,7 @@ public:
 
     ~Impl() noexcept {
         device.bind_to_current_thread_noexcept();
+        core::ResidentMemoryBinding resident_binding(active ? active->residency : nullptr);
         const bool persists = persists_prefix_cache();
         stop();
         // Joins the generation core's orderly stop, which saves the Host tier before dropping it.
@@ -818,6 +879,7 @@ public:
             device.synchronize();
         } catch (...) {}
         if (persists) { report_prefix_cache_save(); }
+        active.reset();
     }
 
     void stop() noexcept {
@@ -1299,6 +1361,11 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
         if (submission.prompt.impl_ == nullptr) {
             throw std::invalid_argument("PreparedPrompt is empty");
         }
+        const auto* policy=submission.prompt.impl_->value.layerwise_request_policy();
+        if (policy && (policy->reselect!=KvmemReselect::Auto || policy->query) &&
+            (impl_->options.kvmem.recall_strategy!=kvmem::RecallStrategy::Layerwise ||
+             !impl_->options.kvmem.selected_tokens))
+            throw std::invalid_argument("kvmem Query policy requires enabled layerwise recall");
         GenerationObservationOptions& observation = submission.observation;
         if (observation.live_timings) { observation.phase_timings = true; }
         if (submission.consumer_mode != OutputConsumerMode::Streaming &&
@@ -1556,7 +1623,7 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
 
 MemorySummary Engine::memory_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
+    MemorySummary summary = std::visit(
         [](const auto& core) -> MemorySummary {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
@@ -1566,6 +1633,8 @@ MemorySummary Engine::memory_summary() const {
             }
         },
         impl_->core);
+    if (impl_->active) { summary.cuda_residency = residency_summary(*impl_->active); }
+    return summary;
 }
 
 SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
@@ -1676,9 +1745,24 @@ MediaCacheSummary Engine::media_cache_summary() const {
     return impl_->frontend().media_cache_summary();
 }
 
+std::optional<CpuVisionStatus> Engine::cpu_vision_status() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    // The model and cache owner are fixed for this Engine's lifetime. The serving registry
+    // lease keeps them alive; only CpuVisionCache's own metadata lock is needed here.
+    if (!impl_->active || !impl_->active->model->cpu_vision()) { return std::nullopt; }
+    const auto snapshot = impl_->active->model->cpu_vision()->summary();
+    return CpuVisionStatus{.loading = snapshot.loading,
+                           .weight_bytes = snapshot.bytes,
+                           .active_encoders = snapshot.users,
+                           .load_count = snapshot.loads,
+                           .unload_count = snapshot.unloads,
+                           .last_load_seconds = snapshot.last_load_seconds,
+                           .idle_timeout_seconds = impl_->options.cpu_vision_idle_seconds};
+}
+
 RuntimeStats Engine::runtime_stats() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
+    RuntimeStats summary = std::visit(
         [](const auto& core) -> RuntimeStats {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
@@ -1688,6 +1772,8 @@ RuntimeStats Engine::runtime_stats() const {
             }
         },
         impl_->core);
+    if (impl_->active) { summary.cuda_residency = residency_summary(*impl_->active); }
+    return summary;
 }
 
 bool Engine::is_available() const {

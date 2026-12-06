@@ -87,6 +87,12 @@ def _unpack_two_bit(packed: torch.Tensor, group_size: int) -> torch.Tensor:
 def _pack_codes(
     codes: torch.Tensor, spec: QuantFormat
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if spec.name == "t5_g128_fp16":
+        from .t5 import pack
+        return pack(codes), torch.empty((codes.shape[0], 0), dtype=torch.uint8, device=codes.device)
+    if spec.name == "ptq1_g128_fp16":
+        from .ptq1 import pack
+        return pack(codes)
     if spec.bits == 2:
         return (
             _pack_two_bit(codes + spec.code_bias),
@@ -135,8 +141,8 @@ def encode_row_split(
         raise ValueError("codes and scales must be on the same device")
     if spec.code_bias and bool(((codes < spec.qmin) | (codes > spec.qmax)).any()):
         raise ValueError("Q2 codes must be in [-1, 2]")
-    if spec.code_bias and not bool(torch.isfinite(scales).all()):
-        raise ValueError("Q2 scales must be finite binary16 words")
+    if (spec.code_bias or spec.name in ("ptq1_g128_fp16", "t5_g128_fp16")) and not bool(torch.isfinite(scales).all()):
+        raise ValueError("grouped scales must be finite binary16 words")
     grouped = codes.reshape(-1, spec.group_size)
     base, high = _pack_codes(grouped, spec)
     planes = RowPlanes(
@@ -406,6 +412,13 @@ def _unpack_codes(
     scales = planes.scale.view(torch.float16).reshape(
         geometry.n, geometry.groups_per_row
     )
+    if spec.name == "t5_g128_fp16":
+        from .t5 import unpack
+        return scales, unpack(planes.base).reshape(geometry.n, geometry.groups_per_row, spec.group_size)
+    if spec.name == "ptq1_g128_fp16":
+        from .ptq1 import unpack
+        return scales, unpack(planes.base, planes.high).reshape(
+            geometry.n, geometry.groups_per_row, spec.group_size)
     if spec.bits == 8:
         codes = planes.base.view(torch.int8).reshape(
             geometry.n, geometry.groups_per_row, spec.group_size
@@ -569,7 +582,9 @@ def dequantize_row_split(
         physical = torch.ldexp(codes.float(), exponents - 127).reshape(geometry.n, geometry.k_pad)
         return physical[:, : geometry.k].to(dtype)
     if dtype == torch.bfloat16:
-        byte_indices, shifts = _high_indices(
+
+    if dtype == torch.bfloat16 and spec.name not in ("ptq1_g128_fp16", "t5_g128_fp16"):
+>        byte_indices, shifts = _high_indices(
             target.type, target.index, spec.bits, spec.group_size
         )
         key = spec.name if spec.code_bias else spec.bits

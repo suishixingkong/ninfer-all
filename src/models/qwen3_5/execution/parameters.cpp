@@ -3,13 +3,24 @@
 #include "core/qtype.h"
 
 #include "core/weight_view.h"
+#include "core/arena.h"
+#include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/gguf/gguf_nvfp4.h"
+#include <map>
+#include <set>
+#include <tuple>
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/linear/ptq1/ptq1_dispatch.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <type_traits>
 #include <stdexcept>
 #include <string>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -32,9 +43,15 @@ public:
     // rather than per format, because a registered route exists only for the profiles a kernel was
     // written for; any other projection keeps what its Use permits.
     void integer_route(LinearParameters& p, QType format, std::int32_t n, std::int32_t k) const {
+        if (model_.options().prefill_a8 && format == QType::T2_G128_FP16 &&
+            p.weight.qtype == QType::PTQ1_G128_FP16 && p.weight.n == n && p.weight.k == k &&
+            p.policy == ops::LinearPolicy::A16Only) {
+            p.policy = ops::LinearPolicy::AllowA8Int;
+            return;
+        }
 #if defined(NINFER_SM8X_COMPAT)
         if (!model_.options().prefill_a8) { return; }
-        if (p.policy == ops::LinearPolicy::A16Only && p.weight.qtype == format &&
+        if (p.policy == ops::LinearPolicy::A16Only && (p.weight.qtype == format || (is_ternary(format) && is_ternary(p.weight.qtype))) &&
             p.weight.n == n && p.weight.k == k) {
             // The cuBLAS route is a superset: it admits everything AllowA8Int does and adds the
             // materialise-and-call-cuBLAS path above its width gate, so the resolver still picks
@@ -52,12 +69,24 @@ public:
     void integer_route_pair(ops::ProjectionWeights& projection, QType first_format,
                             std::int32_t first_rows, QType second_format, std::int32_t second_rows,
                             std::int32_t input_rows) const {
+        if (model_.options().prefill_a8 && first_format == QType::T2_G128_FP16 &&
+            second_format == QType::T2_G128_FP16) {
+            auto* pair = std::get_if<ops::PairedProjectionWeights>(&projection);
+            if (pair != nullptr && pair->policy == ops::LinearPolicy::A16Only &&
+                pair->first.qtype == QType::PTQ1_G128_FP16 &&
+                pair->second.qtype == QType::PTQ1_G128_FP16 &&
+                pair->first.n == first_rows && pair->second.n == second_rows &&
+                pair->first.k == input_rows && pair->second.k == input_rows) {
+                pair->policy = ops::LinearPolicy::AllowA8Int;
+                return;
+            }
+        }
 #if defined(NINFER_SM8X_COMPAT)
         if (!model_.options().prefill_a8) { return; }
         auto* pair = std::get_if<ops::PairedProjectionWeights>(&projection);
         if (pair == nullptr || pair->policy != ops::LinearPolicy::A16Only) { return; }
-        if (pair->first.qtype == first_format && pair->first.n == first_rows &&
-            pair->first.k == input_rows && pair->second.qtype == second_format &&
+        if ((pair->first.qtype == first_format || (is_ternary(first_format) && is_ternary(pair->first.qtype))) && pair->first.n == first_rows &&
+            pair->first.k == input_rows && (pair->second.qtype == second_format || (is_ternary(second_format) && is_ternary(pair->second.qtype))) &&
             pair->second.n == second_rows && pair->second.k == input_rows) {
             // The split projections are the separable half of the trade, so they take the cuBLAS
             // policy only when both settings ask for it.
@@ -288,9 +317,91 @@ public:
                is_gguf(input.weight.parts.front().parent->geometry.format);
     }
 
+    // Rank-local projections do not pass through the whole-model shape promotions.
+    // Honour explicit NVFP4 precision here as well: an FP32 partial (or an
+    // unregistered BF16 shape) has no integer route and must stay A16 under the
+    // int8 option, rather than inherit the artifact's A4 permission.
+    void share_policy(ops::LinearPolicy& policy, std::span<const Weight* const> weights,
+                      bool fp32, bool combined_gate_up = false) const {
+        if (weights.empty()) { return; }
+        const bool nvfp4 = std::all_of(weights.begin(), weights.end(), [](const Weight* w) {
+            return w->qtype == QType::NVFP4;
+        });
+        if (!nvfp4 && (model_.options().nvfp4_w4a16 || model_.options().nvfp4_w4a8_int) &&
+            std::any_of(weights.begin(), weights.end(), [](const Weight* w) {
+                return w->qtype == QType::NVFP4;
+            })) {
+            throw std::invalid_argument("tensor-parallel mixed NVFP4 projection cannot apply "
+                "--nvfp4-w4a16/--nvfp4-w4a8-int through one shared compute policy");
+        }
+        if (nvfp4 && (model_.options().nvfp4_w4a16 || model_.options().nvfp4_w4a8_int)) {
+            const bool integer = !fp32 && !model_.options().nvfp4_w4a16 &&
+                std::all_of(weights.begin(), weights.end(), [combined_gate_up](const Weight* w) {
+                    return combined_gate_up
+                        ? w->n > 0 && w->n % 256 == 0 && w->k == 5120
+                        : ops::detail::nvfp4_registered(w->n, w->k);
+                });
+            policy = integer ? ops::LinearPolicy::AllowNvfp4Int8 : ops::LinearPolicy::A16Only;
+            return;
+        }
+        // PTQ1 A8 consumes BF16 outputs and only its qualified 128-row/K shapes.
+        // The FP32 gate/up pair and down partial use the native A16 implementation.
+        if (fp32 && ops::allows_a8_int(policy) &&
+            std::all_of(weights.begin(), weights.end(), [](const Weight* w) {
+                return w->qtype == QType::PTQ1_G128_FP16;
+            })) {
+            policy = ops::LinearPolicy::A16Only;
+            return;
+        }
+        if (!fp32 && model_.options().prefill_a8 && policy == ops::LinearPolicy::A16Only &&
+            std::all_of(weights.begin(), weights.end(), [](const Weight* w) {
+                return w->qtype == QType::PTQ1_G128_FP16 &&
+                       ops::detail::ptq1_a8_shape_supported(w->n, w->k);
+            })) {
+            policy = ops::LinearPolicy::AllowA8Int;
+        }
+    }
+
+    void share_linear_policy(LinearParameters& p, bool fp32, bool combined_gate_up = false) const {
+        const Weight* weights[]{&p.weight};
+        share_policy(p.policy, weights, fp32, combined_gate_up);
+    }
+
+    void share_dense_policy(DenseParameters& p) const {
+        const bool fp32_gate_up = p.up.has_value() ||
+            (p.gate_up.weight.qtype == QType::PTQ1_G128_FP16 &&
+             (p.gate_up.weight.n != 34816 || p.gate_up.weight.k != 5120));
+        if (p.up) {
+            const Weight* weights[]{&p.gate_up.weight, &p.up->weight};
+            share_policy(p.gate_up.policy, weights, true);
+            if (p.gate_up.weight.qtype == QType::NVFP4 && p.up->weight.qtype == QType::NVFP4) {
+                p.up->policy = p.gate_up.policy;
+            }
+        } else {
+            share_linear_policy(p.gate_up, fp32_gate_up, true);
+        }
+        share_linear_policy(p.down, true);
+        p.verify_gate_up_policy = p.gate_up.policy;
+    }
+
+    void share_projection_policy(ops::ProjectionWeights& projection) const {
+        std::visit([&](auto& p) {
+            using Kind = std::decay_t<decltype(p)>;
+            std::vector<const Weight*> weights;
+            if constexpr (std::is_same_v<Kind, ops::SingleProjectionWeight>) {
+                weights.push_back(&p.weight);
+            } else if constexpr (std::is_same_v<Kind, ops::PairedProjectionWeights>) {
+                weights = {&p.first, &p.second};
+            } else {
+                for (const auto& part : p.parts) { weights.push_back(&part.weight); }
+            }
+            share_policy(p.policy, weights, false);
+        }, projection);
+    }
+
     // GGUF gate and up, joined or two parents; or a tensor-parallel rank's rows of gate and up,
     // two device objects of any format (ops::linear_swiglu's two-parent form).
-    DenseParameters dense(const DenseWeights& w) const {
+    DenseParameters dense(const DenseWeights& w, bool partial = false) const {
         const auto gate = model_.rotated_input(w.gate);
         const auto up   = model_.rotated_input(w.up);
         if (const std::array inputs{gate, up}; gguf(gate) || !ops::joins(inputs)) {
@@ -317,6 +428,7 @@ public:
                 }
                 t2_share_route(out.down, 5120, 17408);
                 out.verify_gate_up_policy = out.gate_up.policy;
+                if (partial) { share_dense_policy(out); }
                 return out;
             });
         }
@@ -343,11 +455,12 @@ public:
             out.verify_gate_up_policy = ops::LinearPolicy::AllowA8IntDecode;
         }
 #endif
+        if (partial) { share_dense_policy(out); }
         return out;
     }
 
-    FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w) const {
-        if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d); }
+    FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w, bool partial = false) const {
+        if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d, partial); }
         const auto& moe = std::get<MoeWeights>(w);
         if (std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok != 8) {
             throw std::invalid_argument("SparseMoe implements top-8 routing");
@@ -483,10 +596,12 @@ public:
     }
 
     BlockParameters block(const BlockWeights& w) const {
+    BlockParameters block(const BlockWeights& w, bool partial = false) const {
+
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
-        out.ffn                 = ffn(w.ffn);
+        out.ffn                 = ffn(w.ffn, partial);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
             LinearParameters attention_output = rotated_linear(a->output);
             ops::ProjectionWeights attention_projection = ops::prepare_attn_input_proj_weights(
@@ -516,6 +631,14 @@ public:
             out.projection_prefetch =
                 prefetch(std::get<GdnParameters>(out.mixer).projection, g.query);
         }
+        if (partial) {
+            // rank 0 uses BlockWeights too, but its text projections are actual TP shards.
+            // Apply the same policies as the other ranks after whole-matrix promotions.
+            std::visit([&](auto& mixer) {
+                share_projection_policy(mixer.projection);
+                share_linear_policy(mixer.output, true);
+            }, out.mixer);
+        }
         return out;
     }
 
@@ -525,7 +648,7 @@ public:
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
-        out.ffn                 = ffn(w.ffn);
+        out.ffn                 = ffn(w.ffn, true);
         if (w.attention) {
             const AttentionWeights& a         = *w.attention;
             LinearParameters output           = rotated_linear(a.output);
@@ -535,6 +658,11 @@ public:
             attention_routes(output, projection);
             out.mixer = AttentionParameters{std::move(projection), tensor(a.query_norm),
                                             tensor(a.key_norm), std::move(output)};
+            {
+                auto& mixer = std::get<AttentionParameters>(out.mixer);
+                share_projection_policy(mixer.projection);
+                share_linear_policy(mixer.output, true);
+            }
         }
         if (w.gdn) {
             const GdnWeights& g               = *w.gdn;
@@ -552,6 +680,11 @@ public:
                               tensor(g.convolution),
                               tensor(g.norm),
                               std::move(output)};
+            {
+                auto& mixer = std::get<GdnParameters>(out.mixer);
+                share_projection_policy(mixer.projection);
+                share_linear_policy(mixer.output, true);
+            }
         }
         return out;
     }
@@ -814,6 +947,120 @@ LoopParameters loop_parameters(const Prepare& prepare, const LoopConfig& config,
     }
     return out;
 }
+class Fp4Operands {
+public:
+    void linear(LinearParameters& p) { measure(p.weight,p.policy); add(p.weight, p.policy, p.weight.gguf_amax); }
+
+    void projection(ops::ProjectionWeights& projection) {
+        if (auto* single = std::get_if<ops::SingleProjectionWeight>(&projection)) {
+            linear(*single);
+        } else if (auto* gguf = std::get_if<ops::PartProjectionWeights>(&projection)) {
+            for (auto& part : gguf->parts) {
+                measure(part.weight,gguf->policy); add(part.weight, gguf->policy, part.weight.gguf_amax);
+            }
+        }
+    }
+
+    void dense(DenseParameters& p) {
+        if (p.up) {
+            measure(p.gate_up.weight,p.gate_up.policy); measure(p.up->weight,p.gate_up.policy);
+            const float pair = std::max(p.gate_up.weight.gguf_amax, p.up->weight.gguf_amax);
+            add(p.gate_up.weight, p.gate_up.policy, pair);
+            add(p.up->weight, p.gate_up.policy, pair);
+        } else {
+            linear(p.gate_up);
+        }
+        linear(p.down);
+    }
+
+    void ffn(FfnParameters& p) {
+        if (auto* d = std::get_if<DenseParameters>(&p)) { dense(*d); }
+    }
+
+    // Builds every table into one pinned host allocation and points the operands at theirs.
+    // Operands over the same rows at the same max |w| share one. An operand outside device memory
+    // keeps none (its products search).
+    std::optional<PinnedHostBuffer> build() {
+        using Key = std::tuple<const void*, std::int32_t, std::int32_t, float>;
+        std::map<Key, std::size_t> offsets;
+        std::vector<std::size_t> at(operands_.size());
+        std::vector<bool> first(operands_.size(), false);
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < operands_.size(); ++i) {
+            const Operand& o = operands_[i];
+            const auto [found, inserted] =
+                offsets.try_emplace(Key{o.weight->qdata, o.weight->n, o.weight->k, o.amax}, bytes);
+            at[i]    = found->second;
+            first[i] = inserted;
+            if (inserted) { bytes += o.bytes; }
+        }
+        if (bytes == 0) { return std::nullopt; }
+        PinnedHostBuffer storage(bytes);
+        auto* base = static_cast<std::uint8_t*>(storage.data());
+        std::set<int> devices;
+        for (std::size_t i = 0; i < operands_.size(); ++i) {
+            if (!first[i]) { continue; }
+            const Operand& o = operands_[i];
+            const DeviceBinding bind(o.device);
+            ops::gguf::fp4_choices(ops::detail::gguf_type(o.weight->qtype),o.weight->qdata,row_bytes(*o.weight),o.weight->n,o.weight->k,o.amax,base+at[i],nullptr);
+            devices.insert(o.device);
+        }
+        for (const int device : devices) {
+            const DeviceBinding bind(device);
+            if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+                throw std::runtime_error(std::string("NVFP4 scale-choice tables: ") +
+                                         cudaGetErrorString(e));
+            }
+        }
+        for (std::size_t i = 0; i < operands_.size(); ++i) {
+            operands_[i].weight->fp4_choices      = base + at[i];
+            operands_[i].weight->fp4_choices_amax = operands_[i].amax;
+        }
+        return storage;
+    }
+
+private:
+    static std::int64_t row_bytes(const Weight& w) {
+        auto shape=gguf_block_shape(w.qtype); return std::int64_t(w.k/shape.elements)*shape.bytes;
+    }
+    void measure(Weight& w,ops::LinearPolicy policy) {
+        if (!ops::gguf::nvfp4_enabled() || !ops::allows_a4(policy) || !is_gguf(w.qtype)) return;
+        const int device=memory_device(w.qdata);
+        if (device<0) return;
+        const DeviceBinding binding(device);
+        if (!ops::gguf::has_lt_product(ops::detail::gguf_type(w.qtype),w.k,ops::gguf::LtForm::Nvfp4)) return;
+        const auto key=std::tuple{w.qdata,w.n,w.k};
+        auto found=maxima_.find(key);
+        if (found==maxima_.end()) {
+            const DeviceBinding bind(device); DeviceBuffer word(sizeof(unsigned));
+            ops::gguf::matrix_amax(ops::detail::gguf_type(w.qtype),w.qdata,row_bytes(w),w.n,w.k,static_cast<unsigned*>(word.p),nullptr);
+            CUDA_CHECK(cudaStreamSynchronize(nullptr)); float value=0; word.copy_to_host(&value,sizeof(value));
+            found=maxima_.emplace(key,std::max(value,std::numeric_limits<float>::min())).first;
+        }
+        w.gguf_amax=found->second;
+    }
+    std::map<std::tuple<const void*,int,int>,float> maxima_;
+    struct Operand {
+        Weight* weight;
+        float amax;
+        std::size_t bytes;
+        int device;
+    };
+
+    void add(Weight& w, ops::LinearPolicy policy, float amax) {
+        if (!is_gguf(w.qtype) || !(amax > 0.0F)) { return; }
+        const int device = memory_device(w.qdata);
+        if (device < 0) { return; }
+        const DeviceBinding binding(device);
+        const std::size_t bytes = ops::allows_a4(policy) && ops::gguf::has_lt_product(ops::detail::gguf_type(w.qtype),w.k,ops::gguf::LtForm::Nvfp4) ? ops::gguf::fp4_choice_bytes(w.n,w.k) : 0;
+        if (bytes == 0) { return; }
+        operands_.push_back({&w, amax, bytes, device});
+    }
+
+    std::vector<Operand> operands_;
+};
+
+
 
 } // namespace
 
@@ -821,13 +1068,12 @@ Parameters::Parameters(const Model& source) : model(source) {
     const Prepare prepare(model);
     const auto& w        = model.weights();
     text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
-    text.output_head        = prepare.head(w.text.output_head_use, true);
-    text.output_head_shares = prepare.head_shares(w.text.output_head_shares, true);
-    if (text.token_embedding.qtype == QType::T2_G128_FP16 ||
+        text.output_head        = prepare.head(w.text.output_head_use, true);
+        text.output_head_shares = prepare.head_shares(w.text.output_head_shares, true);
+        if (is_ternary(text.token_embedding.qtype) ||
         text.token_embedding.qtype == QType::GGUF_PTQ1_0) {
-        // A ternary checkpoint (PrismML's T2 or PTQ1_0 rows) stores its token table rotated by the
-        // same hidden-width signs as every 5120-wide input, the output head's among them; the
-        // table has no Use of its own.
+        // A ternary checkpoint stores its token table rotated by the same hidden-width signs as
+        // every 5120-wide input, the output head's among them; the table has no Use of its own.
         if (!rotated(text.output_head.hadamard_signs) ||
             text.output_head.hadamard_signs.ne[0] != text.token_embedding.k) {
             throw std::invalid_argument("a ternary token embedding needs a rotated output head "
@@ -846,9 +1092,10 @@ Parameters::Parameters(const Model& source) : model(source) {
         text.stage_begin.push_back(loop_config ? loop_config->first_visit_of(begin) : begin);
     }
     text.layers.reserve(w.text.layers.size());
+    const bool partial_text = !w.text.rank_layers.empty();
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
         text.layers.push_back(with_context("text/layers/" + std::to_string(i),
-                                           [&] { return prepare.block(w.text.layers[i]); }));
+                                           [&] { return prepare.block(w.text.layers[i], partial_text); }));
         text.layers.back().rank = w.text.stages.placement(static_cast<std::uint32_t>(i)).stage;
     }
     if (const auto& loop = model.config().text.loop) {
@@ -903,6 +1150,39 @@ Parameters::Parameters(const Model& source) : model(source) {
         if (w.proposal->token_ids) { proposal->token_ids = prepare.tensor(*w.proposal->token_ids); }
     }
     dspine = model.dspine();
+    Fp4Operands operands;
+    operands.linear(text.output_head);
+    const auto block=[&](auto& layer) {
+        if (auto* a=std::get_if<AttentionParameters>(&layer.mixer)) {
+            operands.projection(a->projection); operands.linear(a->output);
+        } else {
+            auto& g=std::get<GdnParameters>(layer.mixer);
+            operands.projection(g.projection); operands.projection(g.control); operands.linear(g.output);
+        }
+        operands.ffn(layer.ffn);
+    };
+    for(auto& layer:text.layers) block(layer);
+    for(auto& rank:text.rank_layers) for(auto& layer:rank) block(layer);
+    if(mtp) {
+        operands.linear(mtp->input_projection);
+        if(mtp->projection.packed.weight.qdata) operands.linear(mtp->projection.packed);
+        if(mtp->projection.rows) for(auto& row:*mtp->projection.rows) operands.linear(row);
+        operands.linear(mtp->output); operands.ffn(mtp->ffn); operands.linear(mtp->output_head);
+    }
+    if(draft) {
+        operands.linear(draft->feature_projection);
+        for(auto& layer:draft->layers) {
+            operands.linear(layer.query_key_value); operands.linear(layer.context_key); operands.linear(layer.context_value);
+            operands.linear(layer.output); operands.dense(layer.mlp);
+            if(layer.attention_conv) operands.linear(layer.attention_conv->kernel_projection);
+            if(layer.mlp_conv) operands.linear(layer.mlp_conv->kernel_projection);
+        }
+        if(draft->selector) operands.linear(draft->selector->hidden_projection);
+        operands.linear(draft->output_head);
+    }
+    if(proposal) operands.linear(proposal->head);
+    fp4_choices_=operands.build();
+
 }
 
 } // namespace ninfer::models::qwen3_5::execution

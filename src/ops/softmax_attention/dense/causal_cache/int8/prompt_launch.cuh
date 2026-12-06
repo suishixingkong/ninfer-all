@@ -50,7 +50,7 @@ void launch_prompt_i8(const PromptLaunch& launch) {
                 static_cast<const std::int8_t*>(launch.cache_v),
                 static_cast<const __half*>(launch.cache_k_scale),
                 static_cast<const __half*>(launch.cache_v_scale), metadata, launch.positions,
-                launch.scale, static_cast<__nv_bfloat16*>(launch.out), tokens);
+                launch.scale, static_cast<__nv_bfloat16*>(launch.out), tokens, launch.page_lse);
         };
         // A Volta card emulates these tiles: one variant per coding keeps ptxas within bounds, and
         // a build for Volta alone compiles no other. The launcher clears pack_gqa and pv_f16 there.

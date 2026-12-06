@@ -1,7 +1,9 @@
+#include "serve/layerwise_request_json.h"
 #include "serve/structured_output.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "kvmem/cache_owner.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -678,19 +680,12 @@ void parse_tools(const Json& body, GenerationRequest& output) {
     }
 }
 
-// A forced choice is executed by writing the call opener into the generation prompt, and that
-// opener carries the function name. One callable tool determines the name; several leave it to the
-// model, which is the part NInfer cannot constrain.
-void force_single_callable_tool(GenerationRequest& output, const std::string& request) {
+// Required choice leaves name selection to the request grammar.
+void require_callable_tools(GenerationRequest& output, const std::string& request) {
     if (output.tools.empty()) {
         bad_request(request + " requires at least one tool", "tool_choice");
     }
-    if (output.tools.size() != 1) {
-        bad_request(request + " over several tools leaves the function to the model, which NInfer "
-                              "cannot constrain; name the function instead",
-                    "tool_choice", "tool_choice_not_supported");
-    }
-    output.tool_choice.forced_name = output.tools.front().name;
+    output.tool_choice.mode = ToolChoiceMode::Required;
 }
 
 void apply_allowed_tools(const Json& config, GenerationRequest& output) {
@@ -745,13 +740,10 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
         }
     }
 
-    std::erase_if(output.tools, [&](const ToolDefinition& tool) {
-        return std::find(allowed_names.begin(), allowed_names.end(), tool.name) ==
-               allowed_names.end();
-    });
+    output.tool_choice.allowed_names = std::move(allowed_names);
     output.tool_choice.mode = ToolChoiceMode::Auto;
     if (mode == "required") {
-        force_single_callable_tool(output, "tool_choice.allowed_tools mode='required'");
+        require_callable_tools(output, "tool_choice.allowed_tools mode='required'");
     }
 }
 
@@ -766,7 +758,7 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
             output.tool_choice.mode = ToolChoiceMode::None;
         } else if (value == "required") {
             output.tool_choice.mode = ToolChoiceMode::Auto;
-            force_single_callable_tool(output, "tool_choice='required'");
+            require_callable_tools(output, "tool_choice='required'");
         } else {
             bad_request("tool_choice must be 'auto', 'none', 'required', or a function choice",
                         "tool_choice");
@@ -793,14 +785,18 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
             }
             output.tool_choice.mode        = ToolChoiceMode::Auto;
             output.tool_choice.forced_name = name;
+            output.tool_choice.parallel = false;
         } else if (type == "custom") {
             if (!choice.contains("custom") || !choice.at("custom").is_object()) {
                 bad_request("custom tool_choice must contain a custom object", "tool_choice");
             }
             // Custom tools are served as functions with one string input, so a custom choice is
-            // validated and then handled like any other advisory named choice.
-            (void)require_function_name(choice.at("custom"), "tool_choice.custom.name");
-            output.tool_choice.mode = ToolChoiceMode::Auto;
+            // validated and constrained like a named function choice.
+            const auto name = require_function_name(choice.at("custom"), "tool_choice.custom.name");
+            if (std::none_of(output.tools.begin(), output.tools.end(), [&](const auto& tool) { return tool.name == name; }))
+                bad_request("tool_choice names an undeclared custom tool", "tool_choice");
+            output.tool_choice.forced_name = name;
+            output.tool_choice.parallel = false;
         } else {
             bad_request("unsupported tool_choice type: " + type, "tool_choice");
         }
@@ -816,10 +812,7 @@ void parse_parallel_tool_calls(const Json& body, GenerationRequest& output) {
     if (!body.at("parallel_tool_calls").is_boolean()) {
         bad_request("parallel_tool_calls must be a boolean", "parallel_tool_calls");
     }
-    // Honoured by keeping the first tool call and dropping the rest, rather than refused. The
-    // guarantee a client depends on is what the response contains, and that much is enforceable
-    // even though decoding itself is not constrained. Refusing instead broke agent harnesses that
-    // send parallel_tool_calls=false whenever any tool is available.
+    // Limit the grammar to one call as well as the wire response.
     output.parallel_tool_calls = body.at("parallel_tool_calls").get<bool>();
 }
 
@@ -976,6 +969,8 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     validate_compatibility_hints(body);
 
     OpenAIChatRequest output;
+    output.generation.layerwise_query=parse_layerwise_query_policy(body);
+    output.generation.reset_generated_history = optional_bool(body, "cache_reset", false);
     if (body.contains("response_format") && !body.at("response_format").is_null()) {
         output.generation.structured_output =
             parse_structured_output(body.at("response_format"), true, "response_format");
@@ -992,8 +987,9 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     const OpenAIPromptCachePolicy cache_policy = parse_openai_prompt_cache_policy(body);
 
     parse_tools(body, output.generation);
-    output.generation.strict_tools_advisory = true;
     parse_tool_choice(body, output.generation);
+    parse_tool_constraints(body, output.generation);
+    apply_default_tool_constraints(body, limits, output.generation);
     parse_parallel_tool_calls(body, output.generation);
     parse_messages(body, limits.assistant_prefill, output.generation);
     settle_image_details(output.generation.messages, limits, "messages", "image_url.detail");
@@ -1016,14 +1012,45 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     output.generation.lora                      = parse_lora_field(body);
     output.generation.thinking_budget           = parse_thinking_budget_field(body);
     apply_openai_prompt_cache_policy(output.generation, cache_policy);
-    // As on Responses: a client that names its conversation will extend the prompt, so the Engine
-    // keeps a resumable point at its end. The automatic boundary sits before the last user
-    // message, so a tool-calling exchange (many requests, no new user turn between them) would
-    // otherwise resume from the start of the exchange instead of from the previous request.
+    // Full-context chat requests keep their prompt-tail continuation boundary
+    // independently of client affinity metadata, including ordinary tool turns.
+    (void)parse_chat_context_cache_hints(body);
     output.generation.private_cache_boundary_at_prompt_end =
-        body.contains("prompt_cache_key") && body.at("prompt_cache_key").is_string() &&
-        !body.at("prompt_cache_key").get_ref<const std::string&>().empty();
+        cache_policy.automatic != OpenAIPromptCacheAutomatic::Disabled;
     return output;
+}
+
+ContextCacheHints parse_chat_context_cache_hints(const RequestJson& body) {
+    ContextCacheHints hints;
+    kvmem::CacheOwnerHints owner;
+    const auto key = [&](const RequestJson& value, const char* field, bool allow_empty) {
+        if (!value.is_string()) { bad_request(std::string(field) + " must be a string", field); }
+        auto result = value.get<std::string>();
+        if ((!allow_empty && result.empty()) || result.size() > ninfer::kMaximumContextCacheSessionKeyBytes) {
+            bad_request(std::string(field) + " must contain " + (allow_empty ? "0" : "1") +
+                            " to " + std::to_string(ninfer::kMaximumContextCacheSessionKeyBytes) + " bytes",
+                        field);
+        }
+        return result;
+    };
+    // OpenCode's openai-compatible adapter forwards the SDK spelling unchanged.
+    for (const char* field : {"prompt_cache_key", "promptCacheKey"}) {
+        if (!body.contains(field) || body.at(field).is_null()) { continue; }
+        auto value = key(body.at(field), field, true);
+        (field==std::string("prompt_cache_key") ? owner.prompt : owner.sdk_prompt)=std::move(value);
+    }
+    if (body.contains("kvmem") && !body.at("kvmem").is_null()) {
+        const auto& extension = body.at("kvmem");
+        if (!extension.is_object()) { bad_request("kvmem must be an object", "kvmem"); }
+        if (extension.contains("conversation_id") && !extension.at("conversation_id").is_null()) {
+            owner.conversation = key(extension.at("conversation_id"), "kvmem.conversation_id", false);
+        }
+    }
+    try{(void)kvmem::resolve_cache_owner(owner);}
+    catch(const std::invalid_argument& error){bad_request(error.what(),"promptCacheKey");}
+    // Keys are accepted and validated as transport metadata, never as owners
+    // of a mutable inference history. Native stateful handles remain separate.
+    return hints;
 }
 
 } // namespace ninfer::serve

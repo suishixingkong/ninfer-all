@@ -1,3 +1,4 @@
+#include "serve/layerwise_request_json.h"
 #include "serve/structured_output.h"
 #include "serve/openai_responses.h"
 #include "serve/openai_common.h"
@@ -898,18 +899,12 @@ void parse_tools(const Json& body, ParsedPromptFields& out) {
     }
 }
 
-// A forced choice is executed by writing the call opener into the generation prompt, and that
-// opener carries the function name. One callable tool determines the name; several leave it to the
-// model, which is the part NInfer cannot constrain.
-void force_single_callable_tool(ParsedPromptFields& out, const std::string& request) {
+// Required selection is enforced by the generation tool contract. Keep declarations in the
+// reusable prompt; an optional allowed_names subset limits which tools may be called.
+void require_callable_tools(ParsedPromptFields& out, const std::string& request) {
     std::vector<ToolDefinition>& tools = out.prompt.generation.tools;
     if (tools.empty()) { bad_request(request + " requires at least one tool", "tool_choice"); }
-    if (tools.size() != 1) {
-        bad_request(request + " over several tools leaves the function to the model, which NInfer "
-                              "cannot constrain; name the function instead",
-                    "tool_choice", "tool_choice_not_supported");
-    }
-    out.prompt.generation.tool_choice.forced_name = tools.front().name;
+    out.prompt.generation.tool_choice.mode = ToolChoiceMode::Required;
 }
 
 void filter_allowed_tools(const Json& choice, ParsedPromptFields& out) {
@@ -950,14 +945,9 @@ void filter_allowed_tools(const Json& choice, ParsedPromptFields& out) {
         selected.insert(name);
     }
 
-    std::vector<ToolDefinition> effective;
-    effective.reserve(selected.size());
-    for (ToolDefinition& tool : out.prompt.generation.tools) {
-        if (selected.contains(tool.name)) { effective.push_back(std::move(tool)); }
-    }
-    out.prompt.generation.tools = std::move(effective);
+    out.prompt.generation.tool_choice.allowed_names = std::vector<std::string>(selected.begin(), selected.end());
     if (allowed_mode == "required") {
-        force_single_callable_tool(out, "allowed_tools mode 'required'");
+        require_callable_tools(out, "allowed_tools mode 'required'");
     }
 }
 
@@ -975,7 +965,7 @@ void parse_tool_choice(const Json& body, ParsedPromptFields& out) {
             out.prompt.generation.tool_choice.mode = ToolChoiceMode::None;
         } else if (value == "required") {
             out.prompt.generation.tool_choice.mode = ToolChoiceMode::Auto;
-            force_single_callable_tool(out, "tool_choice 'required'");
+            require_callable_tools(out, "tool_choice 'required'");
         } else {
             bad_request("tool_choice must be 'auto', 'none', or a supported object", "tool_choice");
         }
@@ -1004,6 +994,7 @@ void parse_tool_choice(const Json& body, ParsedPromptFields& out) {
         }
         out.prompt.generation.tool_choice.mode        = ToolChoiceMode::Auto;
         out.prompt.generation.tool_choice.forced_name = name;
+        out.prompt.generation.tool_choice.parallel = false;
         out.wire_tool_choice                          = choice;
         return;
     }
@@ -1030,8 +1021,8 @@ void parse_reasoning(const Json& body, OpenAIResponsesPromptRequest& out) {
         }
     }
     // summary and its deprecated alias generate_summary ask for a summary of the reasoning. NInfer
-    // has no summarizer: a valid value requests the fixed protocol placeholder summary, without
-    // changing model execution, and is echoed in the response.
+    // has no summarizer: a valid value is echoed without changing model execution; reasoning
+    // Items keep an empty summary and complete raw content.
     std::optional<std::string> summary_style;
     for (const char* key : {"summary", "generate_summary"}) {
         if (!reasoning.contains(key) || reasoning.at(key).is_null()) { continue; }
@@ -1130,6 +1121,7 @@ void parse_truncation(const Json& body) {
 
 ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& limits) {
     ParsedPromptFields out;
+    out.prompt.generation.reset_generated_history = optional_bool(body, "cache_reset", false);
     if (!body.contains("model") || !body.at("model").is_string() ||
         body.at("model").get_ref<const std::string&>().empty()) {
         bad_request("missing required field: model", "model");
@@ -1156,6 +1148,8 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
 
     parse_tools(body, out);
     parse_tool_choice(body, out);
+    parse_tool_constraints(body, out.prompt.generation);
+    apply_default_tool_constraints(body, limits, out.prompt.generation);
     out.parallel_tool_calls = optional_bool(body, "parallel_tool_calls", true);
     // Honoured by trimming the response to one tool call rather than refused; see the chat parser.
     out.prompt.generation.parallel_tool_calls = out.parallel_tool_calls;
@@ -1187,9 +1181,9 @@ void validate_metadata(const Json& body, nlohmann::json& metadata) {
     metadata = body.at("metadata");
 }
 
-// Returns the validated prompt_cache_key, if any. It identifies a client-managed conversation
-// lineage for cache retention purposes; it is independent of `store` (response-object
-// persistence) and of prompt_cache_options.mode (explicit shared-prefix breakpoints).
+// Retain the validated transport hint for compatibility. It does not identify a
+// mutable cache lineage or grant publication rights; explicit response handles
+// and prompt_cache_options keep their separate protocol meanings.
 std::optional<std::string> parse_prompt_cache_hints(const Json& body) {
     require_string_hint(body, "prompt_cache_key", ninfer::kMaximumContextCacheSessionKeyBytes);
     require_string_hint(body, "safety_identifier", 128);
@@ -1248,6 +1242,7 @@ void reject_unsupported_platform_fields(const Json& body) {
 
 void validate_common_top_level(const Json& body, bool create) {
     static const std::unordered_set<std::string> create_fields = {"access_programs",
+                                                                  "cache_reset",
                                                                   "background",
                                                                   "bad_words",
                                                                   "chat_template_kwargs",
@@ -1259,6 +1254,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "input",
                                                                   "instructions",
                                                                   "lora",
+                                                                  "kvmem",
                                                                   "max_output_tokens",
                                                                   "max_tool_calls",
                                                                   "metadata",
@@ -1282,12 +1278,14 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "text",
                                                                   "thinking_budget",
                                                                   "tool_choice",
+                                                                  "tool_constraints",
                                                                   "tools",
                                                                   "top_logprobs",
                                                                   "top_p",
                                                                   "truncation",
                                                                   "user"};
     static const std::unordered_set<std::string> count_fields  = {"chat_template_kwargs",
+                                                                  "cache_reset",
                                                                   "conversation",
                                                                   "graft",
                                                                   "input",
@@ -1301,6 +1299,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "reasoning",
                                                                   "text",
                                                                   "tool_choice",
+                                                                  "tool_constraints",
                                                                   "tools",
                                                                   "truncation"};
     const auto& allowed = create ? create_fields : count_fields;
@@ -1326,15 +1325,12 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     apply_openai_prompt_cache_policy(parsed.prompt.generation, cache_policy);
     OpenAIResponsesCreateRequest out;
     out.prompt                  = std::move(parsed.prompt);
+    out.prompt.generation.layerwise_query=parse_layerwise_query_policy(body);
     out.prompt.prompt_cache_key = std::move(prompt_cache_key);
-    // Anthropic clients get a private long-anchor checkpoint at the prompt end whenever they send
-    // cache_control:ephemeral (anthropic_messages_request.cpp), so a growing tool-calling exchange
-    // -- many requests, no new user turn between them -- keeps a resumable point past the single
-    // automatic TurnClosure boundary (which sits before the *last user message*, not the latest
-    // request). The Responses API has no equivalent client-supplied marker, so grant the same
-    // opportunity whenever the client has signaled caching intent via prompt_cache_key.
+    // Full-context requests receive the same native prompt-end opportunity with
+    // or without a key. Explicit-only cache markers still control their writes.
     out.prompt.generation.private_cache_boundary_at_prompt_end =
-        out.prompt.prompt_cache_key.has_value();
+        cache_policy.automatic != OpenAIPromptCacheAutomatic::Disabled;
     out.tools                   = std::move(parsed.wire_tools);
     out.tool_choice             = std::move(parsed.wire_tool_choice);
     out.tool_identities         = std::move(parsed.tool_identities);

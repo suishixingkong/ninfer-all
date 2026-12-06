@@ -34,6 +34,7 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
                         state.state_source_slot, state.state_destination_slot,
                         state.mtp_proposal_extent);
 
+    position -= static_cast<std::int32_t>(state.cache_position_shift);
     // The bridge runs at the position before the anchor's: proposal i takes the target's key for
     // position + i + 2.
     Tensor position_view = state.execution.io.mtp->target_positions.slice(0, 0, 1);
@@ -80,9 +81,16 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
 
 auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                            std::uint32_t verify_window, std::uint32_t draft_window,
+<<<<<<< HEAD
                            MtpCausalAttentionEnvelopes envelopes) {
     return [&state, batch_size, verify_window, draft_window, envelopes] {
         if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumSpeculativeRows) ||
+=======
+                           MtpCausalAttentionEnvelopes envelopes,
+                           const CurrentLayerQueryBoundary* boundary=nullptr) {
+    return [&state, batch_size, verify_window, draft_window, envelopes,boundary] {
+        if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency) ||
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
             verify_window == 0 || verify_window > kMtpVerifyMaximumDrafts || draft_window == 0 ||
             draft_window > kMtpDecodeMaximumDrafts ||
             state.frame.current_drafts.ne[0] != static_cast<std::int32_t>(verify_window)) {
@@ -100,6 +108,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache, &state.mtp_cache);
         card.set_stage_runtime(state.execution.stages);
+        card.set_current_layer_query_boundary(boundary);
+        card.set_layerwise_output_batch_observer(state.execution.layerwise_output_observer);
+        card.set_layerwise_graph_capture(state.execution.graph_attention);
         card.set_expert_runtime(state.execution.experts);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
@@ -155,7 +166,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                                      .target_tokens           = target_tokens,
                                      .drafts                  = current_drafts,
                                      .current_extents         = current_extents,
-                                     .frontiers               = frontiers,
+                                     .frontiers               = frame.logical_frontiers.slice(0, 0, batch_size),
                                      .anchors                 = anchors,
                                      .licensed_tokens         = licensed_tokens,
                                      .licensed_counts         = licensed_counts,
@@ -174,7 +185,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                                         licensed_counts, rope_deltas, alignment_ids, next_extents,
                                         ar_positions, ar_rope_positions, ar_valid_columns,
                                         static_cast<std::int32_t>(draft_window),
-                                        static_cast<std::int32_t>(state.text_cache.max_context()),
+                                        static_cast<std::int32_t>(state.mtp_cache.max_context()),
                                         state.execution.device.stream);
             card.mtp_forward_decode_batch(alignment_ids, target_hidden, target_positions,
                                           target_rope, licensed_counts, mtp_rows, envelopes.batch,
@@ -237,6 +248,14 @@ void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint
                       DecodeGraphExecutable* executable) {
     auto body = mtp_decode_batch_body(state, batch_size, verify_window, draft_window, envelopes);
     run_prepared(state, executable, body);
+}
+void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t verify_window,
+                      std::uint32_t draft_window, MtpCausalAttentionEnvelopes envelopes,
+                      DecodeGraphExecutable* executable,const CurrentLayerQueryBoundary* boundary) {
+    if (boundary && (executable || batch_size!=1))
+        throw std::logic_error("native layerwise MTP observer requires one eager owner");
+    auto body=mtp_decode_batch_body(state,batch_size,verify_window,draft_window,envelopes,boundary);
+    run_prepared(state,executable,body);
 }
 
 } // namespace ninfer::models::qwen3_5::execution

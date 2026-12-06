@@ -24,11 +24,14 @@ std::string sse_error_event(const ApiError& error) {
 
 void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
     OpenAIChatRequest request;
+    ContextCacheHints cache_hints;
     ModelRegistry::Lease lease;
     try {
-        const RequestLimits limits       = request_limits(options_);
-        const auto body                  = parse_json_body(req);
+        const RequestLimits limits = request_limits(options_);
+        auto body = parse_json_body(req);
+        kvmem::adapt_agent_tools(body, req.get_header_value("User-Agent"), options_.agent_adapter);
         request                          = parse_chat_completion_request(body, limits);
+        cache_hints                      = parse_chat_context_cache_hints(body);
         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
         lease                            = lease_model(request.model, req);
         request.model                    = lease.model();
@@ -44,6 +47,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                                       .output_tokens_explicit = request.output_tokens_explicit};
     PreparedRequest prepared;
     offer_answer_now(request.generation);
+    monitor_media_input(req_id, "openai_chat_completions", request.generation);
     try {
         const ninfer::GenerationObservationOptions observation{
             .phase_timings   = true,
@@ -53,7 +57,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         prepared = service->prepare(request.generation,
                                     request.stream ? GenerationConsumerMode::Streaming
                                                    : GenerationConsumerMode::Aggregate,
-                                    observation, [&req] { return client_disconnected(req); });
+                                    observation, [&req] { return client_disconnected(req); },
+                                    std::move(cache_hints));
         prepared.model_hold = std::make_shared<ModelRegistry::Lease>(std::move(lease));
         enroll_answer_now(prepared, request.generation, res);
     } catch (const ApiException& exception) {
@@ -74,7 +79,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     const OpenAIChatResponseIdentity identity = make_openai_chat_response_identity(request.model);
     auto lifecycle                            = begin_request(make_request_log_context(
-        req_id, "openai_chat_completions", request.generation, metadata, prepared));
+        req_id, "openai_chat_completions", request.generation, metadata, prepared), prepared);
+    prepared.monitor_update({{"native_request_id", identity.id}});
 
     if (!request.stream) {
         GenerationOutcome outcome;

@@ -5,11 +5,14 @@
 add_library(ninfer_core_device STATIC
   device.cu
   device_launch.cpp
+  resident_memory.cpp
+  resident_scan.cu
   device_wait.cu
   peer_preflight.cpp
   tensor_parallel.cu
 )
 ninfer_internal_includes(ninfer_core_device)
+target_compile_definitions(ninfer_core_device PRIVATE NINFER_RESIDENT_MEMORY=1)
 # The architectures this build carries, for the message that refuses a device it cannot run. A
 # list's semicolons would split the property into several definitions.
 string(REPLACE ";" " " _ninfer_cuda_architectures "${NINFER_ARCHITECTURES}")
@@ -19,6 +22,9 @@ ninfer_cuda_archive(ninfer_core_device)
 # DeviceBinding reads the thread's current context through the driver API (cuCtxGetCurrent).
 target_link_libraries(ninfer_core_device PUBLIC
   ${NINFER_CUDART_TARGET} Threads::Threads CUDA::cuda_driver)
+if(WIN32)
+  target_link_libraries(ninfer_core_device PRIVATE pdh)
+endif()
 if(MSVC)
   # --help must run on build hosts without an NVIDIA driver. Resolve driver entry points only
   # when execution uses them; the CUDA runtime still checks device availability at startup. Every
@@ -78,6 +84,9 @@ target_link_libraries(ninfer_core PUBLIC
   ninfer_core_device ${NINFER_CUDART_TARGET} CUDA::nvtx3 Threads::Threads CUDA::cuda_driver)
 # nvml_library.cpp loads NVML at run time.
 target_link_libraries(ninfer_core PRIVATE ${CMAKE_DL_LIBS})
+if(WIN32)
+  target_link_libraries(ninfer_core PUBLIC pdh dxgi)
+endif()
 if(WIN32 AND NINFER_DIRECTSTORAGE)
   target_link_libraries(ninfer_core PUBLIC ninfer_directstorage)
 endif()

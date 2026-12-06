@@ -1,4 +1,8 @@
 #include "serve/generation_service.h"
+#include "serve/openai_chat.h"
+#include "kvmem/monitor.hpp"
+#include "kvmem/monitor_rate.hpp"
+#include "runtime/generated_history.h"
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
@@ -8,7 +12,10 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <iterator>
 #include <mutex>
@@ -16,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <unordered_map>
 
 namespace ninfer::serve {
 
@@ -26,6 +34,7 @@ struct RequestCapacity {
     std::size_t active = 0;
     std::size_t peak   = 0;
     const std::size_t maximum;
+    kvmem::GeneratedHistory history;
 };
 
 struct RequestLifetime {
@@ -42,7 +51,155 @@ struct RequestLifetime {
     std::shared_ptr<RequestCapacity> capacity;
     std::chrono::steady_clock::time_point started;
     std::chrono::steady_clock::time_point deadline;
+    std::string history_key;
+    kvmem::GeneratedHistory::Prefix history_prompt;
+    std::uint32_t history_rows = 0;
 };
+
+// Use length-delimited fields so arbitrary bytes or separators in text cannot
+// create a second interpretation. Protocol-generated call IDs are references:
+// identify their targets by declaration order after the wire graph is validated.
+static void history_field(std::string& key, std::string_view value) {
+    kvmem::append_history_field(key, value);
+}
+
+static std::string owned_media_identity(const ninfer::OwnedMedia& media) {
+    const std::string_view modality = media.kind == ninfer::MediaKind::Image ? "image" : "video";
+    std::string options = "resize=" + std::to_string(static_cast<int>(media.image_resize_policy)) +
+                          ",detail=" + std::to_string(static_cast<int>(media.image_detail));
+    return kvmem::media_fingerprint(modality, media.bytes.data(), media.bytes.size(), options);
+}
+
+using CallNumbers = std::unordered_map<std::string, std::size_t>;
+static bool history_turn(std::string& key, const ChatTurn& turn, const ninfer::ChatMessage* input_msg,
+                         CallNumbers& calls, std::size_t& next_call,
+                         std::vector<std::string>* media_identities) {
+    history_field(key, std::to_string(static_cast<int>(turn.role)));
+    history_field(key, turn.reasoning_content);
+    const std::size_t count = turn.content.size() == 1 &&
+                                      turn.content.front().kind == ContentKind::Text &&
+                                      turn.content.front().text.empty()
+                                  ? 0 : turn.content.size();
+    history_field(key, std::to_string(count));
+    std::size_t input_part_cursor = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& part = turn.content[i];
+        if (part.kind == ContentKind::Text) {
+            history_field(key, "t");
+            history_field(key, part.text);
+        } else {
+            if (!input_msg) { return false; }
+            const ninfer::OwnedMedia* owned = nullptr;
+            while (input_part_cursor < input_msg->parts.size()) {
+                const auto& candidate = input_msg->parts[input_part_cursor++];
+                if (candidate.kind == ninfer::MessagePartKind::Media) {
+                    owned = &candidate.media;
+                    break;
+                }
+            }
+            if (!owned) { return false; }
+            const std::string id = owned_media_identity(*owned);
+            history_field(key, "m");
+            history_field(key, id);
+            if (media_identities) { media_identities->push_back(id); }
+        }
+    }
+    history_field(key, std::to_string(turn.tool_calls.size()));
+    for (const auto& call : turn.tool_calls) {
+        history_field(key, call.name);
+        history_field(key, call.arguments_json);
+        calls[call.id] = next_call++;
+    }
+    auto target = calls.find(turn.tool_call_id);
+    history_field(key, turn.tool_call_id.empty() ? "" : target == calls.end()
+                          ? "id:" + turn.tool_call_id : "call:" + std::to_string(target->second));
+    history_field(key, turn.tool_result_name.value_or(""));
+    history_field(key, turn.tool_result_is_error ? "1" : "0");
+    return true;
+}
+
+static history::Preparation prepare_history(kvmem::GeneratedHistory& directory, std::string& key,
+                                             const GenerationRequest& request,
+                                             const PromptInput& input) {
+    history::Preparation work;
+    if (request.messages.size() != input.messages.size()) { return work; }
+    // Responses assigns an internal cache session per stored response. A caller
+    // resending full messages uses the same model and authentication domain.
+    // Keep those native cache handles out of the logical transcript identity.
+    history_field(key, input.options.lora ? "explicit" : "default");
+    if (input.options.lora) {
+        history_field(key, std::to_string(input.options.lora->size()));
+        for (const auto& adapter : *input.options.lora) {
+            history_field(key, std::to_string(adapter.id));
+            history_field(key, std::to_string(std::bit_cast<std::uint32_t>(adapter.scale)));
+        }
+    }
+    history_field(key, input.options.chat_template_kwargs_json);
+    history_field(key, std::to_string(input.options.tool_jsons.size()));
+    for (const auto& tool : input.options.tool_jsons) { history_field(key, tool); }
+    std::vector<std::size_t> ends;
+    CallNumbers calls;
+    std::size_t next_call = 0;
+    for (std::size_t i = 0; i < request.messages.size(); ++i) {
+        const auto& turn = request.messages[i];
+        if (!history_turn(key, turn, &input.messages[i], calls, next_call, &work.media_identities)) {
+            key.clear();
+            work.media_identities.clear();
+            return work;
+        }
+        if (turn.role == ChatRole::Assistant) { ends.push_back(key.size()); }
+    }
+    const auto last_role = request.messages.back().role;
+    if (!request.reset_generated_history &&
+        (last_role == ChatRole::User || last_role == ChatRole::Tool)) {
+        work.candidates = directory.candidates(key, ends);
+    }
+    if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+        std::fprintf(stderr,"KVMEM_HISTORY lookup_key_bytes=%zu candidates=%zu media=%zu\n",
+                     key.size(),work.candidates.size(),work.media_identities.size());
+    }
+    return work;
+}
+
+static bool uses_history(const GenerationRequest& req, const PromptInput& input) {
+    return req.cache_prompt && !req.raw_prompt && !req.messages.empty() &&
+           input.options.graft.empty() && req.continuation == PromptContinuationMode::NewAssistantTurn &&
+           !(req.layerwise_query && req.layerwise_query->begin);
+}
+
+static void publish_history(RequestLifetime& lifetime, const GenerationOutcome& outcome, Engine& engine,
+                            bool discarded_calls) {
+    auto prefix = std::move(lifetime.history_prompt);
+    if (prefix.ids.empty() || outcome.tokens.empty() || !outcome.branches.empty() ||
+        outcome.finish_reason == FinishReason::Cancelled || outcome.finish_reason == FinishReason::None) { return; }
+    ChatTurn reply;
+    reply.role = ChatRole::Assistant;
+    reply.reasoning_content = outcome.reasoning;
+    if (!outcome.text.empty()) { reply.content.push_back(ContentPart{.text = outcome.text}); }
+    for (const auto& call : outcome.tool_calls) {
+        reply.tool_calls.push_back({{}, call.name, call.arguments_json});
+    }
+    auto key = std::move(lifetime.history_key);
+    if (key.empty()) { return; }
+    CallNumbers unused;
+    std::size_t index = 0;
+    if (!history_turn(key, reply, nullptr, unused, index, nullptr)) { return; }
+    auto& history = lifetime.capacity->history;
+    if (discarded_calls || outcome.finish_reason == FinishReason::StopString || outcome.matched_stop_string) {
+        history.mark_ambiguous(std::move(key));
+        return;
+    }
+    for (auto token : outcome.tokens) {
+        const auto bytes = engine.token_bytes(token);
+        if (bytes.empty()) { history.mark_ambiguous(std::move(key)); return; }
+        prefix.text += bytes;
+        prefix.ids.push_back(token);
+    }
+    if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+        std::fprintf(stderr,"KVMEM_HISTORY publish_key_bytes=%zu prefix_rows=%zu\n",key.size(),prefix.ids.size());
+    }
+    history.publish(std::move(key), std::move(prefix));
+}
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
     ApiError error;
@@ -56,6 +213,11 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
     case ninfer::RequestErrorKind::MediaBudgetExceeded:
         error.status = 400;
         error.code   = "media_budget_exceeded";
+        break;
+    case ninfer::RequestErrorKind::InvalidToolConstraint:
+        error.status = 400;
+        error.param = "tools";
+        error.code = "invalid_tool_constraint";
         break;
     case ninfer::RequestErrorKind::InvalidMedia:
         error.status = 400;
@@ -264,21 +426,49 @@ void check_preparation_control(Clock::time_point deadline,
 
 class ServiceOutputSink final : public ninfer::OutputSink {
 public:
-    explicit ServiceOutputSink(const StreamSink& sink) : sink_(&sink) {}
+    explicit ServiceOutputSink(const StreamSink& sink, const PreparedRequest& prepared)
+        : sink_(&sink), monitor_(prepared.monitor_update), prompt_(prepared.prompt_tokens) {}
 
     void start(ninfer::GenerationStart start) override {
+        prompt_ = start.prompt.prompt_tokens;
+        cached_ = start.reused_prompt_tokens;
+        actual_cached_.reset();
+        if (monitor_) monitor_({{"status", "reading"}, {"prompt_tokens", prompt_}, {"cached_tokens", cached_},
+            {"planned_cached_tokens", cached_}, {"reuse_accounting_scope", "admission_quote"}});
         if (sink_->on_start) { sink_->on_start(start); }
     }
 
     void progress(ninfer::PromptProgress progress) override {
+        cached_ = progress.reused_prompt_tokens;
+        actual_cached_ = progress.actual_reused_prompt_tokens;
+        if (monitor_) monitor_({{"status", "reading"}, {"prompt_tokens", progress.total_prompt_tokens}, {"cached_tokens", cached_}});
+        const bool replayed_quote = progress.actual_reused_prompt_tokens && *progress.actual_reused_prompt_tokens != progress.reused_prompt_tokens;
+        if (monitor_) monitor_({{"prompt_processed_tokens", replayed_quote ? nlohmann::json(nullptr) : nlohmann::json(progress.processed_prompt_tokens)},
+            {"prefill_elapsed_ms", progress.elapsed_ns / 1e6},
+            {"cache_semantics_revision", progress.actual_reused_prompt_tokens ? nlohmann::json(2) : nlohmann::json(nullptr)},
+            {"actual_cached_tokens", progress.actual_reused_prompt_tokens ? nlohmann::json(*progress.actual_reused_prompt_tokens) : nlohmann::json(nullptr)}});
         if (sink_->on_progress) { sink_->on_progress(progress); }
     }
 
     void timing(ninfer::GenerationTimingObservation timing) override {
+        const auto effective_cached = actual_cached_.value_or(cached_);
+        const auto native = completion_timings_json(prompt_, effective_cached, timing);
+        nlohmann::json values{{"status", "generating"}, {"generated_tokens", timing.generated_tokens},
+            {"decode_tps", native.at("predicted_per_second")},
+            {"decode_tps_mean", native.at("predicted_per_second")},
+            {"prefill_tps", native.at("prompt_per_second")}, {"prefill_ms", native.at("prompt_ms")},
+            {"ttft_ms", native.at("prompt_ms")}, {"ttft_scope", "execution"},
+            {"decode_ms", native.at("predicted_ms")}, {"prompt_new_tokens", prompt_ - effective_cached}};
+        values.update(rate_.sample(timing.generated_tokens, timing.generation_elapsed_ns, kvmem::monitor::now_ms()));
+        if (monitor_) monitor_(values);
         if (sink_->on_timing) { sink_->on_timing(timing); }
     }
 
     void publish(ninfer::OutputDelta delta) override {
+        if (monitor_ && !delta.text.empty()) {
+            const auto phase = delta.channel == ninfer::OutputChannel::Reasoning ? "thinking" : "answering";
+            if (phase_ != phase) { phase_ = phase; monitor_({{"phase", phase}}); }
+        }
         if (delta.channel == ninfer::OutputChannel::Reasoning) {
             if (!delta.text.empty() && sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
             return;
@@ -289,90 +479,15 @@ public:
 
 private:
     const StreamSink* sink_ = nullptr;
+    std::function<void(const nlohmann::json&)> monitor_;
+    int prompt_ = 0, cached_ = 0;
+    std::optional<std::uint32_t> actual_cached_;
+    kvmem::monitor_rate_window rate_;
+    std::string phase_;
 };
 
 } // namespace
 
-ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
-    ninfer::EngineOptions engine_options;
-    engine_options.artifact_path            = options.artifact_path;
-    engine_options.chat_template_path       = options.chat_template_path;
-    engine_options.device                   = options.device;
-    engine_options.max_context              = options.max_context;
-    engine_options.kv_capacity              = options.kv_capacity;
-    engine_options.max_concurrency          = options.max_concurrency;
-    engine_options.max_concurrency_auto     = options.max_concurrency_auto;
-    engine_options.max_pending_requests     = options.max_pending_requests;
-    engine_options.pending_timeout_ms       = options.pending_timeout_ms;
-    engine_options.prefill_chunk            = options.prefill_chunk;
-    engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
-    engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
-    engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
-    engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
-    engine_options.kv_cache                 = options.kv_cache;
-    engine_options.kv_cache_automatic       = options.kv_cache_automatic;
-    engine_options.loop_kv                  = options.loop_kv;
-    engine_options.loop_depth               = options.loop_depth;
-    engine_options.enable_vision            = options.enable_vision;
-    engine_options.grafts                   = options.grafts;
-    options.steering.apply(engine_options);
-    options.prompt_routes.apply(engine_options);
-    engine_options.vision_residency         = options.vision_residency;
-    engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
-    engine_options.cuda_graph_mode          = options.cuda_graph_mode;
-    engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
-    engine_options.lm_head_q4               = options.lm_head_q4;
-    engine_options.lm_head_q6               = options.lm_head_q6;
-    engine_options.embedding_q4             = options.embedding_q4;
-    engine_options.embedding_q6             = options.embedding_q6;
-    engine_options.embedding_residency      = options.embedding_residency;
-    engine_options.mtp_experts_q4           = options.mtp_experts_q4;
-    engine_options.gdn_state_fp16           = options.gdn_state_fp16;
-    engine_options.rope_yarn                = options.rope_yarn;
-    engine_options.rope_yarn_factor         = options.rope_yarn_factor;
-    engine_options.rope_scaling_factor           = options.rope_scaling_factor;
-    engine_options.rope_scaling_original_context = options.rope_scaling_original_context;
-    engine_options.structured_output        = options.structured_output;
-    engine_options.concurrent_prefill       = options.concurrent_prefill;
-    engine_options.recover_invariant_failures = options.recover_invariant_failures;
-    engine_options.thinking_budget_message  = options.thinking_budget_message;
-    engine_options.cuda_graph_allowance_bytes =
-        static_cast<std::size_t>(options.cuda_graph_allowance_mib) << 20;
-    engine_options.wddm_evictable_budget    = options.wddm_evictable_budget;
-    engine_options.suspend                  = options.suspend;
-    engine_options.mlp_a8_decode            = options.mlp_a8_decode;
-    engine_options.prefill_a8               = options.prefill_a8;
-    engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
-    engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
-    engine_options.prefill_cublas           = options.prefill_cublas;
-    engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
-    engine_options.speculative              = options.speculative;
-    engine_options.gumbel_sampling          = options.gumbel_sampling;
-    engine_options.context_cache            = options.context_cache;
-    engine_options.slot_auto_save.enabled   = options.auto_save_evicted;
-    engine_options.devices                  = options.devices;
-    engine_options.stage_layers             = options.stage_layers;
-    engine_options.tensor_parallel          = options.tensor_parallel;
-    engine_options.tensor_split             = options.tensor_split;
-    engine_options.tensor_attention         = options.tensor_attention;
-    engine_options.expert_placement         = options.expert_placement;
-    engine_options.tensor_parallel_transport = options.tensor_parallel_transport;
-    engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
-    engine_options.invariant_attention      = options.invariant_attention;
-    engine_options.expert_residency           = options.expert_residency;
-    engine_options.ngram_table                = options.ngram_table;
-    engine_options.kv_resident_positions      = options.kv_resident_positions;
-    engine_options.kv_host_tier               = options.kv_host_tier;
-    engine_options.expert_cache_bytes         = options.expert_cache_bytes;
-    engine_options.hybrid_experts             = options.hybrid_experts;
-    engine_options.context_cost.preset_path = options.context_cost_presets;
-    engine_options.device_profile           = options.device_profile;
-    engine_options.device_profile_path      = options.device_profile_path;
-    engine_options.media_cache_bytes        = options.media_cache_bytes;
-    engine_options.media_live_bytes         = options.media_live_bytes;
-    engine_options.media_preprocess_threads = options.media_preprocess_threads;
-    return engine_options;
-}
 
 GenerationService::GenerationService(
     ServeOptions options, StartupObserver startup_observer, DiagnosticObserver diagnostic_observer,
@@ -507,6 +622,10 @@ StagedRequest GenerationService::stage(const GenerationRequest& request,
                                        ninfer::GenerationObservationOptions observation,
                                        std::function<bool()> is_cancelled,
                                        ContextCacheHints context_cache) const {
+    if (consumer_mode == GenerationConsumerMode::Streaming) {
+        observation.live_timings = true;
+        observation.prompt_progress = true;
+    }
     return stage_impl(
         request, consumer_mode, observation, std::move(is_cancelled), std::move(context_cache),
         options_.allow_prefix_reuse ? CacheParticipation::ReadWrite : CacheParticipation::Disabled,
@@ -571,6 +690,9 @@ StagedRequest GenerationService::stage_read(const BranchRead& read,
                                             const ContextCacheHints& context_cache) const {
     StagedRequest staged = stage(*read.request, GenerationConsumerMode::Aggregate, observation,
                                  std::move(is_cancelled), context_cache);
+    // A typed decision publishes a score, and can append raw readout tokens.
+    // Its model output is never a committed assistant message.
+    staged.prepared.lifetime->history_prompt = {};
     if (!read.continuation.empty()) {
         try {
             staged.submission.prompt =
@@ -776,9 +898,26 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 .deadline     = prepared.lifetime->deadline,
                 .cancellation = CancellationView(is_cancelled),
             };
+            std::optional<history::Preparation> history_work;
+            if (options_.kvmem.selected_tokens && cache_participation == CacheParticipation::ReadWrite &&
+                uses_history(request,input)) {
+                history_work = prepare_history(request_capacity_->history,prepared.lifetime->history_key,request,input);
+            }
+            const history::Scope history_scope(history_work ? &*history_work : nullptr);
             prompt = engine_->prepare(std::move(input), control);
+            if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+                std::fprintf(stderr,"KVMEM_HISTORY prepared=%d rendered_bytes=%zu reused=%zu\n",int(bool(history_work)),
+                             history_work ? history_work->prompt.text.size() : 0,history_work ? history_work->reused : 0);
+            }
+            if (history_work && !history_work->prompt.text.empty()) {
+                const auto ids = prompt.token_ids();
+                history_work->prompt.ids.assign(ids.begin(), ids.end());
+                prepared.lifetime->history_prompt = std::move(history_work->prompt);
+                prepared.lifetime->history_rows = static_cast<std::uint32_t>(history_work->reused);
+            }
         }
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
+        if (request.layerwise_query) apply_layerwise_query_policy(prompt,*request.layerwise_query);
         // Inkling 2 opens its thinking blocks itself, whatever the prompt ends with; Flint and
         // Gemma 4 open their reasoning themselves while the template leaves thinking on. Their chat
         // requests keep their thinking budget.
@@ -852,6 +991,12 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
             .deadline     = deadline,
             .cancellation = CancellationView(is_cancelled),
         };
+        std::optional<history::Preparation> history_work;
+        if (options_.kvmem.selected_tokens && options_.allow_prefix_reuse && uses_history(request, input)) {
+            history_work = prepare_history(request_capacity_->history,lifetime->history_key,request,input);
+            history_work->capacity_sentinel = static_cast<std::size_t>(options_.max_context) + 1;
+        }
+        const history::Scope history_scope(history_work ? &*history_work : nullptr);
         const int prompt_tokens =
             static_cast<int>(engine_->count_tokens(std::move(input), control));
         check_preparation_control(deadline, is_cancelled);
@@ -902,7 +1047,7 @@ std::string GenerationService::render_prompt(const GenerationRequest& request,
 GenerationOutcome GenerationService::run(PreparedRequest& prepared, const StreamSink* sink,
                                          std::function<bool()> is_cancelled) {
     std::unique_ptr<ServiceOutputSink> output_sink;
-    if (sink != nullptr) { output_sink = std::make_unique<ServiceOutputSink>(*sink); }
+    if (sink != nullptr) { output_sink = std::make_unique<ServiceOutputSink>(*sink, prepared); }
     ninfer::OutputSink* public_sink = output_sink.get();
     ninfer::CancellationView cancellation;
     if (is_cancelled || (sink != nullptr && sink->is_cancelled)) {
@@ -982,7 +1127,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         prepared.prepare_seconds +
         std::max(0.0, result.timings.total_seconds - result.timings.prepare_seconds);
     outcome.metrics.engine_timing                = result.engine_timing;
+    outcome.metrics.computed_prefill_tokens      = result.computed_prompt_tokens;
     outcome.metrics.prefix_cache_hit_tokens      = result.reused_prompt_tokens;
+    outcome.metrics.generated_history_tokens     = prepared.lifetime ? prepared.lifetime->history_rows : 0;
     outcome.id_slot                              = result.slot;
     outcome.session_digest                       = result.session_digest;
     outcome.metrics.prefix_reuse_path            = result.prefix_reuse_path;
@@ -1013,8 +1160,12 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     // Decoding is not constrained, so enforce it here: keep the first call and drop the rest. The
     // model can ask for the next one on the following turn, which is how a sequential executor
     // consumes them anyway.
-    if (!prepared.parallel_tool_calls && outcome.tool_calls.size() > 1) {
+    const bool discarded_calls = !prepared.parallel_tool_calls && outcome.tool_calls.size() > 1;
+    if (discarded_calls) {
         outcome.tool_calls.resize(1);
+    }
+    if (prepared.lifetime && !prepared.lifetime->history_prompt.ids.empty() && !cancellation.requested()) {
+        publish_history(*prepared.lifetime, outcome, *engine_, discarded_calls);
     }
     return outcome;
 }

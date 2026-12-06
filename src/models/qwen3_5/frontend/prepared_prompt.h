@@ -18,6 +18,8 @@
 
 namespace ninfer::models::qwen3_5 {
 
+namespace detail { struct LayerwisePromptPolicy; }
+
 namespace frontend {
 struct ToolCallOutputContract;
 }
@@ -167,6 +169,18 @@ struct PreparedPromptData {
     std::vector<std::uint64_t> block_hashes;
     std::vector<std::uint64_t> block_extras;
     std::vector<TokenId> token_ids;
+    // Exact token range from frontend provenance. Absent means no trusted query;
+    // retrieval keeps its recency fallback. Raw token input explicitly uses all rows.
+    std::optional<TokenSpan> memory_query;
+    // Chat inference and explicit raw/direct Query ranges have distinct
+    // provenance. A first document turn stays an ordinary request even when
+    // its system prefix happens to be reusable. Explicit ranges stay intact.
+    bool memory_query_inferred = false;
+    bool memory_query_has_history = false;
+    // Proven message boundary before a transient generation header; zero uses all input.
+    std::uint32_t memory_input_end = 0;
+    std::uint32_t memory_root_end = 0;
+
     std::vector<std::uint8_t> token_types;
     std::vector<std::int32_t> positions;
     std::int32_t rope_delta = 0;
@@ -177,8 +191,15 @@ struct PreparedPromptData {
     PreparedContextCache context_cache;
     PreparedTapHints tap_hints;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
+<<<<<<< HEAD
     bool starts_in_reasoning   = false;
     bool model_opens_reasoning = false;
+=======
+    std::string assistant_continuation;
+    bool starts_in_reasoning = false;
+    std::int32_t memory_think_open = -1, memory_think_close = -1;
+    std::vector<TokenSpan> memory_messages;
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
     PrepareStats prepare;
     std::string graft_name;
     std::uint32_t graft_frontier = 0;
@@ -186,9 +207,13 @@ struct PreparedPromptData {
     // what the scales add to the prompt's cache identity: zero when every scale is zero.
     std::array<float, kMaximumLoraAdapters> lora_scales{};
     std::array<std::uint64_t, 2> lora_key{};
+<<<<<<< HEAD
     // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it
     // runs without LoopCD-Hidden, which lora_key carries.
     bool loop_cd_off = false;
+=======
+    std::shared_ptr<const detail::LayerwisePromptPolicy> layerwise_policy;
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
 

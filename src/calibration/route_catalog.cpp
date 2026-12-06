@@ -1,4 +1,5 @@
 #include "calibration/route_catalog.h"
+#include "ops/linear/gguf/gguf_prefill_route.h"
 
 #include "ops/linear/common/route_table.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
@@ -58,6 +59,16 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     }
 
     if (!volta) {
+        // Keep the catalog stable between compatible and native builds on one
+        // physical card. Runtime capability checks still admit MXFP8 only on sm120.
+        if (!turing_shapes) for (const auto& format : ops::gguf::mxfp8::kPrefillFormats) {
+            for (const auto shape : ops::gguf::mxfp8::kPrefillShapes) {
+                for (const auto epilogue : ops::gguf::mxfp8::kPrefillEpilogues) {
+                    add(ops::gguf::mxfp8::prefill_route_key(format.type, shape.n, shape.k, epilogue),
+                        {"tile", "q8"});
+                }
+            }
+        }
         // A Volta card runs its own projection, decode-attention and single-row prompt routes
         // (ops/linear/sm70, small_t_sm70_*.cuh, sm70/prompt.cu), which consult none of the projection
         // and attention keys below; besides the GGUF load schedules above it calibrates the GDN
@@ -74,6 +85,10 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
             add(std::string("t2_i8_small/") + shape, t2_small);
         }
         add("t2_i8_route", {"small", "tile"});
+        for (const char* shape : {"4096x5120", "12288x5120", "7168x5120", "5120x6144",
+                                  "34816x5120", "5120x17408", "248320x5120"}) {
+            add(std::string("ptq1_i8_tile/") + shape, {"rows", "cols"});
+        }
 
         // Qwen3.6/3.8 groupwise-int fused projections, and the switch of each onto the unified
         // templates.

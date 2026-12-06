@@ -22,7 +22,8 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                               std::uint32_t position_ranks, std::uint32_t layers,
                               std::uint32_t capacity, std::int32_t kv_heads, std::int32_t head_dim,
                               KvCacheStorage storage, std::int32_t table_rows,
-                              std::uint32_t physical_page_groups, bool invariant_attention) {
+                              std::uint32_t physical_page_groups, bool invariant_attention,
+                              bool retain_raw_keys = false, bool native_positions = false) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
@@ -54,6 +55,9 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
         }
     }
     const bool positions = position_ranks > 1;
+    if (retain_raw_keys && builders.size() != 1) {
+        throw std::invalid_argument("pre-RoPE key planes require a single-device KV pool");
+    }
     if (positions && (!head_shares.empty() || !layer_rank.empty() ||
                       position_ranks > static_cast<std::uint32_t>(builders.size()) ||
                       position_ranks > physical_page_groups)) {
@@ -74,7 +78,8 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                   : (head_shares.empty() ? std::span<const std::int32_t>(one_share) : head_shares);
     KVPageGeometry geometry;
     std::vector<std::size_t> plane_rank;
-    const std::size_t planes_per_share = scaled ? 4ULL : 2ULL;
+    const std::size_t native_planes = scaled ? 4 : 2;
+    const std::size_t planes_per_share = native_planes + retain_raw_keys;
     const std::size_t planes_per_layer = planes_per_share * shares.size();
     geometry.planes.reserve(static_cast<std::size_t>(layers) * planes_per_layer);
     plane_rank.reserve(static_cast<std::size_t>(layers) * planes_per_layer);
@@ -99,8 +104,9 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
         }
         for (std::size_t share = 0; share < shares.size(); ++share) {
             for (std::size_t kind = 0; kind < planes_per_share; ++kind) {
-                geometry.planes.push_back(
-                    KVPlaneGeometry{kinds[kind].first, kinds[kind].second, shares[share], 256});
+                const auto [dtype, width] = kind == native_planes
+                    ? (native_positions ? std::pair{DType::I32, 1} : std::pair{DType::BF16, head_dim}) : kinds[kind];
+                geometry.planes.push_back(KVPlaneGeometry{dtype, width, kind == native_planes && native_positions ? 1 : shares[share], 256});
             }
             plane_rank.insert(plane_rank.end(), planes_per_share,
                               head_shares.empty() ? rank_of(layer) : share);
@@ -132,6 +138,7 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
         .position_ranks   = positions ? position_ranks : 0U,
         .attention_segment_keys =
             invariant_attention ? ops::causal_attention_invariant_segment_keys(capacity) : 0U,
+        .retain_raw_keys = retain_raw_keys,
     };
     for (const std::size_t rank : table_ranks) {
         if (rank >= builders.size() || builders[rank] == nullptr) {
@@ -154,19 +161,62 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
 
 DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
                                       const DecoderStateSpec& spec) {
+    return plan_decoder_state_with_auxiliary_capacity(builders, spec, spec.capacity);
+}
+
+DecoderStateLayout plan_decoder_state_with_auxiliary_capacity(
+    std::span<LayoutBuilder* const> builders, const DecoderStateSpec& spec,
+    std::uint32_t auxiliary_capacity) {
+    // With no override this is precisely the original planner's domain; do
+    // not introduce another restriction on existing callers.
+    if (auxiliary_capacity < spec.capacity ||
+        (auxiliary_capacity != spec.capacity &&
+         auxiliary_capacity > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))) {
+        throw std::invalid_argument("auxiliary KV capacity is outside its native address domain");
+    }
     DecoderStateLayout layout;
     layout.text_kv = plan_cache(builders, spec.text_layer_rank, spec.text_kv_head_shares,
                                 spec.text_kv_position_ranks, spec.full_attention_layers,
                                 spec.capacity, spec.kv_heads, spec.attention_head_dim,
                                 spec.kv_storage, spec.kv_table_rows,
-                                spec.text_physical_page_groups, spec.invariant_attention);
+                                spec.text_physical_page_groups, spec.invariant_attention, spec.retain_raw_keys, spec.native_key_positions);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(spec.mtp_kv_head_shares.empty() ? builders.first(1) : builders,
-                                   {}, spec.mtp_kv_head_shares, 0, spec.mtp_layers, spec.capacity,
+                                   {}, spec.mtp_kv_head_shares, 0, spec.mtp_layers, auxiliary_capacity,
                                    spec.kv_heads, spec.attention_head_dim, spec.kv_storage,
-                                   spec.kv_table_rows, spec.mtp_physical_page_groups, false);
+                                   spec.kv_table_rows, spec.mtp_physical_page_groups, false, spec.retain_raw_keys, spec.native_key_positions);
     }
     return layout;
+}
+
+std::uint32_t layerwise_mtp_auxiliary_capacity(std::uint32_t main_capacity) {
+    constexpr auto block = static_cast<std::uint32_t>(kPagedKVPageSize);
+    if (!main_capacity || main_capacity % block ||
+        main_capacity > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) - block) {
+        throw std::invalid_argument("layerwise Main capacity cannot admit one native auxiliary scratch block");
+    }
+    return main_capacity + block;
+}
+
+std::size_t layerwise_mtp_scratch_device_bytes(
+    std::uint32_t main_capacity, std::int32_t kv_heads, std::int32_t head_dim,
+    KvCacheStorage storage, std::int32_t table_rows) {
+    const auto auxiliary_capacity = layerwise_mtp_auxiliary_capacity(main_capacity);
+    if (table_rows <= 0) throw std::invalid_argument("auxiliary scratch requires positive native table rows");
+    const auto groups = std::uint64_t(page_count(main_capacity)) * static_cast<std::uint32_t>(table_rows);
+    const auto extra = static_cast<std::uint32_t>(table_rows);
+    if (groups > std::numeric_limits<std::uint32_t>::max() - extra)
+        throw std::overflow_error("auxiliary scratch physical page count overflows");
+    LayoutBuilder nominal, expanded;
+    LayoutBuilder* nominal_builders[] = {&nominal};
+    LayoutBuilder* expanded_builders[] = {&expanded};
+    (void)plan_cache(nominal_builders, {}, {}, 0, 1, main_capacity, kv_heads, head_dim,
+        storage, table_rows, static_cast<std::uint32_t>(groups), false);
+    (void)plan_cache(expanded_builders, {}, {}, 0, 1, auxiliary_capacity, kv_heads, head_dim,
+        storage, table_rows, static_cast<std::uint32_t>(groups) + extra, false);
+    const auto before = nominal.finish(256), after = expanded.finish(256);
+    if (after < before) throw std::logic_error("auxiliary scratch shrank its native allocation");
+    return after - before;
 }
 
 PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
@@ -177,7 +227,7 @@ PagedKVCache::PagedKVCache(std::span<const DeviceSpan> backings, const PagedKVCa
       layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
       head_dim_(layout.head_dim), storage_(layout.storage), head_shares_(layout.head_shares),
       position_ranks_(layout.position_ranks),
-      attention_segment_keys_(layout.attention_segment_keys) {}
+      attention_segment_keys_(layout.attention_segment_keys), retain_raw_keys_(layout.retain_raw_keys) {}
 
 PagedKVCacheView::PagedKVCacheView(const PagedKVCache& cache, KVExecutionRowHandle row) noexcept
     : cache_(&cache), row_(row) {}
@@ -189,6 +239,16 @@ std::uint32_t PagedKVCacheView::max_context() const noexcept {
 PagedKVLayerView PagedKVCacheView::layer_view(std::uint32_t layer, std::size_t rank) const {
     if (cache_ == nullptr) { throw std::logic_error("Paged KV execution view is empty"); }
     return cache_->layer_view(layer, &row_, rank);
+}
+
+const Tensor* PagedKVCacheView::raw_key_pages(std::uint32_t layer) const {
+    return cache_ ? cache_->raw_key_pages(layer) : nullptr;
+}
+
+const Tensor* PagedKVCache::raw_key_pages(std::uint32_t layer) const {
+    if (!retain_raw_keys_) return nullptr;
+    const bool scaled = ops::d256_kv_cache_profile(storage_).scale_leading_extent != 0;
+    return &pages_.plane(plane_index(layer, 0, scaled ? 4 : 2));
 }
 
 PagedKVCacheView PagedKVCache::execution_view(const KVExecutionRowLease& row) const {
@@ -205,7 +265,7 @@ std::size_t PagedKVCache::plane_index(std::uint32_t layer, std::size_t rank,
         position_ranks_ > 1 ? position_ranks_ : (head_shares_.empty() ? 1 : head_shares_.size());
     if (rank >= shares) { throw std::out_of_range("Paged KV rank holds no heads of the layer"); }
     const bool scaled        = ops::d256_kv_cache_profile(storage_).scale_leading_extent != 0;
-    const std::size_t kinds  = scaled ? 4ULL : 2ULL;
+    const std::size_t kinds  = (scaled ? 4ULL : 2ULL) + retain_raw_keys_;
     const std::size_t first  = static_cast<std::size_t>(layer) * shares * kinds;
     return position_ranks_ > 1 ? first + kind * shares + rank : first + rank * kinds + kind;
 }

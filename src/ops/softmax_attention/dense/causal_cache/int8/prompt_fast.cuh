@@ -40,6 +40,7 @@
 #include "ops/common/device_limits.h"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/softmax_attention/dense/causal_cache/prompt_common.cuh"
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_tile.cuh"
 #include "ops/softmax_attention/dense/causal_cache/prompt_fast_merge.cuh"
 #include "ops/softmax_attention/dense/causal_cache/value_fragments.cuh"
 
@@ -146,7 +147,8 @@ __global__ __launch_bounds__(
                                                    float scale, __nv_bfloat16* __restrict__ out,
                                                    std::int32_t width,
                                                    float* __restrict__ partial_rows,
-                                                   float2* __restrict__ partial_stats) {
+                                                   float2* __restrict__ partial_stats,
+                                                   const __grid_constant__ PromptPageLseTile feedback) {
     if constexpr (!shape_set_in_image(TuringShapes)) { return; } // not this image's set
     // A Volta card runs its own prompt route (sm70/prompt.cu) or the standard kernel: a build of
     // several architectures compiles this kernel empty in the Volta image.
@@ -377,6 +379,7 @@ __global__ __launch_bounds__(
     const int row1          = row0 + 8;
     const int qabs0         = row0 < rows ? base_pos + q0 + row0 : -1;
     const int qabs1         = row1 < rows ? base_pos + q0 + row1 : -1;
+    const PromptPageLseRows page_rows(feedback, q0 + row0);
 
     // INT8 values: [16-dimension block][even/odd n8 tile]; packed values: [G32 group][r] where
     // tile r of a group holds its dimensions 4c+r. Both are 128 floats per lane.
@@ -504,6 +507,8 @@ __global__ __launch_bounds__(
         // Row sums stay lane-partial; the quad is reduced once after the sweep.
         running_l0 = __fmaf_rn(running_l0, tile_alpha0, bl0);
         running_l1 = __fmaf_rn(running_l1, tile_alpha1, bl1);
+        page_rows.store(feedback, kb, q_head, q_heads,
+                        nm0 * scale, nm1 * scale, bl0, bl1, lane);
 
         // Every probability is at most one, so a 64-key FP16 partial is bounded by
         // 64 * 127 * max_scale. A tile whose largest V scale exceeds the limit decodes V with its

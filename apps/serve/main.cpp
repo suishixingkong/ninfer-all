@@ -1,5 +1,6 @@
 #include "ninfer_build_id.h"
 #include "product/module_identity.h"
+#include "kvmem/launch_contract.hpp"
 #include "product/hub/hub.h"
 #include "product/logging/engine_diagnostics.h"
 #include "product/logging/logging.h"
@@ -10,9 +11,11 @@
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "serve/serve_options.h"
+#include "serve/startup_stats.h"
 #include "serve/stop_control.h"
 
 #include <spdlog/logger.h>
+#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <condition_variable>
@@ -217,10 +220,67 @@ std::string binary_identity() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--kvmem-capabilities") {
+        auto capabilities = nlohmann::json::parse(kvmem::launch_capabilities("ninfer"));
+        capabilities["budget_planning_version"] = 1;
+        capabilities["heads_tensor_parallel_revision"] = 1;
+        capabilities["checkpoint_recompute_revision"] = 1;
+        capabilities["cache_admission_revision"] = 1;
+        // Publish this Native implementation's layerwise execution contract.
+        // Runtime tests record their actual coverage separately; public limits
+        // are shared constraints, not a whitelist of test combinations.
+        capabilities["recall_strategy_revision"] = 1;
+        const auto layerwise_defaults = ninfer::native_layerwise_defaults();
+        capabilities["recall_strategies"] = {
+            {"legacy", {{"available", true}}},
+            {"layerwise", {
+                {"available", true}, {"current_layer_q", true},
+                {"budget_planning_version", 1},
+                {"query_replay", false}, {"position_policy", "original"},
+                {"minimum_reserve_blocks", 1}, {"minimum_window_tokens", 256}, {"max_devices", 2},
+                {"parallel_modes", {"single", "pipeline", "tensor"}}, {"max_concurrency", 8},
+                {"kv_formats", {"bf16", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8", "nvfp4", "k8v4"}},
+                {"vision_residency", {"resident", "overlay", "cpu"}},
+                {"model_architectures", {"Qwen3_5ForCausalLM"}},
+                {"retained_metadata_scope", "program"},
+                {"staging_default", "auto"},
+                {"sample_thinking_default", true},
+                {"checkpoint_retention", {{"default_target", ninfer::kDefaultLayerwiseCheckpointTarget},
+                    {"max_target", ninfer::kMaxLayerwiseCheckpointTarget}, {"metadata_default", "auto"}}},
+                {"default_resources", {
+                    {"activation_ram_bytes", layerwise_defaults.activation_ram_bytes},
+                    {"activation_disk_bytes", layerwise_defaults.activation_disk_bytes},
+                    {"activation_metadata_bytes", layerwise_defaults.activation_metadata_bytes}
+                }},
+                {"speculative", {
+                    {"none", {{"available", true}}},
+                    {"mtp", {{"available", true},
+                        {"history_policies", {"upstream-global", "first-layer"}},
+                        {"default_history_policy", "first-layer"},
+                        {"state_modes", {"native"}}, {"max_draft_tokens", 15},
+                        {"adaptive", true}, {"ngram", true},
+                        {"max_ngram_draft_tokens", 63}, {"max_ngram_draft_tokens_concurrent", 15}}},
+                    {"dflash2", {{"available", true},
+                        {"history", "independent-native-window"}, {"max_draft_tokens", 15},
+                        {"adaptive", false}, {"ngram", true},
+                        {"max_ngram_draft_tokens", 63}, {"max_ngram_draft_tokens_concurrent", 15}}}
+                }}
+            }}
+        };
+        std::cout << capabilities.dump() << '\n';
+        return 0;
+    }
+    // This process-only action never constructs or binds an HTTP server.
+    bool plan_budget = false;
+    std::vector<char*> launch_args{argv[0]};
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--plan-budget") plan_budget = true;
+        else launch_args.push_back(argv[i]);
+    }
     std::set_terminate(log_terminate);
     ninfer::serve::ServeOptions options;
     try {
-        options = ninfer::serve::parse_serve_options(argc, argv);
+        options = ninfer::serve::parse_serve_options(static_cast<int>(launch_args.size()), launch_args.data());
     } catch (const std::invalid_argument& exception) {
         std::cerr << "ninfer-serve: " << exception.what() << '\n';
         std::cerr << ninfer::serve::serve_usage_text(argv[0]);
@@ -231,6 +291,7 @@ int main(int argc, char** argv) {
     }
     if (options.help_requested) {
         std::cout << ninfer::serve::serve_usage_text(argv[0]);
+        std::cout << "  --plan-budget                 load once, quote maximum KVMem budget, then exit; no server\n";
         return 0;
     }
     options.build_version   = std::string(NINFER_VERSION) + "+" + NINFER_BUILD_ID;
@@ -257,7 +318,36 @@ int main(int argc, char** argv) {
     }
     ninfer::product::LoggingRuntime logging(logging_options);
     const std::shared_ptr<spdlog::logger> logger = logging.logger();
+    if (options.requested_ngram_draft_tokens) {
+        logger->warn("ngram draft tokens reduced from {} to {} for max concurrency {}",
+                     *options.requested_ngram_draft_tokens, options.speculative.ngram_draft_tokens,
+                     options.max_concurrency);
+    }
     ninfer::product::StartupLogRenderer startup_log(logging);
+    if (plan_budget) {
+        try {
+            if (options.router()) throw std::invalid_argument("Budget planning does not support model router mode");
+            auto engine_options = ninfer::serve::make_engine_options(options);
+            engine_options.startup_observer = startup_log.observer();
+            engine_options.diagnostic_observer = ninfer::product::engine_diagnostic_observer(logger);
+            const auto plan = ninfer::Engine::plan_kvmem_budget(std::move(engine_options));
+            nlohmann::json report = {
+                {"version", 1}, {"available", plan.available}, {"budget", plan.budget},
+                {"minimum_budget", plan.minimum_budget}, {"maximum_budget", plan.maximum_budget},
+                {"reserve", plan.reserve}, {"prefill", plan.prefill}, {"context", plan.context},
+                {"concurrency", plan.concurrency}, {"kv_storage", static_cast<unsigned>(plan.kv_cache)},
+                {"available_bytes", plan.available_bytes}, {"runtime_bytes", plan.runtime_bytes},
+                {"safety_bytes", plan.safety_bytes}, {"planning_us", plan.planning_us}};
+            if (options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise) {
+                report["recall_strategy"] = "layerwise";
+            }
+            std::cout << "KVMEM_BUDGET_PLAN " << report.dump() << '\n';
+            return 0;
+        } catch (const std::exception& error) {
+            logger->error("Budget planning failed: {}", error.what());
+            return 1;
+        }
+    }
     ninfer::serve::OperationalLog operational_log(logger);
     if (!options.router()) {
         // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
@@ -309,6 +399,7 @@ int main(int argc, char** argv) {
              }});
     const StopEvents stop_events(stop_control);
     bool serving = false;
+    const auto startup_started = std::chrono::steady_clock::now();
 
     try {
         ninfer::serve::HttpServer server(options, logger, logging.terminal_panel());
@@ -340,6 +431,9 @@ int main(int argc, char** argv) {
         // One model's service: its Engine loaded and warmed up. Single-model mode builds it before
         // the registry exists, to learn the model's public id; router mode builds each on demand.
         const auto make_service = [&](const ninfer::serve::ServeOptions& model_options) {
+            if (options.router() && model_options.kvmem.selected_tokens != 0) {
+                throw std::invalid_argument("KVMem is not supported in model router mode");
+            }
             auto service = std::make_unique<ninfer::serve::GenerationService>(
                 model_options, startup_log.observer(),
                 ninfer::product::engine_diagnostic_observer(logger),
@@ -370,8 +464,7 @@ int main(int argc, char** argv) {
             try {
                 first = make_service(options);
             } catch (const std::exception& exception) {
-                // The startup log names the phase that failed; this is why.
-                logger->error("{}", exception.what());
+                operational_log.server_failure(false, exception.what());
                 return 1;
             }
             definitions.push_back(
@@ -445,6 +538,24 @@ int main(int argc, char** argv) {
                                                       : server.public_model_id(),
                                      !options.api_key.empty());
         operational_log.server_urls(options.host, options.port, server.webui_enabled());
+        if (logger->should_log(spdlog::level::info)) {
+            try {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - startup_started);
+                auto stats = ninfer::serve::startup_stats(options.build_version, elapsed, options.router());
+                if (!options.router()) {
+                    if (const auto model = registry.observe(server.public_model_id())) {
+                        const auto& service = model->service();
+                        ninfer::serve::add_startup_model_stats(stats, service.engine_options(),
+                                                              service.load_summary());
+                    }
+                }
+                logger->info("startup stats | {}", stats.dump(-1, ' ', false,
+                                                            nlohmann::json::error_handler_t::replace));
+            } catch (const std::exception&) {
+                // Optional diagnostics must not affect a ready server.
+            }
+        }
 
         const bool ok = server.listen();
         if (!ok) {

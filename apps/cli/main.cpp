@@ -429,10 +429,12 @@ int main(int argc, char** argv) {
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
         engine_options.loop_kv                  = cli.loop_kv;
         engine_options.loop_depth               = cli.loop_depth;
+        engine_options.kvmem                    = cli.kvmem;
         engine_options.speculative              = cli.speculative;
         engine_options.gumbel_sampling          = cli.gumbel_sampling;
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_residency         = cli.vision_residency;
+        engine_options.cpu_vision_idle_seconds   = cli.cpu_vision_idle_seconds;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
         engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
@@ -454,6 +456,9 @@ int main(int argc, char** argv) {
             cli.structured_output.kind != ninfer::StructuredOutputKind::None ||
             !cli.bad_words.empty();
         engine_options.wddm_evictable_budget    = cli.wddm_evictable_budget;
+        engine_options.cuda_memory_policy = cli.cuda_memory_policy;
+        engine_options.cuda_vram_reserve_bytes = cli.cuda_vram_reserve_bytes;
+        engine_options.cuda_memory_probe_step_bytes = cli.cuda_memory_probe_step_bytes;
         engine_options.mlp_a8_decode            = cli.mlp_a8_decode;
         engine_options.prefill_a8               = cli.prefill_a8;
         engine_options.nvfp4_w4a8_int           = cli.nvfp4_w4a8_int;
@@ -465,6 +470,16 @@ int main(int argc, char** argv) {
         engine_options.context_cache.enabled                = false;
         engine_options.context_cache.host_state_slots       = 0;
         engine_options.context_cache.host_kv_capacity_bytes = 0;
+        if (cli.kvmem.selected_tokens) {
+            // The sparse native owner retains its own exact request history;
+            // the unrelated catalog/hybrid cache has no one-shot consumer.
+            engine_options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
+        }
+        if (cli.use_alt_prefix_caching) {
+            engine_options.context_cache.enabled = true;
+            engine_options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+            engine_options.context_cache.host_cache_budget_bytes = 0;
+        }
         engine_options.startup_observer                     = startup_log.observer();
         engine_options.diagnostic_observer = ninfer::product::engine_diagnostic_observer(logger);
 
@@ -473,6 +488,7 @@ int main(int argc, char** argv) {
         engine.reset_memory_peaks();
 
         ninfer::PreparedPrompt prompt = engine.prepare(std::move(input));
+        if (cli.layerwise_request) prompt.set_layerwise_request_policy(*cli.layerwise_request);
 
         StreamingSink sink;
         ninfer::GenerationHandle generation = engine.submit(std::move(prompt), std::move(request),

@@ -221,6 +221,12 @@ public:
     // segments[o / segment_bytes] + o % segment_bytes (fixed-size slabs of a shared pinned pool).
     void copy_to_host_segments(std::int32_t source, std::span<std::byte* const> segments,
                                std::size_t segment_bytes, RankStreams streams = {}) const;
+    // Read a bounded slice of the canonical packed host image. Alignment gaps
+    // are zero, as in a zero-initialized checkpoint image. Destination must stay
+    // alive until every participating rank stream completes; this method does
+    // not synchronize or retain the caller's staging allocation.
+    void copy_to_host_range(std::int32_t source, std::size_t image_offset,
+                            std::span<std::byte> destination, RankStreams streams = {}) const;
     void copy_from_host_segments(std::span<const std::byte* const> segments,
                                  std::size_t segment_bytes, std::int32_t destination,
                                  RankStreams streams = {});

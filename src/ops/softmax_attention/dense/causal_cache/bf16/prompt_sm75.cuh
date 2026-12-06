@@ -127,7 +127,8 @@ __device__ __forceinline__ bool stage_q(__nv_bfloat16* q_s, const __nv_bfloat16*
 template <typename Geometry, bool Exact, typename Plane>
 __device__ __forceinline__ bool
 sweep(__nv_bfloat16* q_s, Plane cache_k, Plane cache_v, const std::int32_t* block_table, int base_pos,
-      float scale, __nv_bfloat16* __restrict__ out, int q_head, int q0, int tokens, int width) {
+      float scale, __nv_bfloat16* __restrict__ out, int q_head, int q0, int tokens, int width,
+      const PromptPageLseTile& feedback) {
     constexpr int Br      = kCausalPromptBr;
     constexpr int Bc      = kCausalPromptBc;
     constexpr float Log2E = 1.4426950408889634074f;
@@ -137,6 +138,8 @@ sweep(__nv_bfloat16* q_s, Plane cache_k, Plane cache_v, const std::int32_t* bloc
     const int lane      = tid & 31;
     const int kv_head   = q_head / Geometry::GroupSize;
     const int warp_row0 = (tid >> 5) * 16;
+    const PromptPageLseRows page_rows(feedback, q0 + warp_row0 + (lane >> 2));
+    const int q_heads = causal_prompt_q_heads<Geometry>();
     const CausalPromptWarpTiles tiles =
         causal_prompt_warp_tiles(smem_addr(q_s), smem_addr(kv_s), smem_addr(kv_s), warp_row0, lane);
     const auto qk_mma = [](float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
@@ -197,7 +200,7 @@ sweep(__nv_bfloat16* q_s, Plane cache_k, Plane cache_v, const std::int32_t* bloc
         causal_prompt_qk(score, tiles, qk_mma);
         unsigned p_frag[kCausalPromptPVKs][4];
         causal_prompt_softmax(score, p_frag, acc, m0, m1, l0, l1, q0, k0, tokens, base_pos,
-                              scale_l2, warp_row0, lane);
+                              scale_l2, warp_row0, lane, feedback, page_rows, q_head, q_heads, scale);
 
         // V(kb) replaces K(kb) once every warp's QK is done with it.
         __syncthreads();
@@ -216,7 +219,8 @@ template <typename Geometry, typename Plane>
 __device__ __noinline__ void
 sweep_exact(__nv_bfloat16* q_s, const __nv_bfloat16* q, Plane cache_k, Plane cache_v,
             const std::int32_t* block_table, int base_pos,
-            float scale, __nv_bfloat16* out, int q_head, int q0, int tokens, int width) {
+            float scale, __nv_bfloat16* out, int q_head, int q0, int tokens, int width,
+      const PromptPageLseTile& feedback) {
     const int tid = static_cast<int>(threadIdx.x);
     __syncthreads(); // every warp is done with the fast sweep's q_s and K/V buffer
     (void)stage_q<Geometry, false>(q_s, q, q_head, q0, tokens, tid);
@@ -224,7 +228,7 @@ sweep_exact(__nv_bfloat16* q_s, const __nv_bfloat16* q, Plane cache_k, Plane cac
     cp_wait<0>();
     __syncthreads();
     (void)sweep<Geometry, true>(q_s, cache_k, cache_v, block_table, base_pos, scale, out, q_head,
-                                q0, tokens, width);
+                                q0, tokens, width, feedback);
 }
 
 } // namespace sm75_prompt_bf16
@@ -240,7 +244,8 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                                                     Metadata metadata,
                                                     const std::int32_t* __restrict__ positions,
                                                     float scale, __nv_bfloat16* __restrict__ out,
-                                                    std::int32_t width) {
+                                                    std::int32_t width,
+                                                    const __grid_constant__ PromptPageLseTile feedback) {
     if constexpr (!shape_set_in_image(true)) { return; } // not this image's set
 #if defined(NINFER_SM75_FORMS)
     constexpr int Br      = kCausalPromptBr;
@@ -269,11 +274,11 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
     const bool q_fits = sm75_prompt_bf16::stage_q<Geometry, true>(q_s, q, q_head, q0, tokens, tid);
     if (__syncthreads_and(q_fits ? 1 : 0) != 0 &&
         sm75_prompt_bf16::sweep<Geometry, false>(q_s, cache_k, cache_v, block_table, base_pos,
-                                                 scale, out, q_head, q0, tokens, width)) {
+                                                 scale, out, q_head, q0, tokens, width, feedback)) {
         return;
     }
     sm75_prompt_bf16::sweep_exact<Geometry>(q_s, q, cache_k, cache_v, block_table, base_pos, scale,
-                                            out, q_head, q0, tokens, width);
+                                            out, q_head, q0, tokens, width, feedback);
 #endif
 }
 

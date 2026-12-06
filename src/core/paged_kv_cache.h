@@ -305,6 +305,12 @@ public:
     void copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                    RankStreams streams = {}) const;
 
+    // Restricted planes, consecutive physical pages, disjoint source/destination.
+    // Validates every handle before submission; residue geometries are excluded.
+    void copy_page_run_planes(std::span<const DeviceKVPageHandle> source,
+        std::span<const DeviceKVPageHandle> destination, std::span<const std::size_t> planes,
+        RankStreams streams) const;
+
     void copy_to_host(std::span<const DeviceKVPageHandle> source, HostKVAllocationView destination,
                       RankStreams streams = {}) const;
     void copy_from_host(HostKVAllocationConstView source,
@@ -316,6 +322,18 @@ public:
     // pinned allocation and within the device's maximum copy pitch: `record_groups` (empty, or
     // one id per record) names the allocation each record lies in, and records of different
     // groups, or further apart than the maximum pitch, are never joined into one run.
+    struct HostRecordCopyStats {
+        std::uint64_t runs = 0;
+        std::uint64_t copies = 0;
+        std::uint64_t payload_bytes = 0;
+    };
+    // Diagnostic-only description of the same run plan used by the record copies below.
+    // Counts cudaMemcpy2DAsync calls, including each head on head-major planes; padding is
+    // excluded from payload_bytes. This does not enqueue a copy or synchronize a stream.
+    [[nodiscard]] HostRecordCopyStats host_record_copy_stats(
+        std::span<const DeviceKVPageHandle> pages, std::span<const std::byte* const> records,
+        std::span<const std::uint32_t> record_groups, const HostKVPageLayout& layout) const;
+
     void copy_to_host_records(std::span<const DeviceKVPageHandle> source,
                               std::span<std::byte* const> records,
                               std::span<const std::uint32_t> record_groups,

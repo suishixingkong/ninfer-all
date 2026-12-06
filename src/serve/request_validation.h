@@ -44,6 +44,14 @@ std::vector<std::string> parse_bad_words_field(const RequestJson& body);
 // not think. Anthropic Messages carries the same cap as `thinking.budget_tokens`.
 std::optional<std::uint32_t> parse_thinking_budget_field(const RequestJson& body);
 
+void parse_tool_constraints(const RequestJson& body, GenerationRequest& request);
+
+// --default-tool-constraints: applied when the request omits the tool_constraints field. Only
+// requests that declare tools and have not selected tool_choice "none" are upgraded; the
+// explicit request field parsed by parse_tool_constraints always wins.
+void apply_default_tool_constraints(const RequestJson& body, const RequestLimits& limits,
+                                    GenerationRequest& request);
+
 [[nodiscard]] bool valid_tool_name(std::string_view name, std::size_t maximum_length) noexcept;
 
 // An optional `post_thinking` object: temperature, top_p, top_k, min_p, presence_penalty,

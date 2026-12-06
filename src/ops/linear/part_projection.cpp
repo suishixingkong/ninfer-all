@@ -65,7 +65,8 @@ void project_parts(const Tensor& x, const PartProjectionWeights& weights,
             product.branch = output < branches.size() ? branches[output] : nullptr;
             products.push_back(product);
         }
-        gguf_project(x, products, workspace, stream, vector_input);
+        gguf_project(x, products, workspace, stream, vector_input, weights.policy);
+
         return;
     }
     const std::int32_t columns = x.ne[1];

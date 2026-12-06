@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/openai_common.h"
+#include "serve/kvmem_metrics.h"
 
 #include <algorithm>
 #include <iterator>
@@ -15,8 +16,6 @@ namespace ninfer::serve {
 namespace {
 
 using Json = nlohmann::json;
-
-constexpr char kReasoningSummaryPlaceholder[] = "Reasoning summary is not supported. (Ninfer: OpenAI Responses API)";
 
 std::string response_status(ninfer::FinishReason reason) {
     switch (reason) {
@@ -82,12 +81,6 @@ void add_wire_function_identity(Json& object, const OpenAIResponsesCreateRequest
     }
     object["name"] = position->second.name;
     if (position->second.wire_namespace) { object["namespace"] = *position->second.wire_namespace; }
-}
-
-// Build the display-only reasoning summary requested by the client.
-Json reasoning_summary(const OpenAIResponsesCreateRequest& request) {
-    if (!request.prompt.reasoning_summary) { return Json::array(); }
-    return Json::array({Json{{"type", "summary_text"}, {"text", kReasoningSummaryPlaceholder}}});
 }
 
 // Mirror raw reasoning into the opaque field requested by Harness. This is deliberately not
@@ -190,6 +183,7 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
     const std::string status      = response_status(outcome.finish_reason);
     const std::string item_status = status == "completed" ? "completed" : "incomplete";
 
+<<<<<<< HEAD
     if (!streamed.empty()) {
         for (const StreamedItem& item : streamed) {
             built.output_items.push_back(
@@ -216,6 +210,39 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
                 openai_token_logprobs_json(outcome.content_logprobs,
                                            request.prompt.generation.top_logprobs, true)));
         }
+=======
+    if (!outcome.reasoning.empty()) {
+        if (ids.reasoning.empty()) { ids.reasoning = new_openai_response_item_id("rs"); }
+        const char* reasoning_status = (!outcome.text.empty() || !outcome.tool_calls.empty())
+                                           ? "completed"
+                                           : item_status.c_str();
+        Json reasoning_item = {
+            {"id", ids.reasoning},
+            {"type", "reasoning"},
+            {"status", reasoning_status},
+            // Clients may prefer summary over content; never mask raw reasoning with a placeholder.
+            {"summary", Json::array()},
+            {"content",
+             Json::array({Json{{"type", "reasoning_text"}, {"text", outcome.reasoning}}})}};
+        add_reasoning_encrypted_content(reasoning_item, request, outcome.reasoning);
+        built.output_items.push_back(std::move(reasoning_item));
+    }
+
+    if (needs_message_item(outcome, status)) {
+        if (ids.message.empty()) { ids.message = new_openai_response_item_id("msg"); }
+        built.output_items.push_back(
+            Json{{"id", ids.message},
+                 {"type", "message"},
+                 {"status", item_status},
+                 {"role", "assistant"},
+                 {"content", Json::array({Json{{"type", "output_text"},
+                                               {"annotations", Json::array()},
+                                               {"text", outcome.text},
+                                               {"logprobs", openai_token_logprobs_json(
+                                                                outcome.content_logprobs,
+                                                                request.prompt.generation.top_logprobs,
+                                                                true)}}})}});
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
     }
 
     ids.function_calls.resize(outcome.tool_calls.size());
@@ -275,6 +302,7 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
         {"output_tokens", outcome.completion_tokens},
         {"output_tokens_details", Json{{"reasoning_tokens", outcome.reasoning_tokens}}},
         {"total_tokens", outcome.prompt_tokens + outcome.completion_tokens}};
+    response["kvmem"] = kvmem_generation_metrics(outcome);
     built.body = std::move(response);
     return built;
 }
@@ -323,6 +351,7 @@ public:
         return fields;
     }
 
+<<<<<<< HEAD
     // The Item receiving deltas, if one is open: Items open and close one after another.
     StreamedItem* open_item() { return open < 0 ? nullptr : &items[static_cast<std::size_t>(open)]; }
 
@@ -333,13 +362,22 @@ public:
         item.output_index               = next_output_index++;
         const Json summary              = reasoning_summary(request);
         const Json added                = {{"id", item.id},
+=======
+    std::vector<std::string> ensure_reasoning() {
+        if (reasoning_started) { return {}; }
+        reasoning_started               = true;
+        ids.reasoning                   = new_openai_response_item_id("rs");
+        reasoning_index                 = next_output_index++;
+        const Json item                 = {{"id", ids.reasoning},
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
                                            {"type", "reasoning"},
                                            {"status", "in_progress"},
-                                           {"summary", summary},
+                                           {"summary", Json::array()},
                                            {"content", Json::array()}};
         const Json part                 = {{"type", "reasoning_text"}, {"text", ""}};
         std::vector<std::string> events = {
             sse(event("response.output_item.added",
+<<<<<<< HEAD
                       Json{{"output_index", item.output_index}, {"item", added}}))};
         if (!summary.empty()) {
             const Json added_summary_part = {{"type", "summary_text"}, {"text", ""}};
@@ -365,6 +403,9 @@ public:
                                             {"summary_index", 0},
                                             {"part", done_summary_part}})));
         }
+=======
+                      Json{{"output_index", reasoning_index}, {"item", item}}))};
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
         events.push_back(
             sse(event("response.content_part.added", Json{{"item_id", item.id},
                                                           {"output_index", item.output_index},
@@ -375,6 +416,7 @@ public:
         return events;
     }
 
+<<<<<<< HEAD
     std::vector<std::string> open_message() {
         StreamedItem item;
         item.id           = new_openai_response_item_id("msg");
@@ -398,6 +440,30 @@ public:
         open = static_cast<int>(items.size());
         items.push_back(std::move(item));
         return events;
+=======
+    std::vector<std::string> close_reasoning(const std::string& final_text,
+                                             const char* item_status = "completed") {
+        if (!reasoning_started || reasoning_done) { return {}; }
+        reasoning_done  = true;
+        reasoning_text  = final_text;
+        const Json part = {{"type", "reasoning_text"}, {"text", reasoning_text}};
+        Json item = {{"id", ids.reasoning},
+                     {"type", "reasoning"},
+                     {"status", item_status},
+                     {"summary", Json::array()},
+                     {"content", Json::array({part})}};
+        add_reasoning_encrypted_content(item, request, reasoning_text);
+        return {sse(event("response.reasoning_text.done", Json{{"item_id", ids.reasoning},
+                                                               {"output_index", reasoning_index},
+                                                               {"content_index", 0},
+                                                               {"text", reasoning_text}})),
+                sse(event("response.content_part.done", Json{{"item_id", ids.reasoning},
+                                                             {"output_index", reasoning_index},
+                                                             {"content_index", 0},
+                                                             {"part", part}})),
+                sse(event("response.output_item.done",
+                          Json{{"output_index", reasoning_index}, {"item", item}}))};
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
     }
 
     std::vector<std::string> close_open(const std::string& item_status) {

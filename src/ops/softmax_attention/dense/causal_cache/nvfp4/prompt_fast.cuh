@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_tile.cuh"
+
 // Fast causal prompt kernel for the NVFP4-G16 cache. It serves prompt-route launches over more
 // than 2048 visible keys when the fast prompt kernel is selected (--fast-prefill-kernel,
 // NINFER_PROMPT_FAST or the device profile's attn_prompt_fast); otherwise the tiled kernel
@@ -168,7 +170,8 @@ __global__ __launch_bounds__(
                                                         __nv_bfloat16* __restrict__ out,
                                                         std::int32_t width,
                                                         float* __restrict__ partial_rows,
-                                                        float2* __restrict__ partial_stats) {
+                                                        float2* __restrict__ partial_stats,
+                                                        PromptPageLseTile page_lse) {
     constexpr int D             = kCausalPromptHeadDim;
     constexpr int DB16          = D / 2;
     using Shape                 = CausalPromptRotatedShape<Warps>;
@@ -359,6 +362,7 @@ __global__ __launch_bounds__(
     int tile_shift    = 0;
     bool tile_live    = false;
 
+    const PromptPageLseRows lse_rows(page_lse, q0 + row0, q0 + row1);
     const auto qk_softmax = [&](int kb) {
         tile_live    = false;
         const int k0 = kb * Bc;
@@ -469,6 +473,7 @@ __global__ __launch_bounds__(
             pa[nt >> 1][(nt & 1) * 2 + 1] = pack_f16x2(p10, p11);
         }
         // Row sums stay lane-partial; the quad is reduced once after the sweep.
+        lse_rows.store(page_lse, kb, q_head, q_heads, nm0 * scale, nm1 * scale, bl0, bl1, lane);
         running_l0 = __fmaf_rn(running_l0, tile_alpha0, bl0);
         running_l1 = __fmaf_rn(running_l1, tile_alpha1, bl1);
 

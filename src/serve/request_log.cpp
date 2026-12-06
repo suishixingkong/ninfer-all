@@ -1,4 +1,6 @@
 #include "serve/request_log.h"
+#include "serve/cuda_residency_json.h"
+#include "product/cuda_memory_options.h"
 #include "product/logging/pretty_format.h"
 #include "product/reasoning_loop_options.h"
 #include "product/speculative_options.h"
@@ -119,6 +121,8 @@ std::string tool_choice_name(const ToolChoice& choice) {
         return "auto";
     case ToolChoiceMode::None:
         return "none";
+    case ToolChoiceMode::Required:
+        return "required";
     }
     return "unknown";
 }
@@ -340,7 +344,7 @@ const char* vision_residency_name(ninfer::VisionResidency residency) {
 
 Json vision_workspace_json(const std::optional<ninfer::VisionWorkspaceMemorySummary>& vision) {
     if (!vision) { return nullptr; }
-    return Json{{"residency", vision_residency_name(vision->residency)},
+    Json out{{"residency", vision_residency_name(vision->residency)},
                 {"aggregate_prompt_tokens", vision->aggregate_prompt_tokens},
                 {"max_item_tokens", vision->max_item_tokens},
                 {"general_capacity_bytes", vision->general_capacity_bytes},
@@ -349,6 +353,14 @@ Json vision_workspace_json(const std::optional<ninfer::VisionWorkspaceMemorySumm
                 {"handoff_capacity_bytes", vision->handoff_capacity_bytes},
                 {"handoff_active_bytes", vision->handoff_active_bytes},
                 {"handoff_peak_bytes", vision->handoff_peak_bytes}};
+    if (vision->cpu_weights_lazy) {
+        out["cpu_weights"] = {{"bytes", vision->cpu_weight_bytes},
+            {"loading", vision->cpu_weights_loading}, {"users", vision->cpu_weight_users},
+            {"loads", vision->cpu_weight_loads}, {"unloads", vision->cpu_weight_unloads},
+            {"last_load_seconds", vision->cpu_weight_last_load_seconds},
+            {"idle_timeout_seconds", vision->cpu_weight_idle_seconds}};
+    }
+    return out;
 }
 
 Json rope_json(const ninfer::RopeScalingSummary& rope) {
@@ -611,8 +623,7 @@ std::string format_request_done(const RequestLogContext& context,
     // Prefill emits the first token; the remaining (gen - 1) come from decode.
     const double decode_tokens =
         outcome.completion_tokens > 0 ? static_cast<double>(outcome.completion_tokens - 1) : 0.0;
-    const double computed_prefill_tokens = static_cast<double>(
-        std::max(0, outcome.prompt_tokens - static_cast<int>(metrics.prefix_cache_hit_tokens)));
+    const double computed_prefill_tokens = metrics.computed_prefill_tokens;
 
     std::ostringstream out;
     out << "[req " << context.id << "] done finish="
@@ -761,6 +772,7 @@ std::string format_server_start_json(
         {"lenient_assistant_history", options.lenient_assistant_history},
         {"lenient_image_detail", options.lenient_image_detail},
         {"max_request_bytes", options.max_request_bytes},
+        {"cpu_vision_idle_seconds", options.cpu_vision_idle_seconds},
         {"media_cache_bytes", options.media_cache_bytes},
         {"media_url_max_bytes", options.media_url_max_bytes},
         {"media_live_bytes", options.media_live_bytes},
@@ -832,6 +844,13 @@ std::string format_server_start_json(
         {"concurrent_prefill", engine_options.concurrent_prefill},
         {"recover_invariant_failures", engine_options.recover_invariant_failures},
         {"wddm_evictable_budget", engine_options.wddm_evictable_budget},
+        {"cuda_memory_policy", product::format_cuda_memory_policy(
+             engine_options.cuda_memory_policy, engine_options.cuda_vram_reserve_bytes,
+             engine_options.cuda_memory_probe_step_bytes)},
+        {"cuda_vram_reserve_bytes", engine_options.cuda_memory_policy == CudaMemoryPolicy::StrictVram
+                                       ? engine_options.cuda_vram_reserve_bytes : 0},
+        {"cuda_memory_probe_step_bytes", engine_options.cuda_memory_policy == CudaMemoryPolicy::StrictVram
+                                            ? engine_options.cuda_memory_probe_step_bytes : 0},
         {"model_suspend", engine_options.suspend.enabled},
         {"suspend_snapshot",
          engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned ? "pinned"
@@ -913,6 +932,7 @@ std::string format_server_start_json(
              {"greedy", options.greedy}};
     record["memory"] =
         Json{{"weights", arena_json(memory.weights)},
+             {"cuda_residency", cuda_residency_json(memory.cuda_residency)},
              {"sequence", arena_json(memory.sequence)},
              {"workspace", arena_json(memory.workspace)},
              {"vision_workspace", vision_workspace_json(memory.vision_workspace)},
@@ -980,9 +1000,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
         Json{{"finish_reason", finish_reason_name(outcome.finish_reason)},
              {"prompt_tokens", outcome.prompt_tokens},
              {"completion_tokens", outcome.completion_tokens},
-             {"computed_prefill_tokens",
-              std::max(0, outcome.prompt_tokens -
-                              static_cast<int>(outcome.metrics.prefix_cache_hit_tokens))},
+             {"computed_prefill_tokens", outcome.metrics.computed_prefill_tokens},
              {"prefix_cache_hit_tokens", outcome.metrics.prefix_cache_hit_tokens},
              {"prefix_reuse_path", prefix_reuse_path_name(outcome.metrics.prefix_reuse_path)},
              {"thinking_budget", outcome.thinking.requested_budget

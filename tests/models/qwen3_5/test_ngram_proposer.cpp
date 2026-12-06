@@ -4,6 +4,7 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <chrono>
 
 using ninfer::models::qwen3_5::detail::NgramProposer;
 using ninfer::models::qwen3_5::frontend::ngram_numbered_sources;
@@ -257,6 +258,18 @@ int main() {
                 (void)build->take();
             } catch (const std::logic_error&) { rejected = true; }
             require(rejected, "an index build is taken once");
+            // A cancelled/pre-admission prompt may drop its handle while indexing continues.
+            std::weak_ptr<ninfer::models::qwen3_5::detail::NgramIndexBuild> abandoned;
+            {
+                auto pending = ninfer::models::qwen3_5::detail::NgramIndexBuild::start(
+                    boundaries, prompt, sources);
+                abandoned = pending;
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!abandoned.expired() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            require(abandoned.expired(), "an abandoned build releases owned inputs after completion");
         }
         std::cout << "ngram CPU tests passed; oracle proposals=" << proposals << '\n';
         return 0;

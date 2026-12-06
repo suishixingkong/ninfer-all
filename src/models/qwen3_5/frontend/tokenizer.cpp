@@ -36,6 +36,13 @@ constexpr std::int64_t kMaxTokenId = 1'000'000;
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
 
+constexpr std::string_view kQwen2SplitPattern =
+    R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
+
+bool is_qwen_split(ByteLevelSplit split) noexcept {
+    return split == ByteLevelSplit::Qwen || split == ByteLevelSplit::Qwen2;
+}
+
 // Flint's three splits, applied in turn to the pieces of the one before: digits in groups of up to
 // three, runs of CJK ideographs and kana, then o200k's words.
 constexpr std::string_view kFlintSplitPatterns[] = {
@@ -102,9 +109,13 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
         const auto& splits = pre["pretokenizers"];
         const auto& bytes  = splits.back();
         if (splits.size() == 2) {
-            const bool o200k = isolates(splits[0], kO200kSplitPattern);
-            require(o200k || isolates(splits[0], kQwenSplitPattern), "pre_tokenizer.Split");
-            if (o200k) { pipeline.split = ByteLevelSplit::O200k; }
+            if (isolates(splits[0], kO200kSplitPattern)) {
+                pipeline.split = ByteLevelSplit::O200k;
+            } else if (isolates(splits[0], kQwen2SplitPattern)) {
+                pipeline.split = ByteLevelSplit::Qwen2;
+            } else {
+                require(isolates(splits[0], kQwenSplitPattern), "pre_tokenizer.Split");
+            }
         } else {
             require(splits.size() == std::size(kFlintSplitPatterns) + 1, "pre_tokenizer");
             const auto all = [&](std::span<const std::string_view> patterns) {
@@ -573,7 +584,13 @@ uni::CodepointSpan qwen_codepoint_at(std::string_view text, std::size_t offset) 
     return uni::utf8_codepoint_at(text, offset, "Tokenizer::encode input");
 }
 
-std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
+std::size_t qwen_word_end(std::string_view text, std::size_t begin, bool include_marks) {
+    const auto letter = [include_marks](std::int32_t c) {
+        return uni::is_letter(c) || (include_marks && uni::is_mark(c));
+    };
+    const auto punctuation = [&](std::int32_t c) {
+        return !uni::is_whitespace(c) && !letter(c) && !uni::is_number(c);
+    };
     const uni::CodepointSpan first = qwen_codepoint_at(text, begin);
     const std::size_t after_first  = begin + first.length;
     const std::int32_t cp          = first.value;
@@ -585,12 +602,12 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
 
     const bool has_next     = after_first < text.size();
     const std::int32_t next = has_next ? qwen_codepoint_at(text, after_first).value : 0;
-    if (is_letter_or_mark(cp) ||
-        (is_non_newline_non_letter_non_number(cp) && has_next && is_letter_or_mark(next))) {
-        std::size_t end = is_letter_or_mark(cp) ? begin : after_first;
+    if (letter(cp) ||
+        (is_non_newline_non_letter_non_number(cp) && has_next && letter(next))) {
+        std::size_t end = letter(cp) ? begin : after_first;
         while (end < text.size()) {
             const uni::CodepointSpan value = qwen_codepoint_at(text, end);
-            if (!is_letter_or_mark(value.value)) { break; }
+            if (!letter(value.value)) { break; }
             end += value.length;
         }
         return end;
@@ -598,12 +615,12 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
 
     if (uni::is_number(cp)) { return after_first; }
 
-    if ((cp == ' ' && has_next && is_non_space_non_letter_mark_number(next)) ||
-        is_non_space_non_letter_mark_number(cp)) {
+    if ((cp == ' ' && has_next && punctuation(next)) ||
+        punctuation(cp)) {
         std::size_t end = cp == ' ' ? after_first : begin;
         while (end < text.size()) {
             const uni::CodepointSpan value = qwen_codepoint_at(text, end);
-            if (!is_non_space_non_letter_mark_number(value.value)) { break; }
+            if (!punctuation(value.value)) { break; }
             end += value.length;
         }
         while (end < text.size()) {
@@ -954,8 +971,8 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
 
     std::size_t piece_end = 0;
     for (std::size_t begin = 0; begin < normalized.size();) {
-        const std::size_t end = split == ByteLevelSplit::Qwen
-                                    ? qwen_word_end(normalized, begin)
+        const std::size_t end = is_qwen_split(split)
+                                    ? qwen_word_end(normalized, begin, split == ByteLevelSplit::Qwen)
                                     : split_word_end(split, normalized, begin, piece_end);
         const std::string_view word(normalized.data() + begin, end - begin);
         if (whole_words != nullptr && word.size() > 1) {
@@ -1255,7 +1272,7 @@ constexpr std::size_t kWordLookaheadBytes = 4;
 // capital that a lower-case letter further on would have joined to it, so only a number, a CJK
 // ideograph or kana, punctuation or a symbol decide it alone; the same decide a DeepSeek word.
 bool reusable_word_end(ByteLevelSplit split, std::int32_t next) noexcept {
-    if (split == ByteLevelSplit::Qwen) { return !uni::is_whitespace(next); }
+    if (is_qwen_split(split)) { return !uni::is_whitespace(next); }
     // o200k_base has no CJK split: an ideograph or kana is a letter its word may continue with.
     if (split == ByteLevelSplit::O200k) {
         return uni::is_number(next) || uni::is_punctuation(next) || uni::is_symbol(next);

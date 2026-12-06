@@ -1,6 +1,15 @@
 #include "core/device_wait.h"
+#include <unordered_set>
+#include "models/qwen3_5/program/native_feedback_workspace.h"
+#include "models/qwen3_5/program/native_layerwise_staging.h"
+#include "models/qwen3_5/program/storage/kvmem_payload_budget.h"
+#include "models/qwen3_5/program/storage/layerwise_statistics_admission.h"
+#include "kvmem/spill_io.hpp"
 #include "models/qwen3_5/program/structured_round.h"
 #include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/program/native_output_cohort.h"
+#include "models/qwen3_5/program/planning/attention_feedback_readback.h"
+#include "models/qwen3_5/load/vision_cpu_cache.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/execution/linear.h"
@@ -14,6 +23,7 @@
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/device.h"
+#include "core/resident_memory.h"
 #include <cuda_runtime.h>
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/target_logprobs.h"
@@ -100,7 +110,8 @@ std::unique_ptr<EvictableKVPool> make_kv_arena(DeviceContext& device,
     if (granularity == 0 || plan.persistent.lendable_kv_end_bytes == 0) { return nullptr; }
     const std::size_t lendable = plan.persistent.lendable_kv_end_bytes / granularity * granularity;
     std::size_t window = 0;
-    if (plan.features.overlay_vision()) {
+    // KVMem owns the page budget. Its Vision window borrows weights only.
+    if (plan.features.overlay_vision() && plan.kvmem_window_tokens == 0) {
         const EvictableWeightPool* const pool = parameters.model.weight_pool();
         if (pool == nullptr || !pool->mirror_captured()) {
             throw std::logic_error("overlay Vision weight pool has no captured window");
@@ -307,6 +318,21 @@ std::vector<DeviceArena> make_rank_workspaces(DeviceContext& device,
     return out;
 }
 
+std::array<std::int32_t,4> planned_layerwise_candidate_ranges(const SequencePlanImpl& plan) {
+    if (plan.kvmem.recall_strategy!=kvmem::RecallStrategy::Layerwise) return {};
+    std::optional<std::uint64_t> columns;
+    for (const auto& shard:plan.persistent.memory_statistics) {
+        if (!shard.layers) continue; // A native FFN-only rank is not a producer.
+        const auto& keys=shard.candidate_keys;
+        if (!keys.region.bytes || keys.dtype!=DType::FP32 || keys.shape[1]<=0 ||
+            (columns && *columns!=static_cast<std::uint64_t>(keys.shape[1])))
+            throw std::logic_error("startup candidate producer layouts have different physical row domains");
+        columns=static_cast<std::uint64_t>(keys.shape[1]);
+    }
+    if (!columns) throw std::logic_error("layerwise Program has no actual candidate statistics producer");
+    return native_output_candidate_ranges(*columns);
+}
+
 } // namespace
 
 ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const SequencePlanImpl& plan,
@@ -314,7 +340,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                          std::unique_ptr<execution::NativeExpertRuntime> expert_runtime,
                          const Steering* steering_source)
     : parameters(parameters_in), device(device_in), capacity(plan.capacity),
-      kv_capacity(plan.kv_capacity), max_concurrency(plan.max_concurrency),
+      kv_capacity(plan.kv_capacity),
+      kvmem_window_tokens(plan.kvmem_window_tokens),
+      kvmem_options(plan.kvmem),
+      layerwise_keep_bands(plan.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise?
+          kvmem::resolve_layerwise_keep_bands(64,plan.kvmem.selected_tokens,
+              plan.kvmem.layerwise_sink_tokens,plan.kvmem.layerwise_recent_tokens):kvmem::LayerwiseKeepBands{}),
+      memory_payload_storage(plan.kvmem.host_bytes, plan.kvmem.disk_bytes
+          ? std::make_shared<kvmem::SpillFile>(plan.kvmem.disk_path, plan.kvmem.disk_bytes) : nullptr),
+      memory_retained_budget(plan.kvmem.host_bytes),
+      max_concurrency(plan.max_concurrency),
       context_cache(plan.context_cache),
       continuation_capacity(normalized_private_capacity(plan.context_cache)),
       shared_prefix_capacity(plan.context_cache.max_shared_prefixes.value_or(0)),
@@ -342,6 +377,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                                      plan.workspace.general_capacity,
                                                      suspendable.workspace_by_rank)),
       work(DeviceSpan{workspace_storage.base(), plan.workspace.general_capacity}),
+      memory_candidate_ranges(planned_layerwise_candidate_ranges(plan)),
       continuation_states(continuation_capacity), continuation_slots(continuation_capacity),
       shared_prefix_states(shared_prefix_capacity), shared_prefix_slots(shared_prefix_capacity),
       experts(std::move(expert_runtime)),
@@ -372,6 +408,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       context_transfer_timers_{CudaEventTimer(device_in, device_in.transfer_stream),
                                CudaEventTimer(device_in, device_in.transfer_stream),
                                CudaEventTimer(device_in, device_in.transfer_stream)} {
+    // The Program destructor does not run if its constructor throws. Synchronize before members
+    // unwind, so queued initialization/Graph work cannot retain pointers to freed arena backing.
+    struct StartupSyncGuard {
+        DeviceContext& device;
+        ~StartupSyncGuard() noexcept {
+            try { device.synchronize(); } catch (...) {}
+        }
+    } startup_sync{device};
     if (&parameters != plan.parameters || parameters.model.options() != plan.features) {
         throw std::invalid_argument("Program parameters do not match the frozen sequence plan");
     }
@@ -652,6 +696,129 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             *backend_kv_pages, backend->execution_tables(), address_capacity,
             backend->execution_tables().logical_page_capacity());
     }
+    std::uint64_t expected_graph_staging = 0;
+    if (kvmem_window_tokens) {
+        if (kvmem_options.layerwise_compact_rope) {
+            std::fprintf(stderr, "KVMEM_ROPE mode=compact source=%s reuse_limit=%u recall=%s\n",
+                kvmem_options.compact_rope_bf16_source ? "bf16" : "native", kvmem_options.rope_reuse_limit(kv_storage),
+                kvmem_options.recall_strategy == kvmem::RecallStrategy::Layerwise ? "layerwise" : "legacy");
+        }
+        if (kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+            const auto target = kvmem_options.checkpoint_target;
+            if (!target || target > kMaxLayerwiseCheckpointTarget)
+                throw std::invalid_argument("layerwise checkpoint target must be in 1..256");
+            memory_histories.resize(std::max<std::size_t>(16, target + 1));
+            const auto& text = parameters.model.config().text;
+            kvmem::RawKvStoreConfig shape;
+            shape.n_layer = text.full_attention_layers;
+            shape.n_embd_k = text.attention->key_width();
+            shape.block_tokens = kvmem_options.mean_key_block_tokens();
+            const kvmem::RawKvStore mean(shape);
+            const auto mutable_history = native_layerwise_mutable_metadata_bound(
+                capacity, kvmem_window_tokens, mean, shape.n_layer, shape.n_layer);
+            // Price an unshared canonical index and its mutable history for each
+            // retained point. Up to three additional capture credits per lane
+            // overlap the protected restore, as in native Waiting admission.
+            const auto image = std::uint64_t(state_images->host_layout().image_bytes);
+            const auto index = mean.capacity_bytes(capacity);
+            kvmem::LayerwiseRequestEnvelope full_context;
+            full_context.prompt_end = capacity;
+            const auto feedback = NativeLayerwiseRequest::feedback_plan(*this, full_context,
+                {64, kvmem_options.selected_tokens, kvmem_options.reserve_tokens});
+            const auto descriptor = feedback_add(sizeof(KvmemPrefixCheckpoint),
+                feedback_mul(capacity, 2 * sizeof(TokenId)));
+            const auto unit = feedback_add(feedback_add(image, index),
+                feedback_add(mutable_history, feedback_add(descriptor, feedback.snapshot_bytes)));
+            constexpr std::uint64_t mib = 1ULL << 20;
+            auto& bytes = kvmem_options.layerwise.metadata_bytes;
+            automatic_checkpoint_budget = bytes == 0;
+            if (automatic_checkpoint_budget) {
+                const auto source = feedback_mul(unit, target + 4ULL * max_concurrency);
+                const auto active = feedback_add(native_output_fixed_metadata_bytes,
+                    feedback_mul(max_concurrency, feedback_add(feedback.workspace_bytes, feedback.query_extra_bytes)));
+                // Source receives 3/4, live feedback 1/8 and frozen index 1/8.
+                const auto minimum = std::max({feedback_add(feedback_mul(4, source), 2) / 3,
+                    feedback_mul(8, active), feedback_mul(8, index)});
+                bytes = (feedback_add(minimum, mib - 1) / mib) * mib;
+            }
+            const auto source_slots = (bytes - 2 * (bytes / 8)) / unit;
+            estimated_hot_capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(target, source_slots));
+            std::fprintf(stderr, "KVMEM_CHECKPOINT_RETENTION mode=%s target=%u estimated=%u metadata_bytes=%llu unit_bytes=%llu state_bytes=%llu\n",
+                automatic_checkpoint_budget ? "auto" : "manual", target, estimated_hot_capacity,
+                (unsigned long long)bytes, (unsigned long long)unit, (unsigned long long)image);
+            if (plan.use_cuda_graph) {
+                std::uint64_t stat_layers = 0;
+                for (const auto& rank : plan.persistent.memory_statistics)
+                    stat_layers = native_layerwise_checked_add(stat_layers, rank.layers, "graph layer count overflows");
+                expected_graph_staging = native_layerwise_checked_mul(
+                    native_layerwise_checked_add(device.size(), stat_layers, "graph staging slot count overflows"),
+                    sizeof(std::uint64_t), "graph staging bytes overflow");
+            }
+            const auto state_proof_floor = std::min<std::uint64_t>(image, 64ULL << 10);
+            layerwise_min_transfer_bytes = std::max<std::uint64_t>({
+                native_layerwise_checked_add(text_host_kv_page_stride, backend_host_kv_page_stride,
+                    "layerwise KV page stride overflows"),
+                state_proof_floor, 1ULL});
+            const auto staging_plan = resolve_native_layerwise_staging(
+                text, prefill_chunk, parameters.text.tensor_parallel(), static_cast<std::uint32_t>(device.size()),
+                vision_enabled ? 3u : 1u, speculative_backend == SpeculativeBackend::DFlash2,
+                expected_graph_staging, layerwise_min_transfer_bytes, kvmem_options.layerwise.staging_bytes);
+            automatic_staging_budget = staging_plan.automatic;
+            kvmem_options.layerwise.staging_bytes = staging_plan.staging_bytes;
+            layerwise_query_chunk = staging_plan.query_chunk;
+            std::fprintf(stderr,
+                "KVMEM_LAYERWISE_STAGING mode=%s staging_bytes=%llu query_chunk=%u projection_bytes=%llu graph_bytes=%llu transfer_min_bytes=%llu\n",
+                automatic_staging_budget ? "auto" : "manual",
+                (unsigned long long)staging_plan.staging_bytes,
+                layerwise_query_chunk,
+                (unsigned long long)staging_plan.projection_bytes,
+                (unsigned long long)staging_plan.graph_bytes,
+                (unsigned long long)staging_plan.min_transfer_bytes);
+            kvmem::validate_layerwise_options(kvmem_options.layerwise);
+            const auto part=kvmem_options.layerwise.metadata_bytes/8;
+            if (!part) throw std::length_error("native Program metadata partition is too small");
+            layerwise_source_account=std::make_shared<NativeSourceVersionAccount>(kvmem_options.layerwise.metadata_bytes-2*part);
+            layerwise_feedback_account=std::make_shared<NativeSourceVersionAccount>(part);
+            // Protect immutable16B controls plus the one fixed cohort/prepare descriptor extent.
+            // Reserve this before any Active owner can claim the parent account. Protect it
+            // before any request reclaims/borrows the shared Query supplement;
+            // use the existing Program reservation, not another quota/field.
+            layerwise_query_feedback_pool=layerwise_feedback_account->reserve(native_output_fixed_metadata_bytes);
+            memory_checkpoint_pool->configure_metadata(layerwise_source_account);
+        }
+        const auto policy=kvmem::CheckpointPolicy::environment();
+        if (policy.extra_recompute_tokens && policy.min_gap)
+            throw std::invalid_argument("NInfer checkpoint extra recompute tokens require KVMEM_CHECKPOINT_MIN_GAP=0");
+        if(policy.enabled) {
+            const auto budget=policy.host_bytes*max_concurrency;
+            const auto staging=kvmem_options.disk_bytes ? state_images->host_layout().image_bytes : 0;
+            memory_checkpoint_pool->configure(budget>staging ? budget-staging : 0,1);
+        }
+    }
+    if (kvmem_options.disk_bytes) {
+        const auto page_bytes = text_host_kv_page_stride + backend_host_kv_page_stride;
+        const auto pages = std::uint64_t(kvmem_window_tokens / 64) * max_concurrency;
+        if (!page_bytes || pages > kvmem_options.host_bytes / page_bytes)
+            throw std::invalid_argument("KVMem SSD requires H to hold one native B+R transfer window per lane");
+        const auto headroom = pages * page_bytes;
+        // The working windows reserve space for unpublished destinations. Enabling
+        // a small SSD cannot reduce the history that already fits entirely in H.
+        memory_retained_budget = std::max(kvmem_options.host_bytes,
+            kvmem_options.host_bytes + kvmem_options.disk_bytes - headroom);
+        const auto state_bytes = state_images->host_layout().image_bytes;
+        memory_io = std::make_unique<kvmem::StorageIoQueue>(
+            std::max<std::size_t>(2, 2 * max_concurrency) + 2, 2 * headroom + 2 * state_bytes,
+            std::min<std::size_t>(2, max_concurrency));
+        memory_transfer_storage = kvmem::HostKvStorage(2 * headroom);
+        memory_state_staging = kvmem::HostKvStorage(state_bytes);
+    } else if (kvmem_window_tokens && kvmem_options.host_bytes) {
+        // Prepare zero-filled RAM records off the GPU executor. The queue is bounded;
+        // payload allocations still consume the existing request Host reservation.
+        const auto page_bytes = text_host_kv_page_stride + backend_host_kv_page_stride;
+        const auto headroom = std::uint64_t(kvmem_window_tokens / 64) * max_concurrency * page_bytes;
+        memory_io = std::make_unique<kvmem::StorageIoQueue>(
+            std::max<std::size_t>(2, max_concurrency + 1), headroom, 1);
+    }
     pressure_text_page_scratch_.resize(text_kv_pages->capacity());
     pressure_text_selected_pages_.reserve(text_kv_pages->capacity());
     if (backend_kv_pages) {
@@ -780,6 +947,111 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     prefill_hidden = plan.persistent.prefill_hidden.bind(backing);
     bind_steering(plan, steering_source, backings);
+    if (plan.persistent.memory_layerwise_query_storage)
+        layerwise_query_storage=plan.persistent.memory_layerwise_query_storage->bind(backing);
+    for (std::size_t rank=1;rank<device.size() && !plan.persistent.memory_layerwise_extra_storage.empty();++rank)
+        layerwise_query_extra_storage.push_back(plan.persistent.memory_layerwise_extra_storage.at(rank-1).bind(backings[rank]));
+    if (!plan.persistent.memory_statistics.empty()) {
+        const auto mean_block = kvmem_options.mean_key_block_tokens();
+        const auto mean_blocks = static_cast<std::uint32_t>((std::uint64_t(capacity)+mean_block-1)/mean_block);
+        const auto& config = parameters.model.config().text;
+        if (plan.persistent.memory_query_workspace) {
+            const auto query_workspace=plan.persistent.memory_query_workspace->bind(backing);
+            memory_query_scorer=std::make_unique<kvmem::PageSoftmaxCuda>(device.rank(0).device,
+                query_workspace.data,query_workspace.bytes(),mean_blocks,
+                config.attention->num_attention_heads,config.attention->num_key_value_heads,config.attention->head_dim);
+        }
+        memory_query_extra_scorers.resize(device.size()-1);
+        for (std::size_t rank=1;rank<device.size() && !plan.persistent.memory_layerwise_extra_workspace.empty();++rank) {
+            const auto& layout=plan.persistent.memory_layerwise_extra_workspace.at(rank-1);
+            if (!layout) continue;
+            const auto workspace=layout->bind(backings[rank]);
+            memory_query_extra_scorers[rank-1]=std::make_unique<kvmem::PageSoftmaxCuda>(device.rank(rank).device,
+                workspace.data,workspace.bytes(),mean_blocks,
+                config.attention->num_attention_heads,config.attention->num_key_value_heads,config.attention->head_dim);
+        }
+        memory_statistics.emplace();
+        memory_statistics->key_width = config.attention->key_width();
+        memory_statistics->query_width = config.attention->query_width();
+        memory_statistics->layers = config.full_attention_layers;
+        memory_statistics->mean_query = kvmem_options.recall_strategy==kvmem::RecallStrategy::Legacy && kvmem_options.query_meanq_cosine;
+        memory_statistics->query_columns = memory_statistics->mean_query ||
+            kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise ? 1U :
+            std::min({plan.prefill_chunk, plan.capacity,
+                kvmem_options.query_max_tokens ? kvmem_options.query_max_tokens : plan.capacity});
+        memory_statistics->columns = static_cast<std::uint32_t>(
+            (std::uint64_t(std::min(plan.prefill_chunk, plan.capacity)) + 2*mean_block-2)/mean_block);
+        memory_statistics->ranks.resize(device.size());
+        memory_candidate_statistics = *memory_statistics;
+        memory_candidate_statistics->columns = (detail::widest_verify_window(plan) + 1U) * plan.max_concurrency;
+        memory_candidate_host = std::make_unique<PinnedHostBuffer>(
+            memory_candidate_statistics->key_bytes());
+        memory_statistics_ranges = {0, static_cast<std::int32_t>(capacity), 0, 0};
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            const auto& layout = plan.persistent.memory_statistics[rank];
+            auto& stats = memory_statistics->ranks[rank];
+            auto& candidates = memory_candidate_statistics->ranks[rank];
+            stats.first_layer = candidates.first_layer = layout.first_layer;
+            stats.key_offset = candidates.key_offset = layout.key_offset;
+            stats.query_offset = candidates.query_offset = layout.query_offset;
+            stats.block_tokens = mean_block;
+            candidates.block_tokens = 1;
+            if(rank==0) stats.attention_tokens=layout.attention_tokens.bind(backings[rank]);
+            candidates.attention_tokens=stats.attention_tokens;
+            if (!layout.layers) { continue; }
+            stats.key_sums = layout.key_sums.bind(backings[rank]);
+            stats.query_values = layout.query_values.bind(backings[rank]);
+            if (layout.attention_queries.region.bytes)
+                stats.attention_queries = layout.attention_queries.bind(backings[rank]);
+            stats.attention_rows=layout.attention_rows.bind(backings[rank]);
+            stats.attention_positions=layout.attention_positions.bind(backings[rank]);
+            stats.attention_scratch=layout.attention_scratch.bind(backings[rank]);
+            stats.attention_norms=layout.attention_norms.bind(backings[rank]);
+            stats.attention_output=layout.attention_output.bind(backings[rank]);
+            stats.ranges = layout.ranges.bind(backings[rank]);
+            candidates.key_sums = layout.candidate_keys.bind(backings[rank]);
+            candidates.query_values = stats.query_values;
+            candidates.attention_queries = stats.attention_queries;
+            candidates.attention_tokens = stats.attention_tokens;
+            candidates.attention_rows=stats.attention_rows;
+            candidates.attention_positions=stats.attention_positions;
+            candidates.attention_scratch=stats.attention_scratch;
+            candidates.attention_norms=stats.attention_norms;
+            candidates.attention_output=stats.attention_output;
+            candidates.ranges = stats.ranges;
+            candidates.candidate_origin = layout.candidate_origin.bind(backings[rank]);
+            DeviceBinding binding(device.rank(rank).device);
+            const auto stream = device.stream_for_rank(rank);
+            CUDA_CHECK(cudaMemcpyAsync(stats.ranges.data, memory_statistics_ranges.data(),
+                sizeof(memory_statistics_ranges), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemsetAsync(candidates.candidate_origin.data, 0,
+                sizeof(std::int32_t), stream));
+        }
+        memory_statistics->ranks.front().prefill_origin =
+            plan.persistent.memory_statistics.front().prefill_origin.bind(backing);
+        memory_statistics->validate_layout();
+        memory_candidate_statistics->validate_layout();
+        if (kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise &&
+            memory_candidate_ranges!=native_output_candidate_ranges(memory_candidate_statistics->columns))
+            throw std::logic_error("bound candidate columns differ from their immutable startup upload source");
+        if (plan.use_cuda_graph && kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+            layerwise_graph_feedback=std::make_unique<NativeLayerwiseGraphFeedbackStorage>(*this,plan,backings);
+            if (layerwise_graph_feedback->staging_bytes() != expected_graph_staging)
+                throw std::logic_error("graph feedback staging differed from its resolved startup budget");
+        }
+        // Mean-K/Query consumers copy into owned sequence stores before feedback
+        // runs. Reuse that pinned readback space then; the candidate readback
+        // remains separate because another lane may still need its accepted rows.
+        std::size_t feedback_bytes=0;
+        if (kvmem_options.recall_strategy==kvmem::RecallStrategy::Legacy)
+            feedback_bytes=detail::attention_feedback_readback(*memory_statistics,
+                config.attention->head_dim,64).bytes;
+        else
+            for (const auto& shard:memory_statistics->ranks)
+                if (shard.attention_output.data) feedback_bytes=std::max(feedback_bytes,shard.attention_output.bytes());
+        memory_statistics_host = std::make_unique<PinnedHostBuffer>(std::max(
+            memory_statistics->key_bytes() + memory_statistics->query_bytes(), feedback_bytes));
+    }
     if (plan.persistent.score_hidden) {
         score_hidden = plan.persistent.score_hidden->bind(backing);
     }
@@ -896,6 +1168,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (use_cuda_graph) {
         StartupPhaseScope graph_phase(startup_observer, StartupPhase::CudaGraphPrepare);
+        const auto residency = core::current_resident_memory();
+        std::size_t dedicated_before = 0;
+        if (residency) {
+            residency->check("before Graph preparation");
+            dedicated_before = residency->stats().dedicated_bytes;
+        }
         const std::size_t free_before = device.free_bytes();
         prepare_graphs();
         device.synchronize();
@@ -905,6 +1183,15 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             free_after == 0 ? std::nullopt
                             : std::optional<std::size_t>(
                                   free_before > free_after ? free_before - free_after : 0);
+        if (residency) {
+            // WDDM clamps CUDA free at zero once the process is over budget. Use
+            // the process's observed dedicated delta so Graph usage does not
+            // falsely become zero precisely when capacity is being stretched.
+            residency->check("after Graph preparation");
+            const auto dedicated_after = residency->stats().dedicated_bytes;
+            graph_measured_bytes = dedicated_after > dedicated_before
+                ? dedicated_after - dedicated_before : 0;
+        }
         graph_phase.complete();
     }
     work.reset();
@@ -1234,6 +1521,185 @@ runtime::ContextTransferObservation ProgramImpl::context_transfer_observation(
 
 MemorySummary ProgramImpl::memory_summary() const noexcept {
     MemorySummary out;
+    for (std::size_t rank = 0; rank < parameters.text.tensor_shares.size(); ++rank) {
+        const auto& share = parameters.text.tensor_shares[rank];
+        out.tensor_shares.push_back({static_cast<std::uint32_t>(rank),
+            share.kv_head_begin, share.kv_head_end, share.key_head_begin, share.key_head_end,
+            share.ffn_begin, share.ffn_end});
+    }
+    if (kvmem_window_tokens) {
+        auto& memory = out.kvmem;
+        memory.enabled = true;
+        memory.selected_tokens = kvmem_options.selected_tokens;
+        memory.reserve_tokens = kvmem_options.reserve_tokens;
+        memory.retained_sessions_limit = kvmem_options.retained_sessions;
+        memory.cache_min_tokens = kvmem_options.cache_min_tokens;
+        memory.cache_below_minimum = memory_cache_below_minimum;
+        memory.cache_candidate_tokens = memory_cache_candidate_tokens;
+        memory.history_retention_evictions = memory_history_retention_evictions;
+        for (const auto& request : requests)
+            if (request.lifecycle != Lifecycle::Empty) ++memory.active_sessions;
+        memory.host_payload_budget_bytes = kvmem_options.host_bytes;
+        memory.transfer_staging_bytes = (memory_kv_staging ? memory_kv_staging->size() : 0) +
+            memory_transfer_storage.charged_bytes() + memory_state_staging.charged_bytes();
+        if (memory_idle_transfer && memory_idle_transfer->source.use_count() == 1)
+            memory.transfer_staging_bytes += memory_idle_transfer->source->size();
+        memory.statistics_staging_bytes =
+            (memory_statistics_host ? memory_statistics_host->size() : 0) +
+            (layerwise_graph_feedback ? layerwise_graph_feedback->staging_bytes() : 0) +
+            (memory_candidate_host ? memory_candidate_host->size() : 0);
+        if (!layerwise_source_account) memory.checkpoint_bytes += memory_checkpoint_pool->allocated_bytes();
+        memory.resident_pages = text_kv_pages->physical_pool().allocated_pages();
+        memory.mtp_resident_pages = backend_kv_pages
+            ? backend_kv_pages->physical_pool().allocated_pages() : 0;
+        memory.history_hits = memory_history_hits;
+        memory.history_misses = memory_history_misses;
+        memory.history_evictions = memory_history_evictions;
+        const auto disk = memory_payload_storage.io_stats();
+        memory.disk_hits = disk.reads;
+        memory.disk_writes = disk.writes;
+        memory.disk_errors = disk.errors;
+        memory.disk_read_bytes = disk.read_bytes;
+        memory.disk_written_bytes = disk.written_bytes;
+        memory.disk_payload_bytes = memory_payload_storage.disk_bytes();
+        memory.disk_payload_budget_bytes = kvmem_options.disk_bytes;
+        memory.retained_payload_budget_bytes = memory_retained_budget;
+        const auto host_cap = compute_kvmem_host_capacity(
+            memory_retained_budget, text_host_kv_page_stride + backend_host_kv_page_stride,
+            capacity, static_cast<std::uint32_t>(kPagedKVPageSize),
+            (kvmem_options.recall_strategy == kvmem::RecallStrategy::Layerwise &&
+             speculative_backend == SpeculativeBackend::Mtp) ? 2U : 0U);
+        memory.payload_page_bytes = host_cap.page_bytes;
+        memory.full_context_payload_bytes = host_cap.full_context_bytes;
+        memory.max_retained_tokens = host_cap.max_retained_tokens;
+        for (const auto& request : requests) memory.active_payload_reservation_bytes += request.memory_payload_envelope;
+        memory.snapshot_capture_bytes=memory_snapshot_capture_bytes;
+        memory.snapshot_view_bytes=memory_snapshot_view_bytes;
+        memory.snapshot_tail_copy_bytes=memory_snapshot_tail_copy_bytes;
+        std::vector<const KvmemPrefixCheckpoint*> seen;
+        std::unordered_set<const void*> payload_records, state_records, snapshot_metadata;
+        std::unordered_set<const NativeSourceVersionAccount*> source_accounts;
+        std::unordered_set<const NativeCanonicalHistoryVersion*> source_versions;
+        if (layerwise_source_account) {
+            source_accounts.insert(layerwise_source_account.get());
+            memory.checkpoint_bytes+=layerwise_source_account->charged_bytes();
+        }
+        if (layerwise_feedback_account) memory.checkpoint_bytes+=layerwise_feedback_account->charged_bytes();
+        const auto collect_source=[&](const std::shared_ptr<const NativeCanonicalHistoryVersion>& source) {
+            if (!source) return;
+            if (source_accounts.insert(source->charge.account().get()).second)
+                memory.checkpoint_bytes+=source->charge.account()->charged_bytes();
+            if (source_versions.insert(source.get()).second) {
+                ++memory.snapshot_count;
+                memory.snapshot_metadata_bytes+=source->metadata_bytes();
+                for (const auto& record:source->records) {
+                    memory.logical_payload_bytes+=record.size();++memory.payload_references;payload_records.insert(record.storage_identity());
+                }
+            }
+        };
+        const auto metadata_bytes = [&](const KvmemPrefixCheckpoint& checkpoint) {
+            auto bytes=checkpoint.metadata_bytes();
+            if (checkpoint.kv_snapshot) {
+                bytes-=checkpoint.kv_snapshot->metadata_bytes();
+                if(!snapshot_metadata.count(checkpoint.kv_snapshot.get())) ++memory.snapshot_count;
+                checkpoint.kv_snapshot->account_metadata([&](const void* identity,size_t size) {
+                    if(snapshot_metadata.insert(identity).second) {
+                        bytes+=size; memory.snapshot_metadata_bytes+=size;
+                    }
+                });
+            }
+            return bytes;
+        };
+        const auto collect_state = [&](const KvmemPrefixCheckpoint& checkpoint) {
+            collect_source(checkpoint.canonical_source);
+            if(checkpoint.kv_snapshot) checkpoint.kv_snapshot->account([&](const void* identity,size_t bytes) {
+                memory.logical_payload_bytes+=bytes; ++memory.payload_references;
+                payload_records.insert(identity);
+            });
+            const auto* identity = checkpoint.state ? static_cast<const void*>(checkpoint.state.get())
+                                                   : checkpoint.cold_state.storage_identity();
+            if (!identity) return;
+            const auto bytes = checkpoint.state_bytes();
+            memory.logical_state_bytes += bytes; ++memory.state_references;
+            if (state_records.insert(identity).second) memory.physical_state_bytes += bytes;
+        };
+        const auto collect = [&](const KvmemWindowState& window) {
+            // Moves into the history directory leave scalar fields behind until lane
+            // retirement. Ownership of statistics identifies the live history.
+            if (!window.statistics) return;
+            if (window.source_versions && source_accounts.insert(window.source_versions.get()).second)
+                memory.checkpoint_bytes+=window.source_versions->charged_bytes();
+            collect_source(window.canonical_source);
+            memory.statistics_bytes += window.statistics->allocated_bytes();
+            for (const auto& record : window.archive) if (record) {
+                memory.logical_payload_bytes += record.size(); ++memory.payload_references;
+                payload_records.insert(record.storage_identity());
+            }
+            std::unordered_set<const KvmemPrefixCheckpoint*> owner_states;
+            for (const auto kind : checkpoint_kinds(window))
+                if (const auto* checkpoint = memory_checkpoint(window, kind);
+                    checkpoint && owner_states.insert(checkpoint).second) collect_state(*checkpoint);
+            memory.evaluated_tokens = std::max(memory.evaluated_tokens, window.statistics_frontier);
+            memory.history_swaps += window.swaps;
+            memory.history_spilled_bytes += window.spilled_bytes;
+            memory.history_restored_bytes += window.restored_bytes;
+            for (const auto kind : checkpoint_kinds(window)) {
+                if (const auto* checkpoint = memory_checkpoint(window, kind);
+                    checkpoint && std::find(seen.begin(), seen.end(), checkpoint) == seen.end()) {
+                    seen.push_back(checkpoint);
+                    if (!checkpoint->metadata_charge) memory.checkpoint_bytes += metadata_bytes(*checkpoint);
+                    memory.checkpoint_tokens = std::max(memory.checkpoint_tokens,
+                        static_cast<std::uint32_t>(checkpoint->prefix.size()));
+                }
+            }
+        };
+        for (const auto& sequence : continuation_states) collect(sequence.window);
+        std::unordered_set<std::uint64_t> retained_hot, retained_cold;
+        if (layerwise_source_account) {
+            memory.checkpoint_budget_auto = automatic_checkpoint_budget;
+            memory.checkpoint_target = kvmem_options.checkpoint_target;
+            memory.estimated_hot_capacity = estimated_hot_capacity;
+            memory.checkpoint_metadata_limit = kvmem_options.layerwise.metadata_bytes;
+            memory.count_evictions = count_evictions;
+            memory.count_demotions = count_demotions;
+            memory.metadata_evictions = metadata_evictions;
+        }
+        std::array<uint64_t,16> retained_groups{};
+        size_t group_count=0;
+        for (const auto& history : memory_histories) {
+            if (!history) continue;
+            const auto group=history->cache_group ? history->cache_group : history->stamp.session.id;
+            if(std::find(retained_groups.begin(),retained_groups.begin()+group_count,group)==retained_groups.begin()+group_count)
+                retained_groups[group_count++]=group;
+            if (layerwise_source_account) for (const auto kind : checkpoint_kinds(*history)) {
+                if (const auto* cp = memory_checkpoint(*history, kind)) {
+                    if (cp->state) retained_hot.insert(cp->immutable_origin);
+                    else if (cp->cold_state) retained_cold.insert(cp->immutable_origin);
+                }
+            }
+            collect(*history);
+        }
+        for (const auto id : retained_hot) retained_cold.erase(id);
+        memory.retained_cold = static_cast<std::uint32_t>(retained_cold.size());
+        memory.retained_hot = static_cast<std::uint32_t>(retained_hot.size());
+        memory.retained_sessions=group_count;
+        if(const auto* transaction=std::get_if<MaterializationTransaction>(&context_transaction_);
+           transaction && transaction->memory_history && transaction->memory_history->fork)
+            collect(*transaction->memory_history->fork);
+        if(memory_coverage_transfer && std::find(seen.begin(),seen.end(),memory_coverage_transfer->checkpoint.get())==seen.end()) {
+            if (!memory_coverage_transfer->checkpoint->metadata_charge)
+                memory.checkpoint_bytes+=metadata_bytes(*memory_coverage_transfer->checkpoint);
+            collect_state(*memory_coverage_transfer->checkpoint);
+        }
+        memory.host_payload_bytes = memory_payload_storage.charged_bytes();
+        memory.physical_payload_bytes = memory.host_payload_bytes + memory.disk_payload_bytes;
+        memory.unique_payload_records = payload_records.size();
+        // The physical account also covers retained cold checkpoint images and
+        // leased/in-flight records; this is a conservative confirmed saving.
+        memory.sharing_credit_bytes = memory.logical_payload_bytes > memory.physical_payload_bytes
+            ? memory.logical_payload_bytes-memory.physical_payload_bytes : 0;
+        memory.state_sharing_credit_bytes = memory.logical_state_bytes-memory.physical_state_bytes;
+    }
     out.device          = device.device;
     out.max_context     = capacity;
     out.kv_capacity     = kv_capacity;
@@ -1277,6 +1743,18 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
                              : (workspace_plan.vision_resident ? VisionResidency::Resident
                                                                : VisionResidency::Overlay),
         };
+        if (const auto& cpu = parameters.model.cpu_vision()) {
+            const auto summary = cpu->summary();
+            auto& vision = *out.vision_workspace;
+            vision.cpu_weights_lazy = true;
+            vision.cpu_weights_loading = summary.loading;
+            vision.cpu_weight_bytes = summary.bytes;
+            vision.cpu_weight_users = summary.users;
+            vision.cpu_weight_loads = summary.loads;
+            vision.cpu_weight_unloads = summary.unloads;
+            vision.cpu_weight_last_load_seconds = summary.last_load_seconds;
+            vision.cpu_weight_idle_seconds = parameters.model.options().cpu_vision_idle_seconds;
+        }
         if (const EvictableWeightPool* const pool = parameters.model.weight_pool();
             !workspace_plan.vision_resident && pool != nullptr) {
             out.vision_workspace->window_capacity_bytes = pool->window_capacity_bytes();

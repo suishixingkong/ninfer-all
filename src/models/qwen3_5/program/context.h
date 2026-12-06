@@ -26,6 +26,8 @@
 
 namespace ninfer::models::qwen3_5::execution {
 
+class LayerwiseGraphExecutionPermit;
+
 using qwen3_5::PreparedPromptData;
 using detail::DFlashPersistentState;
 using qwen3_5::PromptModality;
@@ -50,6 +52,10 @@ struct ExecutionCore {
     const SteeringView* steering = nullptr;
     // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
     ExpertReadAhead* read_ahead = nullptr;
+    const MemoryStatistics* memory_statistics = nullptr;
+    const LayerwiseOutputBatchObserver* layerwise_output_observer = nullptr;
+    const LayerwiseGraphCaptureView* graph_attention = nullptr;
+
 };
 
 // The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,
@@ -110,6 +116,7 @@ struct PrefillContext {
     // The lane's MTP proposal sampler (runtime::draft_sampling of `sampling`), or null for argmax
     // proposals.
     const ops::SamplingConfig* draft_sampling = nullptr;
+    std::uint32_t cache_position_shift = 0;
 };
 
 struct OrdinaryBatchContext {
@@ -204,11 +211,28 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
                                                     std::uint32_t nominal_length,
                                                     std::optional<std::uint32_t> split_frontier,
                                                     bool finalize_at_end);
+[[nodiscard]] PrefillChunkResult prefill_text_chunk(PrefillContext& state,
+                                                    std::span<const TokenId> ids,
+                                                    std::uint32_t nominal_length,
+                                                    std::optional<std::uint32_t> split_frontier,
+                                                    bool finalize_at_end,
+                                                    const CurrentLayerQueryBoundary*);
 
 [[nodiscard]] PrefillChunkResult
 prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
                          VisionPrefillSession& vision, std::uint32_t nominal_length,
                          std::optional<std::uint32_t> split_frontier, bool finalize_at_end);
+[[nodiscard]] PrefillChunkResult prefill_multimodal_chunk(PrefillContext&,const PreparedPromptData&,
+    VisionPrefillSession&,std::uint32_t nominal_length,std::optional<std::uint32_t> split_frontier,
+    bool finalize_at_end,const CurrentLayerQueryBoundary* boundary);
+[[nodiscard]] PrefillChunkResult prefill_positioned_chunk(PrefillContext&,const PreparedPromptData&,
+    VisionPrefillSession*,std::uint32_t nominal_length,
+    std::optional<std::uint32_t> split_frontier,bool finalize_at_end,
+    const CurrentLayerQueryBoundary* boundary=nullptr);
+[[nodiscard]] PrefillChunkResult prefill_composed_chunk(PrefillContext&,
+    std::span<const TokenId> full_ids,std::uint32_t begin,const Tensor& embeddings,
+    std::span<const std::int32_t> positions,std::int32_t rope_delta,
+    const CurrentLayerQueryBoundary*);
 
 struct MtpBridgeInput {
     const Tensor* previous_hidden = nullptr;
@@ -234,6 +258,10 @@ void capture_ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t bat
 void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
                            ops::CausalAttentionExecutionEnvelope envelope,
                            DecodeGraphExecutable* executable);
+void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
+                           ops::CausalAttentionExecutionEnvelope envelope,
+                           DecodeGraphExecutable* executable,
+                           const CurrentLayerQueryBoundary* boundary);
 
 // Executes one exact-B MTP verification/alignment/proposal transaction. Each row may carry a
 // different current and next proposal extent while the model traversal remains batched. The
@@ -246,6 +274,9 @@ void capture_mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size,
 void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t verify_window,
                       std::uint32_t draft_window, MtpCausalAttentionEnvelopes envelopes,
                       DecodeGraphExecutable* executable);
+void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t verify_window,
+                      std::uint32_t draft_window, MtpCausalAttentionEnvelopes envelopes,
+                      DecodeGraphExecutable* executable,const CurrentLayerQueryBoundary*);
 
 [[nodiscard]] DFlashFeatureSink
 dflash_feature_sink(PrefillContext& state, DFlashFeatureSink::PrefillConsumer consume_prefill = {});
@@ -265,5 +296,22 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                          DFlashEnvelopes envelopes,
                          ops::CausalAttentionExecutionEnvelope target_envelope,
                          DecodeGraphExecutable* executable);
+void dflash_decode_batch(DFlashBatchContext&,std::int32_t batch_size,std::uint32_t k,
+    DFlashEnvelopes,ops::CausalAttentionExecutionEnvelope,DecodeGraphExecutable*,const CurrentLayerQueryBoundary*);
+
+// Explicit new-mode entries; existing Legacy and generic observers keep their
+// original proposal-width guards. Single-copy executes no neural noise.
+void dflash_decode_layerwise_copy_batch(DFlashBatchContext&,std::int32_t,std::uint32_t,
+    DFlashEnvelopes,ops::CausalAttentionExecutionEnvelope,const CurrentLayerQueryBoundary&);
+void dflash_decode_layerwise_mixed_copy_batch(DFlashBatchContext&,std::int32_t,std::uint32_t,
+    DFlashEnvelopes,ops::CausalAttentionExecutionEnvelope,const LayerwiseOutputBatchObserver&);
+// Capture/warmup is granted by stable Program storage; replay additionally
+// binds an already armed exact cohort. Neither entry borrows an eager callback.
+void capture_dflash_layerwise_graph_copy_batch(DFlashBatchContext&,std::int32_t,std::uint32_t,
+    DFlashEnvelopes,ops::CausalAttentionExecutionEnvelope,DecodeGraphDefinition&,
+    const LayerwiseGraphExecutionPermit&);
+void dflash_decode_layerwise_graph_copy_batch(DFlashBatchContext&,std::int32_t,std::uint32_t,
+    DFlashEnvelopes,ops::CausalAttentionExecutionEnvelope,DecodeGraphExecutable*,
+    const LayerwiseGraphExecutionPermit&);
 
 } // namespace ninfer::models::qwen3_5::execution

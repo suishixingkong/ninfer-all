@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "text/unicode.h"
+#include "runtime/generated_history.h"
 
 #include <algorithm>
 #include <array>
@@ -321,6 +322,8 @@ bool assistant_after_query(const std::vector<ChatMessage>& messages) {
 
 } // namespace
 
+bool is_real_user_message(const ChatMessage& message) { return real_user(message); }
+
 bool ChatMessage::has_media() const noexcept {
     return std::any_of(parts.begin(), parts.end(),
                        [](const ChatPart& part) { return part.kind != ChatPartKind::Text; });
@@ -372,6 +375,11 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         } else if (disable_effort_ == DisableEffort::Off) {
             context["reasoning_effort"] = "off";
         }
+    }
+    if (history::preparing) {
+        const auto eos = special_tokens_.find("eos_token");
+        history::preparing->template_eos = eos != special_tokens_.end() && eos->is_string()
+            ? std::string_view(eos->get_ref<const std::string&>()) : std::string_view{};
     }
     if (continuation) {
         const auto& final = messages.back();
@@ -668,6 +676,17 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         content_regions[i] = extent;
         if (extent) message_blocks[i] = containing_message(layout, *extent);
         if (message_blocks[i]) ++block_users[*message_blocks[i]];
+    }
+    for (std::size_t i = messages.size(); i > 0; --i) {
+        if (real_user(messages[i - 1])) {
+            // Ordinary tool continuation is append + Pressure, even on a cold
+            // session. Transport roles, rather than cached Q availability, decide.
+            const bool tools = std::any_of(messages.begin() + i, messages.end(),
+                [](const auto& message) { return message.role == ChatRole::Tool ||
+                    (message.role == ChatRole::User && !real_user(message)); });
+            if (!tools) result.memory_query = content_regions[i - 1];
+            break;
+        }
     }
     for (std::size_t i = 0; i < messages.size(); ++i) {
         if (!message_blocks[i]) continue;

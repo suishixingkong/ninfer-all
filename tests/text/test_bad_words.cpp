@@ -243,6 +243,18 @@ void test_with_grammar() {
     expect(!allowed(masks, 2, words, 'b') && allowed(masks, 2, words, 'c') &&
                !allowed(masks, 2, words, '0'),
            "after \"<a\" the grammar's mask loses 'b'");
+    auto suppressed = state->fork();
+    suppressed->suppress_token('b');
+    const auto forked = suppressed->fork();
+    forked->fill_masks(masks, std::vector<TokenId>{'<', 'a'});
+    expect(!allowed(masks, 1, words, 'b') && allowed(masks, 1, words, 'a') &&
+               allowed(masks, 2, words, 'c'),
+           "the suppressed token stays out of every reachable column after forking");
+    bool suppressed_refused = false;
+    try {
+        forked->accept(std::vector<TokenId>{'<', 'b'});
+    } catch (const GrammarViolation&) { suppressed_refused = true; }
+    expect(suppressed_refused, "a still-reachable token is suppressed in accept");
     bool refused = false;
     try {
         state->accept(std::vector<TokenId>{'<', 'a', 'b'});

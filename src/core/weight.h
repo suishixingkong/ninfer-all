@@ -75,6 +75,12 @@ struct Weight {
     // INT32 [K] input gather of a GGUF matrix whose stored columns are a permutation of its
     // input's: column c multiplies input element input_columns[c]. Null for every other matrix.
     const std::int32_t* input_columns = nullptr;
+
+    // Immutable GGUF NVFP4 preparation, owned by model execution Parameters. The global
+    // covers a gate/up pair where needed; each table records two bits per 16 weights.
+    float gguf_amax = 0.0F;
+    const std::uint8_t* fp4_choices = nullptr;
+    float fp4_choices_amax = 0.0F;
 };
 
 } // namespace ninfer

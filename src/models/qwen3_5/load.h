@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen3_5/model.h"
+#include "models/qwen3_5/program/planning/memory_statistics_options.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/startup.h"
 #include "ops/common/device_tier.h"
@@ -85,6 +86,11 @@ struct StageSizing {
     // every device.
     bool automatic_kv               = false;
     std::uint64_t kv_headroom_bytes = 0;
+    // MTP's separate layerwise scratch block follows its actual KV head shards.
+    bool layerwise_mtp_scratch = false;
+    // Exact statistics/capture/Query allocation recipe; the split remains an
+    // estimate and the final per-rank Program plan remains authoritative.
+    detail::MemoryStatisticsPlanning memory_statistics;
 };
 [[nodiscard]] std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
                                                               LoadOptions options,
@@ -120,6 +126,15 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                    const StageSizing& sizing, std::span<const std::int64_t> spare,
                    std::span<const double> speed, const std::filesystem::path& artifact_path,
                    const std::vector<ops::DeviceTier>& rank_tiers);
+// The layerwise MTP owner reserves one separate auxiliary scratch block. These
+// entries add its native page/table cost on rank 0 for a pipeline, or on the
+// owning KV head shards for tensor parallelism. Refit keeps the same accounting.
+[[nodiscard]] std::vector<std::uint32_t> default_layerwise_stage_layers(
+    const artifact::Reader&, LoadOptions, const StageSizing&,
+    std::span<const std::uint64_t> free_bytes);
+[[nodiscard]] std::vector<double> default_layerwise_tensor_split(
+    const artifact::Reader&, LoadOptions, const StageSizing&,
+    std::span<const std::uint64_t> free_bytes, std::span<const double> speed);
 // `materialize` makes the weight arenas suspendable when asked (see Model::release_device_weights).
 [[nodiscard]] std::unique_ptr<Model>
 materialize_model(LoadPlan&& plan, DeviceContext& device, const StartupObserver* observer = nullptr,

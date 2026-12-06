@@ -42,6 +42,9 @@ bool stored_as(const artifact::Binder& binder, const artifact::ParameterReferenc
 
 bool keeps_permission(const artifact::Binder& binder, const artifact::ParameterReference& reference,
                       ops::LinearPolicy policy) {
+    if (ops::allows_a8(policy) && stored_as(binder, reference, QType::T5_G128_FP16)) {
+        return true; // Integer tensor cores; independent of FP8/FP4 architecture support.
+    }
     switch (policy) {
     case ops::LinearPolicy::AllowA4:
         return kNvfp4A4Built && stored_as(binder, reference, QType::NVFP4);
@@ -92,6 +95,12 @@ void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> ra
                                    std::to_string(weight.rank));
         }
         if (rank_tiers[weight.rank] == ops::DeviceTier::Blackwell) { continue; }
+        const auto& parts = weight.reference.binding.parts;
+        bool t5 = !parts.empty();
+        for (const auto& part : parts) {
+            t5 = t5 && bindings.binder.reader().geometry(part.object).format == QType::T5_G128_FP16;
+        }
+        if (t5) { continue; }
         for (WeightUse& use : weight.uses) {
             if (use.policy == ops::LinearPolicy::AllowA8 ||
                 use.policy == ops::LinearPolicy::AllowA4) {
@@ -744,6 +753,24 @@ void Bindings::evict(WeightId id, std::uint32_t rank) {
     }
 }
 
+WeightId Bindings::auxiliary_on_rank(WeightId id, std::size_t rank) {
+    if (rank == 0) { return id; }
+    const auto key = std::pair{id.index, rank};
+    if (const auto found = auxiliary_ranks_.find(key); found != auxiliary_ranks_.end()) {
+        return found->second;
+    }
+    auto copy = at(id);
+    copy.reference.name += "/rank/" + std::to_string(rank);
+    copy.reference.device_replica = rank;
+    for (const auto& part : copy.reference.binding.parts) {
+        binder.replicate_device(part.object, rank);
+    }
+    const WeightId placed{weights.size()};
+    weights.push_back(std::move(copy));
+    auxiliary_ranks_.emplace(key, placed);
+    return placed;
+}
+
 void Bindings::place(WeightId id, std::size_t rank) {
     // Rank 0 is recorded too, so an object shared between a rank-0 layer and a later stage's layer
     // is refused as a conflicting placement instead of silently living on one of them.
@@ -754,6 +781,22 @@ void Bindings::place(WeightId id, std::size_t rank) {
         }
     }
     weights.at(id.index).rank = rank;
+    // Input permutations and Hadamard signs may be shared by layers on different devices.
+    // Retarget each Use to a rank-local immutable copy, deduplicated within that rank. Keep
+    // indices across pushes: creating a copy can reallocate the pending-weight vector.
+    const auto count = parameter.uses.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto signs = weights[id.index].uses[i].hadamard_signs;
+        const auto columns = weights[id.index].uses[i].input_columns;
+        if (signs) {
+            const auto placed = auxiliary_on_rank(*signs, rank);
+            weights[id.index].uses[i].hadamard_signs = placed;
+        }
+        if (columns) {
+            const auto placed = auxiliary_on_rank(*columns, rank);
+            weights[id.index].uses[i].input_columns = placed;
+        }
+    }
 }
 
 bool Bindings::transcode(WeightId id, QType target, std::string_view option) {

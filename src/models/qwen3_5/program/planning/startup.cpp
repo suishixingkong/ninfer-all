@@ -9,6 +9,9 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/frontend/graft.h"
+#include "models/qwen3_5/program/planning/prefill_contract.h"
+#include "models/qwen3_5/program/native_layerwise_staging.h"
+#include "models/qwen3_5/program/native_query_runner.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/text.h"
@@ -34,6 +37,8 @@
 #include "ninfer/ops/sliding_window_attention.h"
 #include "models/dspine/drafter.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/prompt_page_lse.h"
+#include "kvmem/layerwise_pressure.hpp"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/contract/rope_scaling.h"
 #include <algorithm>
@@ -152,13 +157,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         "Qwen3.5 StateImage slot count exceeds int32");
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
-    const std::uint32_t logical_pages  = page_count(plan.capacity);
+    const std::uint32_t logical_pages  = page_count(plan.kvmem_window_tokens ? plan.kvmem_window_tokens : plan.capacity);
     const std::uint32_t physical_pages = plan.main_page_groups;
     const std::uint64_t mtp_extra_pages =
         plan.features.mtp()
             ? static_cast<std::uint64_t>(plan.max_concurrency) *
-                  ((static_cast<std::uint64_t>(plan.draft_window - 1U) + kPagedKVPageSize - 1U) /
-                   static_cast<std::uint32_t>(kPagedKVPageSize))
+                  (plan.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise ? 1ULL :
+                   (static_cast<std::uint64_t>(plan.draft_window - 1U) + kPagedKVPageSize - 1U) /
+                    static_cast<std::uint32_t>(kPagedKVPageSize))
             : 0ULL;
     const std::uint32_t mtp_physical_pages = static_cast<std::uint32_t>(
         checked_i32(static_cast<std::uint64_t>(physical_pages) + mtp_extra_pages,
@@ -231,11 +237,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         mtp_kv_head_shares = kv_head_shares;
     }
     PersistentLayout out;
-    out.decoder = qwen3_5::plan_decoder_state(
-        builder_pointers, qwen3_5::DecoderStateSpec{
+    const qwen3_5::DecoderStateSpec decoder_spec{
                               .full_attention_layers = config.full_attention_layers,
                               .mtp_layers            = 1,
-                              .capacity              = plan.capacity,
+                              .capacity              = plan.kvmem_window_tokens ? plan.kvmem_window_tokens : plan.capacity,
                               .kv_heads = dimension(config.attention->num_key_value_heads),
                               .attention_head_dim = dimension(config.attention->head_dim),
                               .kv_storage         = plan.kv_storage,
@@ -248,7 +253,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                               .text_kv_position_ranks    = kv_position_ranks,
                               .mtp_kv_head_shares        = std::move(mtp_kv_head_shares),
                               .invariant_attention       = plan.invariant_attention,
-                          });
+                              .retain_raw_keys            = plan.kvmem.layerwise_compact_rope,
+                              .native_key_positions       = plan.kvmem.layerwise_compact_rope && !plan.kvmem.compact_rope_bf16_source,
+                          };
+    out.decoder = plan.features.mtp() && plan.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise
+        ? qwen3_5::plan_decoder_state_with_auxiliary_capacity(builder_pointers, decoder_spec,
+            qwen3_5::layerwise_mtp_auxiliary_capacity(decoder_spec.capacity))
+        : qwen3_5::plan_decoder_state(builder_pointers, decoder_spec);
     // The Program binds this pool's own planned geometry, so the Host page cost the RAM budget
     // trades against is priced from the plan rather than recovered from a constructed pool.
     out.host_kv_text_page_stride =
@@ -386,6 +397,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     }
 
     out.round = qwen3_5::begin_round_state_layout(
+<<<<<<< HEAD
         builder, qwen3_5::RoundStateSpec{
                      .hidden         = dimension(config.hidden_size),
                      .output_rows    = dimension(config.vocab_size),
@@ -399,9 +411,112 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .loop_columns = (parameters.text.loop && parameters.text.loop->contrasts())
                                          ? static_cast<std::uint32_t>(stage_boundary_columns(plan))
                                          : 0U});
+=======
+        builder, qwen3_5::RoundStateSpec{.hidden         = dimension(config.hidden_size),
+                                         .output_rows    = dimension(config.vocab_size),
+                                         .batch_capacity = plan.max_concurrency,
+                                         .draft_window   = plan.draft_window,
+                                         .verify_window  = widest_verify_window(plan),
+                                         .backend        = plan.speculative_backend,
+                                         .causal_scoring = plan.causal_scoring,
+                                         .logits_dtype = execution::target_logits_dtype(parameters.text.output_head),
+                                         .layerwise_copy_pack_drafts =
+                                             plan.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise &&
+                                             plan.speculative_backend==SpeculativeBackend::DFlash2 &&
+                                             plan.max_concurrency>1 && plan.ngram_draft_window &&
+                                             plan.ngram_draft_window<plan.draft_window
+                                                 ?plan.ngram_draft_window:0U});
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
+    if (plan.kvmem_window_tokens) {
+        const MemoryStatisticsPlanning statistics_plan{
+            .capacity = plan.capacity,
+            .window_tokens = plan.kvmem_window_tokens,
+            .prefill_chunk = static_cast<std::uint32_t>(effective_prefill_chunk),
+            .verify_window = widest_verify_window(plan),
+            .max_concurrency = plan.max_concurrency,
+            .query_max_tokens = plan.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise ? 0U :
+                (plan.kvmem.query_max_tokens ? plan.kvmem.query_max_tokens : plan.capacity),
+            .mean_query = plan.kvmem.recall_strategy==kvmem::RecallStrategy::Legacy && plan.kvmem.query_meanq_cosine,
+            .layerwise_graph_capture = plan.use_cuda_graph && plan.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise,
+            .mean_block_tokens = plan.kvmem.mean_key_block_tokens()};
+        out.memory_statistics.resize(ranks);
+        if (parameters.text.tensor_parallel()) {
+            for (std::size_t rank = 0; rank < ranks; ++rank) {
+                const auto& share = parameters.text.tensor_shares.at(rank);
+                if (share.attention_positions) {
+                    throw std::invalid_argument("KVMem tensor attention supports heads only");
+                }
+                auto& stats = out.memory_statistics[rank];
+                stats.layers = share.kv_head_end > share.kv_head_begin ? config.full_attention_layers : 0;
+                stats.key_offset = share.kv_head_begin * config.attention->head_dim;
+                stats.query_offset = stats.key_offset * config.attention->num_attention_heads /
+                                     config.attention->num_key_value_heads;
+            }
+        } else {
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
+                if (config.layer_types[layer] == MixerKind::FullAttention) {
+                    ++out.memory_statistics[parameters.text.layers[layer].rank].layers;
+                }
+            }
+        }
+        // The single-device eager kernel writes every sampled row. Reuse the
+        // existing scratch allocation and keep normalization/readback batches at 64.
+        std::uint32_t page_lse_rows = 64;
+        if (ranks == 1 && plan.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise &&
+            ops::prefill_page_lse_reuse_enabled()) {
+            const auto width = std::min(statistics_plan.prefill_chunk, statistics_plan.capacity);
+            const auto stride = kvmem::LayerwisePrefillOptions{}.stride;
+            if (width && stride) page_lse_rows = std::max(page_lse_rows, 1 + (width - 1) / stride);
+        }
+        std::uint32_t first_layer = 0;
+        for (std::size_t rank = 0; rank < ranks; ++rank) {
+            auto& stats = out.memory_statistics[rank];
+            stats.first_layer = parameters.text.tensor_parallel() ? 0 : first_layer;
+            first_layer += stats.layers;
+            if (!stats.layers) { continue; }
+            const TextConfig share_config = parameters.text.tensor_parallel()
+                ? qwen3_5::tensor_parallel_share(config, parameters.text.tensor_shares.at(rank))
+                : config;
+            const auto& attention = *share_config.attention;
+            plan_memory_statistics_shard(stats, statistics_plan, attention.key_width(),
+                attention.query_width(), attention.num_attention_heads,
+                [&](MemoryStatisticsOwner, DType dtype,
+                    std::initializer_list<std::int32_t> shape, const char* label) {
+                    return add_tensor(builders[rank], dtype, shape, label);
+                }, page_lse_rows);
+        }
+        // Prefill sets the origin on rank 0; the stage control block carries it onward.
+        plan_memory_statistics_rank0(out.memory_statistics.front(), out.memory_query_workspace,
+            statistics_plan, config.attention->num_attention_heads,
+            config.attention->num_key_value_heads, config.attention->head_dim,
+            [&](MemoryStatisticsOwner, DType dtype,
+                std::initializer_list<std::int32_t> shape, const char* label) {
+                return add_tensor(builder, dtype, shape, label);
+            });
+        if (plan.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+            const auto query_chunk=native_query_tile_capacity(static_cast<std::uint32_t>(effective_prefill_chunk));
+            const auto bytes=plan.speculative_backend==SpeculativeBackend::Mtp?
+                native_query_mtp_device_bound(config,query_chunk,plan.features.vision?3u:1u):
+                native_query_device_bound(config,query_chunk,plan.features.vision?3u:1u);
+            out.memory_layerwise_query_storage=add_tensor(builder,DType::I8,{dimension(bytes)},"layerwise stable Query planes");
+            out.memory_layerwise_extra_storage.reserve(ranks-1);
+            out.memory_layerwise_extra_workspace.resize(ranks-1);
+            for (std::size_t rank=1;rank<ranks;++rank) {
+                out.memory_layerwise_extra_storage.push_back(add_tensor(builders[rank],DType::I8,
+                    {dimension(bytes)},"layerwise stable stage Query planes"));
+                if (!parameters.text.tensor_parallel() && out.memory_statistics[rank].layers) {
+                    const auto score_bytes=kvmem::PageSoftmaxCuda::workspace_bytes(
+                        (std::uint64_t(plan.capacity)+statistics_plan.mean_block_tokens-1)/statistics_plan.mean_block_tokens,
+                        config.attention->num_attention_heads,config.attention->num_key_value_heads,config.attention->head_dim);
+                    out.memory_layerwise_extra_workspace[rank-1]=add_tensor(builders[rank],DType::U8,
+                        {dimension(score_bytes)},"layerwise stage page-softmax workspace");
+                }
+            }
+        }
+    }
     if (plan.causal_scoring) {
         const auto tile = static_cast<std::int32_t>(
             causal_score_tile(execution::target_logits_dtype(parameters.text.output_head)));
@@ -414,7 +529,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                              {dimension(parameters.model.resources().public_token_count),
                                               static_cast<std::int32_t>(plan.max_concurrency)},
                                              "sampling token counts");
-        if (plan.structured_output) {
+        { // Every generation lane can receive an explicitly constrained tool request.
             out.grammar_masks =
                 add_tensor(builder, DType::I32,
                            {static_cast<std::int32_t>(
@@ -495,9 +610,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     return out;
 }
 
-WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
-    const auto& parameters   = *plan.parameters;
-    const auto& config       = parameters.model.config().text;
+WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
+    auto plan = source_plan;
+    if (plan.kvmem_window_tokens) { plan.capacity = plan.kvmem_window_tokens; }
+    const auto& parameters = *plan.parameters;
+    const auto& config     = parameters.model.config().text;
     const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
 
     const std::uint32_t chunk_u32 = std::min(plan.prefill_chunk, plan.capacity);
@@ -543,6 +660,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         .max_visible_keys       = plan.capacity,
         .wide_verification      = plan.ngram_draft_window > 15,
         .invariant_segment_keys = segment_keys};
+    const auto auxiliary_capacity=plan.features.mtp() &&
+        plan.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise
+        ?qwen3_5::layerwise_mtp_auxiliary_capacity(plan.capacity):plan.capacity;
+    auto auxiliary_envelope=text_envelope,auxiliary_verify_envelope=verify_envelope;
+    auxiliary_envelope.max_visible_keys=auxiliary_capacity;
+    auxiliary_verify_envelope.max_visible_keys=auxiliary_capacity;
 
     const auto matrix  = [](WorkspaceLayoutBuilder& layout, DType dtype, std::int32_t rows,
                            std::int32_t tokens) { (void)layout.alloc(dtype, {rows, tokens}); };
@@ -554,7 +677,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto finish = [](const WorkspaceLayoutBuilder& layout) { return layout.peak_bytes(1); };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
-        (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.vision ? 3 : 0,
+        (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.vision ? 3 : (plan.kvmem_window_tokens ? 1 : 0),
                                             plan.features.vision ? tokens : 0,
                                             plan.features.host_staged_vision());
     };
@@ -944,7 +1067,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         (void)workspace::mtp_attention_results(layout, config, tokens);
         if (plan.mtp_attention_window.keys != 0) {
             (void)workspace::paged_kv_window(
-                layout, static_cast<std::int32_t>(page_count(plan.capacity)), tokens, 1);
+                layout, static_cast<std::int32_t>(page_count(auxiliary_capacity)), tokens, 1);
         }
         scratch(layout, ops::causal_softmax_attention_workspace_capacity_bytes(
                             {dimension(config.attention->head_dim),
@@ -1022,7 +1145,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                             {dimension(config.attention->head_dim),
                              dimension(config.attention->num_attention_heads),
                              dimension(config.attention->num_key_value_heads)},
-                            plan.kv_storage, text_envelope, 1, 1, 1));
+                            plan.kv_storage, auxiliary_envelope, 1, 1, 1));
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         mtp_post_mixer(layout, 1, 1);
@@ -1110,16 +1233,16 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         mtp_prefill_chunk(mtp_prefill, 1, chunk, plan.features.vision);
         for (std::int32_t i = 1; i < drafts; ++i) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), 1);
-            mtp_full_call(mtp_prefill, 1, text_envelope, true);
+            mtp_full_call(mtp_prefill, 1, auxiliary_envelope, true);
         }
         out.mtp_prefill = finish(mtp_prefill);
 
         WorkspaceLayoutBuilder mtp_batch;
-        mtp_full_call(mtp_batch, verify, verify_envelope, false);
+        mtp_full_call(mtp_batch, verify, auxiliary_verify_envelope, false);
         WorkspaceLayoutBuilder mtp_ar;
-        mtp_full_call(mtp_ar, 1, text_envelope, true);
+        mtp_full_call(mtp_ar, 1, auxiliary_envelope, true);
         WorkspaceLayoutBuilder mtp_align;
-        mtp_full_call(mtp_align, 1, text_envelope, false);
+        mtp_full_call(mtp_align, 1, auxiliary_envelope, false);
         WorkspaceLayoutBuilder mtp_proposal;
         proposal_scratch(mtp_proposal, 1);
         const std::size_t accept = ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
@@ -1159,13 +1282,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 (void)workspace::mtp_attention_results(layout, config, tokens);
                 if (plan.mtp_attention_window.keys != 0) {
                     (void)workspace::paged_kv_window(
-                        layout, static_cast<std::int32_t>(page_count(plan.capacity)), width, batch);
+                        layout, static_cast<std::int32_t>(page_count(auxiliary_capacity)), width, batch);
                 }
                 scratch(layout, ops::causal_softmax_attention_workspace_capacity_bytes(
                                     {dimension(config.attention->head_dim),
                                      dimension(config.attention->num_attention_heads),
                                      dimension(config.attention->num_key_value_heads)},
-                                    plan.kv_storage, verify_envelope, batch, width, width));
+                                    plan.kv_storage, auxiliary_verify_envelope, batch, width, width));
                 (void)workspace::mtp_post_attention(layout, config, tokens);
                 mtp_post_mixer(layout, tokens, tokens);
             };
@@ -1308,12 +1431,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     };
                     const auto finish_branch = [&](bool attention_branch) {
                         if (fused) {
-                            scratch(layout,
-                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                        dimension(attention_branch
-                                                      ? draft->attention.query_width()
-                                                      : draft->intermediate_size),
-                                        width, width, batch, batch));
+                            for (const auto& block : parameters.draft->layers) {
+                                const auto& weight = (attention_branch ? block.output : block.mlp.down).weight;
+                                scratch(layout,
+                                        ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                            weight.qtype, weight.k, width, width, batch, batch));
+                            }
                             return;
                         }
                         auto inner = layout.scope();
@@ -1547,6 +1670,17 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         parameters.model.config().text.full_attention_layers == 0) {
         throw std::invalid_argument("Qwen3.5 Program requires at least one full-attention layer");
     }
+    if (options.kvmem.layerwise_compact_rope) {
+        (void) options.kvmem.rope_reuse_limit(options.kv_cache);
+        const auto& text = parameters.model.config().text;
+        if (device.size() != 1 || !text.rope_parameters ||
+            text.rope_parameters->rotary_dim != 64 ||
+            text.rope_parameters->rope_theta != 1.0e7F ||
+            runtime::resolve_rope_scaling(options, text.max_position_embeddings,
+                                          runtime::kQwen35RopeScaling).yarn.active()) {
+            throw std::invalid_argument("--kvmem-re-rope requires the unscaled Qwen rotary geometry (64D, theta 1e7)");
+        }
+    }
     if (parameters.model.options() != models::load_options(options)) {
         throw std::invalid_argument(
             "loaded components do not match the requested execution options");
@@ -1564,9 +1698,7 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             kPositionExtension * parameters.model.config().text.max_position_embeddings) {
         throw std::invalid_argument("max_context exceeds the configured position capacity");
     }
-    if (options.prefill_chunk == 0 || options.prefill_chunk % kPrefillChunkAlignment != 0) {
-        throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
-    }
+    validate_native_prefill_chunk(options.prefill_chunk,options.kvmem.recall_strategy);
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("max_concurrency must be in [1," +
                                     std::to_string(kMaximumConcurrency) + "]");
@@ -1597,13 +1729,14 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                                     " but " + std::to_string(device.size()) +
                                     " devices are attached");
     }
-    const std::uint32_t logical_pages = page_count(options.max_context);
+    const std::uint32_t logical_pages = page_count(options.kvmem.device_tokens()
+        ? options.kvmem.device_tokens() : options.max_context);
     const std::uint32_t minimum_pages = std::max(logical_pages, options.max_concurrency);
     const std::uint64_t maximum_pages64 =
         maximum_main_page_groups(options.max_concurrency, logical_pages, options.context_cache);
     switch (options.kv_capacity.mode) {
     case KvCapacityMode::Explicit: {
-        if (options.kv_capacity.explicit_tokens < options.max_context) {
+        if (!options.kvmem.device_tokens() && options.kv_capacity.explicit_tokens < options.max_context) {
             throw std::invalid_argument("kv_capacity must be at least max_context");
         }
         const std::uint32_t requested_pages = page_count(options.kv_capacity.explicit_tokens);
@@ -1742,6 +1875,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     auto impl                 = std::make_unique<SequencePlanImpl>();
     impl->parameters          = inputs.parameters;
     impl->capacity            = inputs.capacity;
+    impl->kvmem_window_tokens = inputs.kvmem_window_tokens;
+    impl->kvmem = inputs.kvmem;
     impl->main_page_groups    = main_page_groups;
     impl->kv_capacity         = static_cast<std::uint32_t>(checked_i32(
         static_cast<std::uint64_t>(main_page_groups) * static_cast<std::uint32_t>(kPagedKVPageSize),
@@ -1821,27 +1956,50 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             kMeasuredDraftGraphClassBytes *
             std::max<std::size_t>(impl->parameters->text.layers.size(), 64) / 64;
         if (impl->speculative_backend == SpeculativeBackend::None) {
+            if (impl->kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+                impl->graph_allowance_bytes=0;
+                const auto targets=layerwise_graph_target_geometries(*impl->parameters);
+                for (std::uint32_t batch=1;batch<=impl->max_concurrency;++batch)
+                    impl->graph_allowance_bytes=checked_add(impl->graph_allowance_bytes,graph_topology_allowance(
+                        layerwise_ordinary_graph_profiles(impl->kvmem_window_tokens,batch,targets,impl->kv_storage),
+                        [](GraphExecutionProfile) {return 12ULL*kMiB;},"ordinary actual-B graph allowance"),
+                        "ordinary actual-B graph allowance");
+            } else {
             impl->graph_allowance_bytes = checked_mul(
                 graph_topology_allowance(
-                    ordinary_graph_profiles(impl->capacity, attention_geometry, impl->kv_storage),
+                    ordinary_graph_profiles(impl->kvmem_window_tokens ? impl->kvmem_window_tokens : impl->capacity, attention_geometry, impl->kv_storage),
                     [](GraphExecutionProfile) { return 12ULL * kMiB; },
                     "ordinary graph allowance"),
+<<<<<<< HEAD
                 graph_rows(impl->max_concurrency), "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             // Adaptive MTP captures one graph set per verification width it can select, and copy
             // rounds one more at the ngram window, for every batch size of at most
             // kMaximumGraphRows rows: a wider round runs ordinary and uncaptured.
             const auto family_allowance = [&](std::uint32_t verify_window) {
+=======
+                impl->max_concurrency, "ordinary exact-b graph allowance");
+            }
+        } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
+            // Adaptive MTP captures one graph set per verification width it can select, and copy
+            // rounds one more at the ngram window for every batch size they admit.
+            const auto family_allowance = [&](std::uint32_t verify_window,std::uint32_t batch) {
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
                 const auto profiles =
-                    mtp_graph_profiles(impl->capacity, verify_window, impl->draft_window,
+                    impl->kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise
+                    ?layerwise_mtp_graph_profiles({impl->kvmem_window_tokens,static_cast<std::uint32_t>(
+                        checked_add(impl->kvmem_window_tokens,64U,"MTP graph auxiliary capacity"))},
+                        verify_window,impl->draft_window,layerwise_graph_target_geometries(*impl->parameters),attention_geometry,impl->kv_storage,batch)
+                    :mtp_graph_profiles(impl->kvmem_window_tokens ? impl->kvmem_window_tokens : impl->capacity, verify_window, impl->draft_window,
                                        attention_geometry, impl->kv_storage);
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) -> std::size_t {
                         if (inputs.measured_graph_price) { return measured_draft_class; }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
-                            impl->capacity, static_cast<std::uint64_t>(profile.max) +
-                                                verify_window + impl->draft_window);
+                            impl->kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise?
+                                std::uint64_t(impl->kvmem_window_tokens)+64U:impl->capacity,
+                            static_cast<std::uint64_t>(profile.max) + verify_window + impl->draft_window);
 #ifdef NINFER_SM8X_COMPAT
                         if (final_visible <= 4096) {
                             // The reduced-startup graph set still consumes 35.8 MiB at C1/K3 and
@@ -1859,11 +2017,22 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             const std::uint32_t first_window = impl->mtp_policy == MtpDraftPolicy::Adaptive
                                                    ? mtp_minimum_adaptive_window(impl->draft_window)
                                                    : impl->draft_window;
+            if (impl->kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+                impl->graph_allowance_bytes=0;
+                for (std::uint32_t batch=1;batch<=impl->max_concurrency;++batch) {
+                    for (std::uint32_t verify=first_window;verify<=impl->draft_window;++verify)
+                        impl->graph_allowance_bytes=checked_add(impl->graph_allowance_bytes,
+                            family_allowance(verify,batch),"layerwise actual-B MTP graph allowance");
+                    if (impl->ngram_draft_window && (impl->ngram_draft_window<=15U || batch==1U))
+                        impl->graph_allowance_bytes=checked_add(impl->graph_allowance_bytes,
+                            family_allowance(impl->ngram_draft_window,batch),"layerwise actual-B copy graph allowance");
+                }
+            } else {
             std::size_t per_batch_allowance  = 0;
             for (std::uint32_t verify_window = first_window; verify_window <= impl->draft_window;
                  ++verify_window) {
                 per_batch_allowance = checked_add(
-                    per_batch_allowance, family_allowance(verify_window), "MTP graph allowance");
+                    per_batch_allowance, family_allowance(verify_window,1U), "MTP graph allowance");
             }
             impl->graph_allowance_bytes =
                 checked_mul(per_batch_allowance, graph_rows(impl->max_concurrency),
@@ -1873,23 +2042,25 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     impl->ngram_draft_window > 15U ? 1U : graph_rows(impl->max_concurrency);
                 impl->graph_allowance_bytes =
                     checked_add(impl->graph_allowance_bytes,
-                                checked_mul(family_allowance(impl->ngram_draft_window),
+                                checked_mul(family_allowance(impl->ngram_draft_window,1U),
                                             copy_batches, "ngram MTP graph allowance"),
                                 "MTP exact-b graph allowance");
+            }
             }
         } else {
             // Each DFlash family's profiles are captured at the family's own window for every
             // batch size, on the one frame viewed at that width.
             const auto class_allowance = [&](std::uint32_t batch_size, std::uint32_t window) {
                 const std::uint32_t width = window;
+                const auto target_capacity=impl->kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise?impl->kvmem_window_tokens:impl->capacity;
                 const auto profiles = dflash_graph_profiles(impl->speculative_backend,
-                                                            impl->capacity, width, batch_size);
+                                                            target_capacity, width, batch_size);
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) -> std::size_t {
                         if (inputs.measured_graph_price) { return measured_draft_class; }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
-                            impl->capacity, static_cast<std::uint64_t>(profile.max) + width + 1ULL);
+                            target_capacity, static_cast<std::uint64_t>(profile.max) + width + 1ULL);
                         return (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
                     },
                     "DFlash graph allowance");
@@ -2100,6 +2271,7 @@ bool measured_graph_price(const DeviceContext& device) {
 std::uint32_t effective_prefill_chunk(const execution::Parameters& parameters,
                                       const EngineOptions& options) {
     const std::uint32_t requested = std::min(options.prefill_chunk, options.max_context);
+    if (options.kvmem.device_tokens()) { return requested; }
     static const bool align = [] {
         const char* value = std::getenv("NINFER_PREFILL_ALIGN");
         return value == nullptr || value[0] != '0';
@@ -2150,7 +2322,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .steering_adapters          = static_cast<std::uint32_t>(options.lora_adapters.size()),
         .steering_vectors           = !options.control_vectors.empty(),
     };
-    const std::uint32_t logical_pages = page_count(inputs.capacity);
+    inputs.kvmem_window_tokens = static_cast<std::uint32_t>(options.kvmem.device_tokens());
+    inputs.kvmem = options.kvmem;
+    const std::uint32_t logical_pages = page_count(inputs.kvmem_window_tokens ? inputs.kvmem_window_tokens : inputs.capacity);
     // Injected graft prefixes hold their Main pages for good, on top of what requests use.
     const std::uint64_t minimum_pages64 =
         static_cast<std::uint64_t>(std::max(logical_pages, inputs.max_concurrency)) +
@@ -2236,6 +2410,20 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         }
     }
     return planner;
+}
+
+std::unique_ptr<SequencePlanImpl>
+make_graph_probe_plan(const execution::Parameters& parameters, DeviceContext& device,
+                      const EngineOptions& options) {
+    auto planner = make_sequence_planner_impl(parameters, device, options, 0);
+    auto inputs = planner->inputs;
+    // Match the window used by prepare_graphs(), including the n-gram graph family.
+    // This is a full physical window, not one dummy page: graph preparation runs kernels.
+    if (inputs.kvmem_window_tokens && inputs.kvmem_window_tokens < inputs.capacity) {
+        inputs.capacity = inputs.kvmem_window_tokens;
+    }
+    const auto pages = std::max(page_count(inputs.capacity), inputs.max_concurrency);
+    return build_sequence_candidate(inputs, pages);
 }
 
 std::unique_ptr<SequencePlanImpl>

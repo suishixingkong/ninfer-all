@@ -7,6 +7,8 @@ target_link_libraries(ninfer_ops PUBLIC ninfer_core)
 # ops/linear_swiglu/q4cublas/w4_cublas_prefill.h for why that route exists.
 target_link_libraries(ninfer_ops PRIVATE ${NINFER_CUBLAS_TARGET})
 
+target_link_libraries(ninfer_ops PRIVATE CUDA::cublas CUDA::cublasLt)
+>
 # Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from
 # producer to consumer warpgroups. RDC makes ptxas discard that contract. These
 # self-contained kernels therefore use a non-RDC archive and host launchers.
@@ -23,7 +25,10 @@ if(NINFER_ARCH_BLACKWELL)
   target_link_libraries(ninfer_ops PRIVATE ninfer_nvfp4_non_rdc)
 endif()
 
+target_sources(ninfer_ops PRIVATE wrapper/linear_swiglu_add.cpp)
+
 include(basic_sources.cmake)
+include("${CMAKE_CURRENT_LIST_DIR}/token_sums/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/attn_input_proj/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/candidate_selector/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/context_kv_materialize/sources.cmake")
@@ -132,5 +137,7 @@ if(NINFER_WINDOWS_KERNEL_DLL)
   ninfer_export_archive_instantiations(ninfer_kernels ninfer_small_t_i8 "launch_small_t_i8_[a-z0-9]+"
     ${NINFER_SMALL_T_I8_INSTANTIATIONS})
   target_link_libraries(ninfer_kernels PRIVATE ninfer_core ${NINFER_CUDART_TARGET} ${NINFER_CUBLAS_TARGET})
-  target_link_libraries(ninfer_ops PRIVATE ninfer_kernels)
+
+  target_link_libraries(ninfer_kernels PRIVATE ninfer_core ${NINFER_CUDART_TARGET} CUDA::cublas CUDA::cublasLt)
+>  target_link_libraries(ninfer_ops PRIVATE ninfer_kernels)
 endif()

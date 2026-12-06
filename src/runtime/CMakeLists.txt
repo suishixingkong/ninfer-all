@@ -44,12 +44,13 @@ add_library(ninfer_runtime_support STATIC
   prefix_cache/tap_planner.cpp
 )
 ninfer_internal_includes(ninfer_runtime_support)
-target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core ninfer_ops PRIVATE ninfer::json)
+target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core ninfer_ops kvmem PRIVATE ninfer::json)
 # Calibrated device profiles record the build id (engine/device_profile_build_id.cpp).
 ninfer_stamp_build_id(ninfer_runtime_support)
 
 # Public Engine and common contracts; model execution remains in the model layer.
 add_library(ninfer_engine STATIC
+  engine/budget_plan.cpp
   engine/model_instance.cpp
   engine/qwen4_exp_core.cpp
   engine/gemma4_core.cpp
@@ -62,6 +63,9 @@ add_library(ninfer_engine STATIC
 )
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
+# EngineOptions exposes the shared strategy/resource types in its public API.
+# Export their actual headers to applications and SDK consumers as well.
+target_link_libraries(ninfer_engine PUBLIC kvmem)
 target_link_libraries(ninfer_engine PRIVATE
   ninfer_calibration
   ninfer_model_runtime

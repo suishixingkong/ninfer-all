@@ -6,11 +6,16 @@
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "kvmem/cli_options.h"
+#include "kvmem/token_options.hpp"
+#include "runtime/speculative_limits.h"
+#include "product/cuda_memory_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
 #include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
+#include "product/kvmem_cli_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -216,13 +221,65 @@ std::string serve_usage_text(const char* argv0) {
            "  Every switch below also takes a --no- form, which turns it off.\n"
            "\n"
            "MODEL & CONTEXT\n"
+           "  --kvmem / --no-kvmem          enable/disable KVMem (default off; positive B enables)\n"
+           "  --ngram-arbitration on|off    yield gate for copy versus neural drafts (default on)\n"
+           "  --kvmem-budget N              positive selected history B (default 32768), rounded down to 64\n"
+           "  --kvmem-recall-strategy NAME  legacy (default) | layerwise current-layer Query/Pressure\n"
+           "  --kvmem-layerwise-mtp-history NAME  upstream-global | first-layer; default first-layer for layerwise MTP\n"
+           "                                layerwise sink/recent defaults resolve once at startup B; explicit 0 stays 0\n"
+           "  --kvmem-layerwise-activation-ram-mib N  bounded Query activation RAM (default 256)\n"
+           "  --kvmem-layerwise-activation-disk-mib N bounded Query activation SSD (default 0)\n"
+           "  --kvmem-layerwise-staging-mib auto|N  Query/KV transfer staging in MiB (default auto)\n"
+           "  --kvmem-layerwise-score-tokens N   Mean-K statistics per 64-token page: 32 or 64 (default 64)\n"
+           "  --kvmem-re-rope                    Rotate KVMem keys at compact positions\n"
+           "  --kvmem-re-rope-source MODE        native (default) or bf16 reference\n"
+           "  --kvmem-re-rope-reuse-limit N      Resident moves before reload (default by KV format)\n"
+           "  --kvmem-layerwise-half-reduce MODE   32-token half-page scores: sum (default) or max\n"
+           "  --kvmem-layerwise-unique-query-anchor    keep a long unique exact match within the history budget\n"
+           "  --kvmem-layerwise-checkpoint-target N    retained hot checkpoints per instance (default 10, 1..256)\n"
+           "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking  sample decode attention inside <think> for layerwise Pressure (default on)\n"
+           "  --kvmem-layerwise-metadata-mib auto|N    model-sized budget or hard cap in MiB (default auto)\n"
+           "  --kvmem-layerwise-activation-metadata-mib N bounded tape descriptors (default 128)\n"
+           "  --kvmem-query-replay-max-tokens N  complete Query replay cap (default 0: unlimited)\n"
+            "  --kvmem-query-scorer NAME    page-softmax (default) | meanq-cosine\n"
+            "  --kvmem-score-agg MODE       mean | max (default: page-softmax mean, cosine max)\n"
+            "  --kvmem-lrfu / --no-kvmem-lrfu  Query history (default on only for cosine)\n"
+            "  --kvmem-lrfu-lambda X        history decay in [0,1] (default 0.5)\n"
+            "  --kvmem-lrfu-top-frac X      history hit fraction in (0,1] (default 0.9)\n"
+            "  --kvmem-graph-alpha X        Query propagation in [0,1] (default: page-softmax 0.2; cosine 0)\n"
+            "  --kvmem-capabilities         Print model-free console capability JSON and exit\n"
+           "  --kvmem-query-max-tokens N  Query scoring tail cap (default 0: full Query)\n"
+            "  --kvmem-gen-reserve N         positive append workspace R (default 1024), rounded down to 64\n"
+           "  --kvmem-host-mib N            positive Host native KV payload budget H, MiB (default 16384)\n"
+           "  --kvmem-sink-tokens N         always-kept prefix; omitted/0/auto = unified auto\n"
+           "                                (1% B in [1024,2048], <= B/4, >= 1 page); positive rounds up\n"
+           "  --kvmem-recent-tokens N       always-kept newest suffix; omitted/0/auto = unified auto\n"
+           "                                (symmetric with sink); positive values round up to 64-token pages\n"
+           "                                DFlash2 raises this to its draft ring (usually 2048);\n"
+           "                                B must hold sink plus the effective recent span\n"
+           "  --kvmem-sessions N            inactive histories, 1..16 (default 4); active requests excluded\n"
+           "  --kvmem-cache-min-tokens N    minimum complete restorable history to retain (default 0, disabled)\n"
+           "  --kvmem-disk-path PATH        Ephemeral active/idle KV spill directory\n"
+           "  --kvmem-disk-mib N            Shared SSD payload quota D, MiB; 0 = off (default)\n"
+           "                                KVMem uses B+R device tokens and its own\n"
+           "                                verified history reuse; BF16/INT8/FP8/NVFP4/K8V4,\n"
+           "                                RK8V4/RK4V4/RK4V4-E8/RK2V4-E8,\n"
+           "                                1..8 text or Vision lanes (overlay on one GPU),\n"
+           "                                ordinary/fixed/adaptive MTP1..15 or DFlash2 1..15;\n"
+           "                                ngram1..63,\n"
+           "                                C2..8 automatically cap ngram at 15;\n"
+           "                                ngram text/images use all nine KV formats,\n"
+           "                                SSD: process-local active/idle tiering; fast prefill supports\n"
+           "                                INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 text/images\n"
+           "  --kvmem-verify-transfers      check restored KV/GDN bytes (diagnostic)\n"
            "  --max-context N               logical context ceiling of each request (default\n"
            "                                8192)\n"
            "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1); at\n"
            "                                most 8 with --spec and for the families with an\n"
            "                                Engine core of their own; auto: the most whose\n"
            "                                states and --max-context KV windows fit\n"
-           "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
+           "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128 (and\n"
+           "                                KVMem R)\n"
            "                                (default 1024; 4096 for native MoE experts\n"
            "                                in host memory or files; 2048 for\n"
            "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
@@ -246,8 +303,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                metadata.name\n"
            "  --chat-template FILE          replace the artifact's chat template at startup\n"
            "  --device N                    CUDA device index (default 0)\n"
-           "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
-           "                                excludes --device\n"
+           "  --devices A,B,...             one pipeline stage per listed device, 2..8\n"
+           "                                (Linux/Windows); excludes --device\n"
            "  --stage-layers A,B,...        layers per stage in --devices order (default:\n"
            "                                split by free memory)\n"
            "  --tensor-parallel             the --devices share every layer: GDN heads, KV\n"
@@ -336,6 +393,26 @@ std::string serve_usage_text(const char* argv0) {
            "  --rope-scaling-original-context N\n"
            "                                the interpolation threshold (default: the\n"
            "                                model's native window)\n"
+           "  --cuda-memory-policy MODE    behavior when dedicated GPU memory is insufficient:\n"
+           "    default                     plan against CUDA-reported free memory; ordinary\n"
+           "                                driver behavior, no dedicated-residency guarantee\n"
+           "    mixed                       attempt requested allocations beyond CUDA free;\n"
+           "                                allow Windows to borrow system RAM for device data.\n"
+           "                                Placement is driver-managed, not forced to Shared;\n"
+           "                                inference may become much slower. Auto KV is capped\n"
+           "                                at one page-rounded context window per concurrent\n"
+           "                                request; allocation failure is reported, not retried\n"
+           "    strict                      require observed dedicated-VRAM residency; equals\n"
+           "                                strict-64-128 (64 MiB reserve, 128 MiB probe step)\n"
+           "    strict-RESERVE-STEP          customize both values in MiB; RESERVE >= 0,\n"
+           "                                STEP 1..16384. Example: strict-128-64. Reserve is\n"
+           "                                verified at startup, not permanently locked; step\n"
+           "                                controls probes, final device arenas stay contiguous\n"
+           "                                strict selects its required cache automatically.\n"
+           "                                --host-cache-mib independently sizes CPU context\n"
+           "                                retention, not device-data system-RAM fallback.\n"
+           "                                mixed/strict: Windows single-GPU text, no WDDM mode;\n"
+           "                                no model suspend, router, grafts or qwen4_exp.\n"
            "  --wddm-evictable-budget       Windows builds: budget against dedicated\n"
            "                                memory, committing arenas at startup\n"
            "\n"
@@ -583,8 +660,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --ngram-draft-tokens N        copy up to N tokens (1..63) per round from\n"
            "                                earlier prompt, tool-result or output text,\n"
            "                                verified alongside --spec; on with 15 whenever\n"
-           "                                --spec is set, 0 disables it, above 15 needs\n"
-           "                                --max-concurrency 1\n"
+           "                                --spec is set, 0 disables it; widths above 15\n"
+           "                                automatically reduce to 15 with concurrency >1\n"
            "  --ngram-min-match N           shortest match a copy is drawn from, 4..64\n"
            "                                (default 12)\n"
            "  --ngram-archive-mib N         keep finished requests' copy sources in RAM for\n"
@@ -597,7 +674,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                which has no drafter, and DeepSeek-V4.1 without\n"
            "                                it): the last N tokens are matched against the\n"
            "                                sequence so far and what followed is proposed\n"
-           "                                (default 0: off)\n"
+           "                                (default 0: off; disabled with KVMem)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
@@ -609,6 +686,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+           "  --cpu-vision-idle-seconds N    Qwen CPU Vision unload after N idle seconds (300; 0 retains)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
            "                                (default 16384); larger media is downscaled\n"
            "  --media-cache-mib N           retained prepared media (default 1024; 0\n"
@@ -675,10 +753,16 @@ std::string serve_usage_text(const char* argv0) {
            std::string(product::kSteeringHelp) +
            "\n"
            "API BEHAVIOR\n"
-           "  --structured-output           enforce response formats (JSON, JSON Schema,\n"
-           "                                regex, choice, GBNF) and strict tool arguments;\n"
-           "                                reserves the grammar masks and adds a grammar\n"
-           "                                stage to every DFlash round\n"
+           "  --structured-output           accept JSON, JSON Schema, regex, choice and GBNF\n"
+           "                                response formats; native tool constraints are\n"
+           "                                enabled by default\n"
+           "  --default-tool-constraints basic|auto\n"
+           "                                default for requests omitting the tool_constraints\n"
+           "                                field; upgrades only requests that declare tools,\n"
+           "                                an explicit request field always wins\n"
+           "  --agent-adapter off|auto|workbuddy\n"
+           "                                compact WorkBuddy tool descriptions in Chat Completions\n"
+           "                                auto (default) recognizes the WorkBuddy User-Agent\n"
            "  --unconstrained-response-format\n"
            "                                without --structured-output, generate such a\n"
            "                                request unconstrained instead of refusing it\n"
@@ -808,6 +892,8 @@ namespace {
 ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::string>& arguments,
                                    std::vector<product::OptionSpan>* spans) {
     ServeOptions options;
+    kvmem::CliOptions memory;
+    product::NativeRetentionOptions retention;
     bool kv_capacity_explicit         = false;
     bool device_explicit              = false;
     bool context_capacity_explicit    = false;
@@ -876,6 +962,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--kv-capacity") {
             options.kv_capacity  = parse_kv_capacity(require_value("--kv-capacity"));
             kv_capacity_explicit = true;
+            continue;
+            continue;
+        }
+        if(arg=="--kvmem-query-replay-max-tokens") {
+            options.kvmem.query_replay_max_tokens=kvmem::CliOptions::integer(arg,require_value(arg.c_str()),0);
+            continue;
+        }
+        if(arg=="--kvmem-query-max-tokens") {
+            options.kvmem.query_max_tokens=kvmem::CliOptions::integer(arg,require_value(arg.c_str()),0);
+            continue;
+        }
+        if (retention.parse(arg, require_value, memory) || memory.parse(arg, require_value)) continue;
+        if (arg == "--kvmem-verify-transfers") {
+            options.kvmem.verify_transfers = true;
             continue;
         }
         if (arg == "--kv-headroom-mib" || arg == "--vram-headroom-mib") {
@@ -1463,6 +1563,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 parse_nonnegative_int(require_value("--draft-experts"), "draft-experts"));
             continue;
         }
+        if (arg == "--ngram-arbitration") {
+            const std::string_view value = require_value("--ngram-arbitration");
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument("--ngram-arbitration expects on or off");
+            }
+            options.kvmem.ngram_arbitration = value == "on";
+            continue;
+        }
         if (arg == "--ngram-draft-tokens") {
             options.speculative.ngram_draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--ngram-draft-tokens"), "ngram-draft-tokens"));
@@ -1539,6 +1647,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             continue;
         }
+        if (arg == "--cpu-vision-idle-seconds") {
+            const auto seconds = parse_u64(require_value("--cpu-vision-idle-seconds"),
+                                           "cpu-vision-idle-seconds");
+            if (seconds > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("cpu-vision-idle-seconds exceeds uint32 range");
+            }
+            options.cpu_vision_idle_seconds = static_cast<std::uint32_t>(seconds);
+            continue;
+        }
         if (product::switch_option(arg, "vision-cpu", [&](bool on) {
                 // The gzenz fork's switch for Vision on CPU threads.
                 if (on) { options.enable_vision = true; }
@@ -1602,7 +1719,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "derive-session-keys", [&](bool on) {
                 options.derive_session_keys = on;
-                if (on) { legacy_cache_flag = "--derive-session-keys"; }
             })) {
             continue;
         }
@@ -1695,6 +1811,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--rope-scaling-original-context") {
             options.rope_scaling_original_context = product::parse_rope_scaling_original_context(
                 require_value("--rope-scaling-original-context"));
+            continue;
+        }
+        if (arg == "--cuda-memory-policy") {
+            const auto policy = product::parse_cuda_memory_options(require_value(arg.c_str()));
+            options.cuda_memory_policy = policy.policy;
+            options.cuda_vram_reserve_bytes = policy.reserve_bytes;
+            options.cuda_memory_probe_step_bytes = policy.probe_step_bytes;
             continue;
         }
         if (product::switch_option(arg, "wddm-evictable-budget", [&](bool on) { options.wddm_evictable_budget = on; })) {
@@ -1846,6 +1969,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "unconstrained-response-format", [&](bool on) { options.unconstrained_response_format = on; })) {
             continue;
         }
+        if (arg == "--default-tool-constraints") {
+            const std::string value = require_value("--default-tool-constraints");
+            if (value == "basic") {
+                options.default_tool_constraints = ToolConstraintMode::Basic;
+            } else if (value == "auto") {
+                options.default_tool_constraints = ToolConstraintMode::Automatic;
+            } else {
+                throw std::invalid_argument("--default-tool-constraints must be 'basic' or 'auto'");
+            }
+            continue;
+        }
+        if (arg == "--agent-adapter") {
+            const auto mode = kvmem::parse_agent_adapter_mode(require_value("--agent-adapter"));
+            if (!mode) throw std::invalid_argument("--agent-adapter must be 'off', 'auto', or 'workbuddy'");
+            options.agent_adapter = *mode;
+            continue;
+        }
         if (product::switch_option(arg, "structured-output-instruction", [&](bool on) { options.structured_output_instruction = on; })) {
             continue;
         }
@@ -1943,6 +2083,60 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                       "--default-graft '" + options.default_graft +
                                           "' does not name a --graft");
     }
+    memory.resolve();
+    if (memory.enabled) {
+        if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
+            kvmem::normalize_memory_tokens(memory.budget, memory.gen_reserve, memory.sink_tokens,
+                                          memory.recent_tokens, 64, false, false);
+        } else {
+            if (memory.budget < 128u || memory.budget%64 || memory.gen_reserve<64u || memory.gen_reserve%64) {
+                throw std::invalid_argument("layerwise K/G must align to 64 tokens with K>=128 and G>=64");
+            }
+            try {
+                const auto keep = kvmem::resolve_unified_keep_allocation(
+                    64u, memory.budget, -1, -1,
+                    memory.requested_sink_tokens > 0 ? static_cast<std::int64_t>(memory.requested_sink_tokens) : -1,
+                    memory.requested_recent_tokens > 0 ? static_cast<std::int64_t>(memory.requested_recent_tokens) : -1);
+                memory.sink_tokens = keep.sink_effective_tokens;
+                memory.recent_tokens = keep.recent_effective_tokens;
+            } catch (const std::runtime_error& error) {
+                throw std::invalid_argument(error.what());
+            }
+        }
+        // Zero selects the device-resident engine default. Resolve it before applying R.
+        const auto requested_prefill = options.prefill_chunk ? options.prefill_chunk : 1024U;
+        options.prefill_chunk = kvmem::normalize_prefill(requested_prefill, memory.gen_reserve,
+            memory.recall_strategy == kvmem::RecallStrategy::Layerwise ? 64U : 128U);
+        if (memory.recall_strategy == kvmem::RecallStrategy::Layerwise &&
+            requested_prefill != options.prefill_chunk)
+            std::fprintf(stderr,"KVMEM_PREFILL_CHUNK requested=%u effective=%u reserve=%u\n",
+                requested_prefill,options.prefill_chunk,memory.gen_reserve);
+    } else if (options.prefill_chunk) {
+        options.prefill_chunk = kvmem::normalize_prefill(options.prefill_chunk, options.prefill_chunk, 128);
+    }
+    if (memory.recall_strategy==kvmem::RecallStrategy::Layerwise &&
+        options.speculative.backend==SpeculativeBackend::Mtp &&
+        memory.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::Unspecified)
+        memory.layerwise_mtp_history=kvmem::LayerwiseMtpHistory::FirstLayer;
+    product::apply_kvmem_cli_options(memory, options.kvmem);
+    options.kvmem.layerwise.staging_bytes = retention.staging_bytes;
+    options.kvmem.layerwise.metadata_bytes = retention.metadata_bytes;
+    options.kvmem.checkpoint_target = retention.target;
+    options.kvmem.layerwise_sample_thinking = retention.sample_thinking;
+    options.kvmem.layerwise_unique_query_anchor = retention.query_anchor;
+    options.kvmem.layerwise_score_tokens = retention.score_tokens;
+    options.kvmem.layerwise_half_max = retention.half_max;
+    options.kvmem.layerwise_compact_rope = retention.compact_rope;
+    options.kvmem.compact_rope_bf16_source = retention.compact_rope_bf16_source;
+    options.kvmem.compact_rope_reuse_limit = retention.compact_rope_reuse_limit;
+    (void)options.kvmem.mean_key_block_tokens();
+    kvmem::validate_layerwise_mtp_history(memory.recall_strategy,
+        options.speculative.backend==SpeculativeBackend::Mtp,memory.layerwise_mtp_history);
+    if (options.kvmem.selected_tokens != 0 &&
+        (options.suspend.enabled || !options.grafts.empty() || options.router() ||
+         options.expert_residency != ExpertResidency::Device)) {
+        throw std::invalid_argument("KVMem does not support model suspend, prompt grafts, model router mode or host/disk routed experts");
+    }
     if (original_cache_selected && hybrid_cache_selected) {
         throw std::invalid_argument(
             "--use-original-prefix-caching and --use-alt-prefix-caching select different prefix "
@@ -1959,10 +2153,38 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         catalog_option = "--no-prefix-reuse";
     }
     if (catalog_option == nullptr && !options.grafts.empty()) { catalog_option = "--graft"; }
+    if (catalog_option == nullptr && options.kvmem.selected_tokens != 0) {
+        catalog_option = "--kvmem";
+    }
+    if (catalog_option == nullptr && options.derive_session_keys) {
+        catalog_option = "--derive-session-keys";
+    }
     options.context_cache.mode =
         hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
             ? ContextCacheMode::Hybrid
             : ContextCacheMode::Legacy;
+    // Resolve policy-implied cache mode before choosing the KV default or validating cache flags.
+    if (options.cuda_memory_policy == CudaMemoryPolicy::StrictVram) {
+        if (original_cache_selected || !options.allow_prefix_reuse) {
+            throw std::invalid_argument(
+                "--cuda-memory-policy strict enables hybrid prefix caching and conflicts with "
+                "--use-original-prefix-caching and --no-prefix-reuse");
+        }
+        options.context_cache.mode = ContextCacheMode::Hybrid;
+    } else {
+        options.cuda_vram_reserve_bytes = 0;
+        options.cuda_memory_probe_step_bytes = 0;
+    }
+    if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault &&
+        (options.wddm_evictable_budget || options.enable_vision || options.devices.size() > 1)) {
+        throw std::invalid_argument(
+            "--cuda-memory-policy mixed/strict requires one GPU, text-only inference and "
+            "ordinary CUDA allocation (no --wddm-evictable-budget)");
+    }
+    if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault &&
+        (options.suspend.enabled || !options.grafts.empty() || options.router())) {
+        throw std::invalid_argument("--cuda-memory-policy mixed/strict does not support model suspend, prompt grafts or the model router");
+    }
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
         // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
@@ -1975,8 +2197,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                   : KvCapacityPolicy::explicit_capacity(options.max_context);
     }
     if (options.context_cache.mode == ContextCacheMode::Hybrid) {
-        if (legacy_cache_flag != nullptr) {
-            throw std::invalid_argument(std::string(legacy_cache_flag) +
+        if (legacy_cache_flag != nullptr || options.derive_session_keys) {
+            throw std::invalid_argument(std::string(legacy_cache_flag ? legacy_cache_flag : "--derive-session-keys") +
                                         " configures the checkpoint catalog and cannot be "
                                         "combined with --use-alt-prefix-caching");
         }
@@ -2027,11 +2249,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
     }
     if (kv_headroom_mib.has_value()) {
+        if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
+            throw std::invalid_argument("--kv-headroom-mib is available only with --cuda-memory-policy default");
+        }
         if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
             throw product::OptionConflict({"kv-headroom-mib", "kv-capacity"},
                                           "--kv-headroom-mib requires --kv-capacity auto");
         }
         options.kv_capacity = KvCapacityPolicy::automatic(*kv_headroom_mib << 20);
+    } else if (options.kv_capacity.mode == KvCapacityMode::Automatic &&
+               options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
+        options.kv_capacity = KvCapacityPolicy::automatic(options.cuda_vram_reserve_bytes);
     }
     if (long_anchor_spacing_explicit && !options.context_cache.automatic_long_anchors) {
         throw product::OptionConflict({"long-anchor-spacing", "auto-long-anchors"},
@@ -2133,7 +2361,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw product::OptionConflict({"stats-port", "port"}, "--stats-port must differ from --port");
     }
     if (options.max_context == 0) { throw std::invalid_argument("--max-context must be positive"); }
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
+    if (!options.kvmem.selected_tokens && options.kv_capacity.mode == KvCapacityMode::Explicit &&
         options.kv_capacity.explicit_tokens < options.max_context) {
         throw product::OptionConflict({"kv-capacity", "max-context"},
                                       "--kv-capacity must be at least --max-context");
@@ -2168,17 +2396,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (options.max_request_bytes == 0) {
         throw std::invalid_argument("--max-request-mib must be positive");
     }
-    if (options.prefill_chunk % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
+    const auto prefill_alignment = options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise ? 64U : 128U;
+    if (options.prefill_chunk % prefill_alignment != 0) {
+        throw std::invalid_argument("--prefill-chunk must align to the selected native execution strategy");
     }
     if (options.unconstrained_response_format && options.structured_output) {
         throw product::OptionConflict(
             {"unconstrained-response-format", "structured-output"},
             "--unconstrained-response-format conflicts with --structured-output");
     }
-    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    if (options.kvmem.recall_strategy != kvmem::RecallStrategy::Layerwise)
+        product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
+    if (options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise &&
+        !spec_explicit && options.speculative.backend == SpeculativeBackend::None &&
+        options.speculative.draft_tokens == 0)
+        options.speculative.automatic = false;
     product::validate_speculative_cli_options(options.speculative);
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
@@ -2199,11 +2433,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             {"cuda-graph-allowance-mib", "cuda-graph"},
             "--cuda-graph-allowance-mib requires CUDA graphs (omit --no-cuda-graph)");
     }
-    // The GDN conv-record workspace admits at most 16 verification columns when the batch holds
-    // more than one request, so a wider ngram proposal is admitted only for one active request.
-    if (options.speculative.ngram_draft_tokens > 15 && options.max_concurrency != 1) {
-        throw product::OptionConflict({"ngram-draft-tokens", "max-concurrency"},
-                                      "--ngram-draft-tokens above 15 requires --max-concurrency 1");
+    const auto effective_ngram = runtime::concurrent_ngram_draft_tokens(
+        options.speculative.ngram_draft_tokens, options.max_concurrency);
+    if (effective_ngram != options.speculative.ngram_draft_tokens) {
+        options.requested_ngram_draft_tokens = options.speculative.ngram_draft_tokens;
+        options.speculative.ngram_draft_tokens = effective_ngram;
     }
     if (options.ngram_native_sessions && options.speculative.ngram_archive_bytes == 0) {
         throw product::OptionConflict({"ngram-native-sessions", "ngram-archive-mib"},
@@ -2225,6 +2459,93 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},
                                       "--sleep-idle-seconds requires --model-suspend");
     }
+    if (options.kvmem.selected_tokens) {
+        if (options.tensor_attention != TensorAttention::Heads) {
+            throw std::invalid_argument("KVMem tensor parallelism requires --tensor-attention heads");
+        }
+        if (options.speculative.lookup_ngram != 0) {
+            throw std::invalid_argument(
+                "KVMem disables legacy --lookup-ngram; use --ngram-draft-tokens and --ngram-min-match");
+        }
+        const auto window = options.kvmem.device_tokens();
+        const bool ordinary = options.speculative.backend == SpeculativeBackend::None &&
+            options.speculative.draft_tokens == 0;
+        const bool memory_mtp = options.speculative.backend == SpeculativeBackend::Mtp &&
+            (options.speculative.draft_tokens >= 1 && options.speculative.draft_tokens <= 15);
+        const bool fixed_mtp = memory_mtp && options.speculative.mtp_policy == MtpDraftPolicy::Fixed;
+        const bool adaptive_mtp = memory_mtp &&
+            options.speculative.mtp_policy == MtpDraftPolicy::Adaptive;
+        // Layer stages return features; heads TP taps the completed rank-0 residual.
+        const bool memory_dflash2 = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+            options.max_concurrency <= kMaximumConcurrency &&
+            options.speculative.draft_tokens >= 1 && options.speculative.draft_tokens <= 15;
+        const bool memory_ngram_supported = options.speculative.ngram_draft_tokens == 0 ||
+            ((memory_mtp || memory_dflash2) && (options.max_concurrency == 1 || options.speculative.ngram_draft_tokens <= 15) &&
+             options.speculative.ngram_draft_tokens <= 63 &&
+             options.speculative.ngram_min_match >= 4 && options.speculative.ngram_min_match <= 64 &&
+             std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens) +
+                 options.speculative.draft_tokens <= options.kvmem.reserve_tokens);
+        const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2) && memory_ngram_supported &&
+            options.speculative.mtp_attention_window == 0;
+
+        if (legacy_cache_flag || hybrid_option_flag || original_cache_selected ||
+            options.context_cache.mode != ContextCacheMode::Legacy ||
+            options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency ||
+            !memory_spec_supported || options.concurrent_prefill ||
+            (options.fast_prefill_kernel &&
+                (options.kv_cache != KvCacheStorage::Int8Group64 &&
+                 options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
+                 options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+                 options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
+                 options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) || options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault ||
+            (options.kv_cache != KvCacheStorage::BFloat16 && options.kv_cache != KvCacheStorage::Int8Group64 &&
+             options.kv_cache != KvCacheStorage::Nvfp4Group16 &&
+             options.kv_cache != KvCacheStorage::Fp8KeyNvfp4Value &&
+             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
+             options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+             options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+             options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
+             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) {
+            throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+                "and exclusive ownership of history caching");
+        }
+        try {
+            const auto keep = kvmem::resolve_unified_keep_allocation(
+                64u, options.kvmem.selected_tokens, -1, -1,
+                options.kvmem.requested_sink_tokens(), options.kvmem.requested_recent_tokens());
+            options.kvmem.sink_tokens = keep.sink_effective_tokens;
+            options.kvmem.recent_tokens = keep.recent_effective_tokens;
+        } catch (const std::runtime_error& error) {
+            throw std::invalid_argument(error.what());
+        }
+        if (options.kvmem.selected_tokens < 128u || options.kvmem.selected_tokens % 64 ||
+            options.kvmem.reserve_tokens < 64 || options.kvmem.reserve_tokens % 64 ||
+            window < 256 || window > options.max_context || !options.kvmem.host_bytes ||
+            options.kvmem.retained_sessions == 0 || options.kvmem.retained_sessions > 16 ||
+            options.prefill_chunk > options.kvmem.reserve_tokens ||
+            (kv_capacity_explicit && (options.kv_capacity.mode != KvCapacityMode::Explicit ||
+                                     options.kv_capacity.explicit_tokens != window * options.max_concurrency))) {
+            throw std::invalid_argument("KVMem requires aligned B/R, nonzero H, prefill <= R, "
+                                        "and device capacity B+R <= max-context");
+        }
+        if (window * options.max_concurrency > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("KVMem global device capacity exceeds uint32");
+        }
+        options.kv_capacity = KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(window * options.max_concurrency));
+        // --no-prefix-reuse still controls request reuse. Only the native catalog
+        // is disabled here; KVMem owns the current session's trusted checkpoint.
+        options.context_cache.enabled = false;
+    } else if (options.kvmem.reserve_tokens || options.kvmem.host_bytes || options.kvmem.verify_transfers || options.kvmem.cache_min_tokens ||
+         !options.kvmem.disk_path.empty() || options.kvmem.disk_bytes) {
+        throw std::invalid_argument("KVMem auxiliary options require --kvmem-budget");
+    }
+    const bool activation_ssd = options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise &&
+        options.kvmem.layerwise.activation_disk_bytes != 0;
+    if ((options.kvmem.disk_bytes && options.kvmem.disk_path.empty()) ||
+        (!options.kvmem.disk_bytes && !options.kvmem.disk_path.empty() && !activation_ssd) ||
+        (activation_ssd && options.kvmem.disk_path.empty()) ||
+        options.kvmem.host_bytes > UINT64_MAX - options.kvmem.disk_bytes)
+        throw std::invalid_argument("KVMem SSD requires a directory and positive canonical or layerwise activation disk capacity");
     return options;
 }
 
@@ -2289,6 +2610,93 @@ std::string resolve_public_model_id(const ServeOptions& options,
         throw std::logic_error("loaded artifact model name must not be empty");
     }
     return std::string(artifact_model_name);
+}
+
+ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
+    ninfer::EngineOptions engine_options;
+    engine_options.artifact_path            = options.artifact_path;
+    engine_options.chat_template_path       = options.chat_template_path;
+    engine_options.device                   = options.device;
+    engine_options.max_context              = options.max_context;
+    engine_options.kv_capacity              = options.kv_capacity;
+    engine_options.kvmem                    = options.kvmem;
+    engine_options.max_concurrency          = options.max_concurrency;
+    engine_options.max_concurrency_auto     = options.max_concurrency_auto;
+    engine_options.max_pending_requests     = options.max_pending_requests;
+    engine_options.pending_timeout_ms       = options.pending_timeout_ms;
+    engine_options.prefill_chunk            = options.prefill_chunk;
+    engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
+    engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
+    engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
+    engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
+    engine_options.kv_cache                 = options.kv_cache;
+    engine_options.enable_vision            = options.enable_vision;
+    engine_options.grafts                   = options.grafts;
+    options.steering.apply(engine_options);
+    options.prompt_routes.apply(engine_options);
+    engine_options.vision_residency         = options.vision_residency;
+    engine_options.cpu_vision_idle_seconds   = options.cpu_vision_idle_seconds;
+    engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
+    engine_options.use_cuda_graph           = options.use_cuda_graph;
+    engine_options.cuda_graph_mode          = options.cuda_graph_mode;
+    engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
+    engine_options.lm_head_q4               = options.lm_head_q4;
+    engine_options.lm_head_q6               = options.lm_head_q6;
+    engine_options.embedding_q4             = options.embedding_q4;
+    engine_options.embedding_q6             = options.embedding_q6;
+    engine_options.embedding_residency      = options.embedding_residency;
+    engine_options.mtp_experts_q4           = options.mtp_experts_q4;
+    engine_options.gdn_state_fp16           = options.gdn_state_fp16;
+    engine_options.rope_yarn                = options.rope_yarn;
+    engine_options.rope_yarn_factor         = options.rope_yarn_factor;
+    engine_options.rope_scaling_factor           = options.rope_scaling_factor;
+    engine_options.rope_scaling_original_context = options.rope_scaling_original_context;
+    engine_options.structured_output        = options.structured_output;
+    engine_options.concurrent_prefill       = options.concurrent_prefill;
+    engine_options.recover_invariant_failures = options.recover_invariant_failures;
+    engine_options.thinking_budget_message  = options.thinking_budget_message;
+    engine_options.cuda_graph_allowance_bytes =
+        static_cast<std::size_t>(options.cuda_graph_allowance_mib) << 20;
+    engine_options.wddm_evictable_budget    = options.wddm_evictable_budget;
+    engine_options.cuda_memory_policy = options.cuda_memory_policy;
+    engine_options.cuda_vram_reserve_bytes = options.cuda_vram_reserve_bytes;
+    engine_options.cuda_memory_probe_step_bytes = options.cuda_memory_probe_step_bytes;
+    engine_options.suspend                  = options.suspend;
+    engine_options.mlp_a8_decode            = options.mlp_a8_decode;
+    engine_options.prefill_a8               = options.prefill_a8;
+    engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
+    engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
+    engine_options.prefill_cublas           = options.prefill_cublas;
+    engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
+    engine_options.speculative              = options.speculative;
+    engine_options.context_cache            = options.context_cache;
+    engine_options.slot_auto_save.enabled   = options.auto_save_evicted;
+    engine_options.devices                  = options.devices;
+    engine_options.stage_layers             = options.stage_layers;
+    engine_options.tensor_parallel          = options.tensor_parallel;
+    engine_options.tensor_split             = options.tensor_split;
+    engine_options.tensor_attention         = options.tensor_attention;
+    engine_options.tensor_parallel_transport = options.tensor_parallel_transport;
+    engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
+    engine_options.invariant_attention      = options.invariant_attention;
+    engine_options.expert_residency           = options.expert_residency;
+    engine_options.ngram_table                = options.ngram_table;
+    engine_options.kv_resident_positions      = options.kv_resident_positions;
+    engine_options.expert_cache_bytes         = options.expert_cache_bytes;
+    engine_options.hybrid_experts             = options.hybrid_experts;
+    engine_options.context_cost.preset_path = options.context_cost_presets;
+    engine_options.device_profile           = options.device_profile;
+    engine_options.device_profile_path      = options.device_profile_path;
+    engine_options.media_cache_bytes        = options.media_cache_bytes;
+    engine_options.media_live_bytes         = options.media_live_bytes;
+    engine_options.media_preprocess_threads = options.media_preprocess_threads;
+    engine_options.kv_cache_automatic       = options.kv_cache_automatic;
+    engine_options.loop_kv                  = options.loop_kv;
+    engine_options.loop_depth               = options.loop_depth;
+    engine_options.expert_placement         = options.expert_placement;
+    engine_options.kv_host_tier             = options.kv_host_tier;
+    engine_options.gumbel_sampling          = options.gumbel_sampling;
+    return engine_options;
 }
 
 } // namespace ninfer::serve

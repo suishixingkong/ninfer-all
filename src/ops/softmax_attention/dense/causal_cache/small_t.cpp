@@ -12,7 +12,7 @@
 #include "ops/common/math.h"
 #include "ops/kv_cache/d256_profile.h"
 #include "ops/softmax_attention/dense/causal_cache/cache_input.h"
-#include "ops/softmax_attention/dense/causal_cache/geometry.cuh"
+#include "ops/softmax_attention/dense/causal_cache/small_t_geometry.cuh"
 #include "ops/softmax_attention/dense/causal_cache/route.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/small_t_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/fp8/small_t_launch.h"
@@ -184,12 +184,13 @@ causal_small_t_wave_capacity(std::int32_t capacity, std::int32_t kv_heads, std::
 
 } // namespace
 
-std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
+std::int32_t causal_attention_split_capacity(AttentionHeadGeometry geometry, std::int32_t tokens,
                                              KvCacheStorage cache_storage,
                                              CausalAttentionExecutionEnvelope envelope,
                                              std::int32_t batch_size) {
-    return with_causal_query_geometry(q_heads, [&]<typename Geometry>() -> std::int32_t {
-        const std::int32_t kv_heads = q_heads / Geometry::GroupSize;
+    return with_causal_small_t_geometry(
+        geometry.query_heads, geometry.kv_heads, [&]<typename Geometry>() -> std::int32_t {
+        const std::int32_t kv_heads = geometry.kv_heads;
         if (tokens < 1 || tokens > (Geometry::GroupSize == 6 ? 8 : 6) ||
             envelope.min_visible_keys == 0 ||
             envelope.min_visible_keys > envelope.max_visible_keys) {
@@ -252,8 +253,9 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
                                          const void* gate = nullptr) {
     const auto logical_capacity      = static_cast<std::int32_t>(envelope.max_visible_keys);
     const auto implementation_window = static_cast<std::int32_t>(envelope.max_visible_keys);
-    const auto splits    = causal_attention_split_capacity(q.ne[1], invocation.width, cache.storage,
-                                                           envelope, invocation.batch_size);
+    const auto splits    = causal_attention_split_capacity(
+        {kCausalHeadDim, q.ne[1], cache.num_kv_heads}, invocation.width, cache.storage,
+        envelope, invocation.batch_size);
     const bool i8_family = kv_cache_is_int8_family(cache.storage);
     const std::int32_t wave_splits =
         i8_family && invocation.batch_size == 1 && !invocation.partition.segmented()
@@ -297,7 +299,7 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
     }
 
     SmallTReduceLaunch reduce =
-        small_t_reduce_launch(pos, invocation, q.ne[1], logical_capacity, splits, partial_acc,
+        small_t_reduce_launch(pos, invocation, q.ne[1], cache.num_kv_heads, logical_capacity, splits, partial_acc,
                               partial_m, partial_l, out, stream);
     reduce.wave_splits = wave_splits;
     reduce.gate        = gate;
@@ -346,7 +348,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
         // The call's rows were appended before it (causal_softmax_attention).
         const CausalPackedInput input{static_cast<const std::uint8_t*>(cache.k_scale_pages.data),
                                       static_cast<const std::uint8_t*>(cache.v_scale_pages.data)};
-        with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+        with_causal_small_t_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
             causal_attention_small_t_launch_for<Geometry>(q, input, pos, scale, cache, invocation,
                                                           envelope, partial_acc, partial_m,
                                                           partial_l, out, stream, gate);
@@ -355,7 +357,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
     }
     const CausalAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
                                   static_cast<const __nv_bfloat16*>(v.data)};
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_small_t_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_small_t_launch_for<Geometry>(q, input, pos, scale, cache, invocation,
                                                       envelope, partial_acc, partial_m, partial_l,
                                                       out, stream, gate);
@@ -393,7 +395,7 @@ void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, 
         .partition     = causal_attention_key_partition(envelope, batch_cache),
     };
     const auto launch = [&](auto input) {
-        with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+        with_causal_small_t_geometry(q.ne[1], batch_cache.num_kv_heads, [&]<typename Geometry>() {
             causal_attention_small_t_launch_for<Geometry>(q, input, pos, scale, batch_cache,
                                                           invocation, envelope, partial_acc,
                                                           partial_m, partial_l, out, stream);
@@ -413,7 +415,7 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
     if (!kv_cache_is_int8_family(storage)) { return; }
     // Every INT8-family storage runs the same units (one per tier, width, geometry and input;
     // int8/small_t_launch.h), so loading them serves them all.
-    with_causal_geometry(q_heads, kv_heads, [&]<typename Geometry>() {
+    with_causal_small_t_geometry(q_heads, kv_heads, [&]<typename Geometry>() {
         constexpr int kWidest = Geometry::ModelQHeads == 24 ? 8 : 6;
         if (cached_input) {
             small_t_i8_load_modules<Geometry, CausalCachedInput>(std::min(max_width, kWidest));
@@ -424,13 +426,13 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
         std::int32_t widest_tile = 0;
         for (std::int32_t width = 4; width <= std::min(max_width, 2 * kWidest); ++width) {
             widest_tile = std::max(widest_tile, causal_attention_parallel_tile_width(
-                                                    Geometry::ModelQHeads, width, 1, storage));
+                                                    {kCausalHeadDim, q_heads, kv_heads}, width, 1, storage));
         }
         small_t_i8_load_modules<Geometry, CausalCachedInput>(widest_tile);
     });
 }
 
-std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads, std::int32_t width,
+std::int32_t causal_attention_parallel_tile_width(AttentionHeadGeometry geometry, std::int32_t width,
                                                   std::int32_t batch_size,
                                                   KvCacheStorage storage) {
     if (batch_size != 1 || !kv_cache_is_int8_family(storage)) { return 0; }
@@ -444,7 +446,9 @@ std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads, std::int
     // The widest tile the small-T kernel instantiates for this geometry that divides the width
     // exactly: the tiles are views of one contiguous [D, H, width] block, so a ragged last tile
     // would read past it. A width without such a divisor keeps the serial chunks.
-    const std::int32_t widest = causal_attention_model_query_heads(q_heads) == 24 ? 8 : 6;
+    const std::int32_t widest = with_causal_small_t_geometry(
+        geometry.query_heads, geometry.kv_heads,
+        []<typename Geometry>() { return Geometry::GroupSize == 6 ? 8 : 6; });
     for (std::int32_t tile = widest; tile >= 2; --tile) {
         if (width % tile == 0 && width / tile >= 2) { return tile; }
     }
@@ -482,7 +486,7 @@ void causal_attention_small_t_tiles_launch(const Tensor& q, const Tensor& positi
         .partial_out   = partial_out,
     };
     const CausalCachedInput input{};
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_small_t_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_small_t_launch_for<Geometry>(q, input, positions, scale, cache, invocation,
                                                       envelope, partial_acc, partial_m, partial_l,
                                                       out, stream, gate);

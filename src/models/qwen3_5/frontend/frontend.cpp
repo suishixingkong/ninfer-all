@@ -1,3 +1,4 @@
+#include "models/qwen3_5/frontend/layerwise_query_policy.h"
 #include "models/qwen3_5/frontend/frontend.h"
 
 #include "models/qwen3_5/frontend/resources.h"
@@ -20,6 +21,8 @@
 #include "text/unicode.h"
 #include "text/bad_words.h"
 #include "text/structured_output.h"
+#include "models/qwen3_5/frontend/tool_grammar.h"
+#include "models/qwen3_5/frontend/tool_open_token.h"
 #include <mutex>
 
 #include <nlohmann/json.hpp>
@@ -1303,10 +1306,30 @@ public:
         throw std::invalid_argument("unknown graft '" + name + "'");
     }
 
+    // Cached: the vocabulary does not change, and scanning it per request is the cost this
+    // path is avoiding relative to compiling a prohibition grammar.
+    [[nodiscard]] std::optional<TokenId> unique_tool_open_token() const {
+        std::lock_guard lock(grammar_mutex);
+        if (!tool_open_resolved) {
+            tool_open_resolved = true;
+            tool_open_token    = fi::unique_exact_token(
+                tokenizer->vocab_size(),
+                [&](std::size_t id) -> std::string_view {
+                    const auto token = static_cast<int>(id);
+                    if (!tokenizer->is_valid_token(token)) { return {}; }
+                    return tokenizer->decode_token_bytes(token, false);
+                },
+                "<tool_call>");
+        }
+        return tool_open_token;
+    }
+
     mutable std::mutex grammar_mutex;
     mutable std::unique_ptr<text::StructuredCompiler> grammar_compiler;
     // The tokens as text for banned words (bad_words), made with the first request that bans any.
     mutable std::unique_ptr<text::BadWordsVocabulary> bad_words_vocabulary;
+    mutable bool tool_open_resolved = false;
+    mutable std::optional<TokenId> tool_open_token;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
@@ -1413,6 +1436,17 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
 }
 
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
+
+void PreparedPrompt::set_layerwise_request_policy(const KvmemRequestPolicy& request) {
+    if (!data_) throw std::invalid_argument("prepared prompt is empty");
+    auto policy=std::make_shared<detail::LayerwisePromptPolicy>();policy->request=request;
+    auto previous=data_->layerwise_policy;data_->layerwise_policy=std::move(policy);
+    try {(void)detail::layerwise_original_query(*data_);}
+    catch (...) {data_->layerwise_policy=std::move(previous);throw;}
+}
+const KvmemRequestPolicy* PreparedPrompt::layerwise_request_policy() const noexcept {
+    return data_ && data_->layerwise_policy ? &data_->layerwise_policy->request:nullptr;
+}
 
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 
@@ -1595,8 +1629,21 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.memory_query_inferred = true;
+    result.memory_query_has_history = std::count_if(messages.begin(),messages.end(),
+        [](const auto& message){return fi::is_real_user_message(message);})>1;
     result.tool_call_output    = tool_call_output;
     impl_->assign_lora(result, options.lora);
+    const auto memory_open=impl_->tokenizer->encode("<think>");
+    const auto memory_close=impl_->tokenizer->encode("</think>");
+    if(memory_open.size()==1) result.memory_think_open=memory_open[0];
+    if(memory_close.size()==1) result.memory_think_close=memory_close[0];
+    if (!options.forced_tool_name.empty()) {
+        result.assistant_continuation = "<tool_call>\n<function=" + options.forced_tool_name + ">\n";
+    } else if (options.continuation == PromptContinuationMode::ContinueFinalAssistant && !messages.empty()) {
+        for (const auto& part : messages.back().parts)
+            if (part.kind == fi::ChatPartKind::Text) result.assistant_continuation += part.text;
+    }
     // A request that does not draft reads one token: it needs no proposal sources or index.
     const bool drafts_ngrams = impl_->ngram_sources_enabled && options.speculative_drafting;
     if (drafts_ngrams) {
@@ -1633,9 +1680,16 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 prompt_context);
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
+<<<<<<< HEAD
         result.starts_in_reasoning   = processed.starts_in_reasoning;
         result.model_opens_reasoning = processed.model_opens_reasoning;
         impl_->assign_loop_cd(result);
+=======
+        result.starts_in_reasoning = processed.starts_in_reasoning;
+        if (processed.memory_query) {
+            result.memory_query = TokenSpan{processed.memory_query->begin, processed.memory_query->count};
+        }
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
@@ -1681,6 +1735,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             throw_context_length_exceeded(impl_->max_context);
         }
         result.token_ids                   = std::move(encoded.input_ids);
+        if (encoded.memory_query) {
+            result.memory_query = TokenSpan{encoded.memory_query->begin, encoded.memory_query->count};
+        }
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(encoded.rewrite_execution_frontiers);
@@ -1698,10 +1755,20 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             apply_direct_graft(*graft, result, message_boundaries, cache_boundaries);
         }
     }
+    if (!message_roles.empty() && message_roles.front() == ChatRole::System && message_boundaries.size() > 1)
+        result.memory_root_end = message_boundaries[1].value_or(0);
     // A direct graft is restored whole from its pinned slot and is the root every capture of the
     // request builds on, so it publishes no prefix of its own; a prefill graft is replayed, and its
     // end is published as a shared prefix.
     const bool is_direct_graft = graft && graft->kind != GraftKind::PrefillKV;
+    if (options.continuation == PromptContinuationMode::NewAssistantTurn && !message_boundaries.empty())
+        result.memory_input_end = message_boundaries.back().value_or(0);
+    for(std::size_t i=0;i+1<message_boundaries.size();++i) {
+        if((message_boundaries[i] || i==0) && message_boundaries[i+1]) {
+            const auto begin=message_boundaries[i].value_or(0),end=*message_boundaries[i+1];
+            if(begin<end && end<=result.token_ids.size()) result.memory_messages.push_back({begin,end-begin});
+        }
+    }
     if (impl_->ngram_archive_enabled && options.speculative_drafting) {
         const std::span<const TokenId> tokens(result.token_ids);
         auto add = [&](std::span<const TokenId> span, NgramSourceKind kind, int priority) {
@@ -1845,6 +1912,17 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     PreparedPromptData& result = *prepared;
     result.token_ids           = std::move(token_ids);
     impl_->assign_lora(result, lora);
+    const auto memory_open=impl_->tokenizer->encode("<think>");
+    const auto memory_close=impl_->tokenizer->encode("</think>");
+    if(memory_open.size()==1) result.memory_think_open=memory_open[0];
+    if(memory_close.size()==1) result.memory_think_close=memory_close[0];
+    result.memory_query = TokenSpan{0, result.token_ids.size()};
+    // The raw builder receives no caller Query coordinates. Keep its whole
+    // prompt seed for legacy retrieval, while the layerwise owner treats this
+    // implicit seed as an ordinary request. A caller-declared span retains
+    // non-inferred provenance and receives complete strict admission.
+    result.memory_query_inferred = true;
+    result.memory_query_has_history = false;
     if (impl_->ngram_sources_enabled && speculative_drafting) {
         result.ngram_boundaries = impl_->ngram_boundaries;
         build_ngram_index(result);
@@ -2022,12 +2100,23 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const OutputOptions& output,
                                             const ThinkingControlOptions& thinking,
                                             const StructuredOutputOptions& structured,
-                                            std::span<const std::string> bad_words) const {
+                                            std::span<const std::string> bad_words,
+                                            const ToolChoice& tool_choice) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     std::shared_ptr<text::GrammarState> grammar;
     text::validate_structured_output(structured);
-    const auto& tools       = prompt.data_->tool_call_output;
+    const bool qwen_tool_syntax = !impl_->gemma && !impl_->flint && !impl_->deepseek &&
+                                  !impl_->inkling;
+    auto tools = qwen_tool_syntax
+                     ? fi::select_tool_call_contract(prompt.data_->tool_call_output, tool_choice)
+                     : prompt.data_->tool_call_output;
+    const bool tools_constrained = qwen_tool_syntax && tools && tools->constrained;
+    if (tools_constrained && !prompt.data_->assistant_continuation.empty()) {
+        auto continuation = std::make_shared<fi::ToolCallOutputContract>(*tools);
+        continuation->continuation = prompt.data_->assistant_continuation;
+        tools = std::move(continuation);
+    }
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
     if (strict_tools && (impl_->gemma || impl_->flint)) {
         throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's or Inkling's "
@@ -2040,11 +2129,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                     "DeepSeek's or Inkling's tool-call syntax, which Flint does "
                                     "not use");
     }
-    if (structured.kind != StructuredOutputKind::None || strict_tools) {
-        if (structured.kind != StructuredOutputKind::None &&
+    if (tools_constrained || structured.kind != StructuredOutputKind::None || strict_tools) {
+        if ((tools_constrained || structured.kind != StructuredOutputKind::None) &&
             (!caller_stop.token_ids.empty() || !caller_stop.strings.empty() ||
              !caller_stop.include_model_defaults || output.raw || output.preserve_special_tokens ||
              caller_stop.publish_stop_token)) {
+            if (tools_constrained) {
+                throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                                   "tool constraints require default EOS stops and decoded text output");
+            }
             throw std::invalid_argument(
                 "structured output requires default stops and decoded text output");
         }
@@ -2064,7 +2157,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          {"excludes", Json::array({fi::kInklingText, fi::kInklingCallOpen})}}
                         .dump();
             }
-        } else if (structured.kind != StructuredOutputKind::None && tools) {
+        } else if (!tools_constrained && structured.kind != StructuredOutputKind::None && tools) {
             envelope.alternative_format = impl_->deepseek
                                               ? fi::deepseek_structured_tool_call_format(*tools)
                                               : fi::structured_tool_call_format(*tools);
@@ -2081,10 +2174,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                           token == impl_->inkling->end);
             };
             for (std::size_t id = 0; id < vocab.size(); ++id) {
-                if (impl_->tokenizer->is_valid_token(id) &&
-                    (!impl_->tokenizer->is_special_token(id) || markup(id) ||
-                     impl_->tokenizer->decode_token_bytes(id, false) == "</think>")) {
-                    vocab[id] = impl_->tokenizer->decode_token_bytes(id, false);
+                if (!impl_->tokenizer->is_valid_token(id)) { continue; }
+                const auto bytes = impl_->tokenizer->decode_token_bytes(id, false);
+                if (!impl_->tokenizer->is_special_token(id) || markup(id) || bytes == "</think>" ||
+                    (qwen_tool_syntax && (bytes == "<tool_call>" || bytes == "</tool_call>"))) {
+                    vocab[id] = bytes;
                 }
             }
             impl_->grammar_compiler = std::make_unique<text::StructuredCompiler>(
@@ -2092,14 +2186,26 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         }
         // Inkling's call blocks come anywhere in the turn, so its calls' format holds the whole
         // turn, with no reasoning close.
-        grammar = structured.kind != StructuredOutputKind::None
-                      ? impl_->grammar_compiler->compile(structured, envelope)
-                  : impl_->inkling ? impl_->grammar_compiler->compile_format(
-                                         fi::inkling_tool_call_text_format(*tools))
-                                   : impl_->grammar_compiler->compile_format(
-                                         impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
-                                                         : fi::tool_call_text_format(*tools),
-                                         envelope);
+        if (tools_constrained) {
+            grammar = impl_->grammar_compiler->compile_model(
+                fi::tool_grammar(*tools, structured), structured, envelope.reasoning_close,
+                prompt.data_->assistant_continuation);
+        } else if (structured.kind != StructuredOutputKind::None) {
+            grammar = impl_->grammar_compiler->compile(structured, envelope);
+        } else if (impl_->inkling) {
+            grammar = impl_->grammar_compiler->compile_format(fi::inkling_tool_call_text_format(*tools));
+        } else {
+            grammar = impl_->grammar_compiler->compile_format(
+                impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
+                                : fi::tool_call_text_format(*tools),
+                envelope);
+        }
+    }
+    std::optional<TokenId> suppressed_tool_open;
+    if (qwen_tool_syntax && !grammar && tool_choice.mode == ToolChoiceMode::None &&
+        tool_choice.constraints == ToolConstraintMode::Automatic && prompt.data_->tool_call_output &&
+        !prompt.data_->tool_call_output->tools.empty()) {
+        suppressed_tool_open = impl_->unique_tool_open_token();
     }
     std::shared_ptr<const text::BadWordsFilter> filter;
     if (!bad_words.empty()) {
@@ -2123,13 +2229,21 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         }
         filter  = vocabulary->filter(words);
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
+        if (suppressed_tool_open) {
+            grammar->suppress_token(*suppressed_tool_open);
+            suppressed_tool_open.reset();
+        }
     }
     if (output.raw) { policy.publish_stop_token = true; }
     return OutputSession(impl_->tokenizer, std::move(policy), output,
                          prompt.data_->starts_in_reasoning, thinking,
-                         impl_->thinking_control_tokens, prompt.data_->tool_call_output,
+                         impl_->thinking_control_tokens, std::move(tools),
                          std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
+<<<<<<< HEAD
                          impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4);
+=======
+                         impl_->inkling, std::move(filter), suppressed_tool_open);
+>>>>>>> b31807bcb3904bcdab6983ca9d15a71afe197795
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

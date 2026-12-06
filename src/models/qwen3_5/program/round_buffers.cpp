@@ -64,6 +64,10 @@ void validate_spec(const RoundStateSpec& spec) {
         throw std::invalid_argument("a masked-draft RoundState holds at most " +
                                     std::to_string(kMaximumSpeculativeRows) + " rows");
     }
+    if (spec.layerwise_copy_pack_drafts &&
+        (spec.backend!=SpeculativeBackend::DFlash2 || spec.batch_capacity<2 ||
+         spec.layerwise_copy_pack_drafts>=spec.draft_window || spec.layerwise_copy_pack_drafts>15))
+        throw std::invalid_argument("DF2 copy packing requires the explicit mixed narrower target domain");
     (void)checked_i32(static_cast<std::uint64_t>(spec.draft_window) + 1ULL,
                       "RoundState draft window exceeds int32");
 }
@@ -276,6 +280,12 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
             decode.proposal_q    = add_tensor(builder, DType::FP32, {16, verify_columns - 1, batch},
                                               "sparse draft sampled proposal q");
         }
+        if (layout.spec.layerwise_copy_pack_drafts) {
+            const auto copy=checked_i32(layout.spec.layerwise_copy_pack_drafts,"DF2 copy width");
+            decode.packed_draft_tokens=add_tensor(builder,DType::I32,{copy,batch},"DF2 packed leading drafts");
+            decode.packed_candidate_ids=add_tensor(builder,DType::I32,{16,copy,batch},"DF2 packed leading candidate ids");
+            decode.packed_proposal_q=add_tensor(builder,DType::FP32,{16,copy,batch},"DF2 packed leading proposal q");
+        }
         decode.append_positions =
             add_tensor(builder, DType::I32, {verify_columns, batch}, "DFlash append positions");
         decode.append_counts = add_tensor(builder, DType::I32, {batch}, "DFlash append counts");
@@ -336,6 +346,8 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     anchors = ingress_tensor(offsetof(MtpDecodeIngress, anchors), DType::I32, {batch});
     base_frontiers =
         ingress_tensor(offsetof(MtpDecodeIngress, base_frontiers), DType::I32, {batch});
+    logical_frontiers =
+        ingress_tensor(offsetof(MtpDecodeIngress, logical_frontiers), DType::I32, {batch});
     remaining_budgets =
         ingress_tensor(offsetof(MtpDecodeIngress, remaining_budgets), DType::I32, {batch});
     current_extents =
@@ -474,6 +486,9 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
         ingress_tensor(offsetof(DFlashDecodeIngress, execution_frontiers), DType::I32, {batch});
     context_frontiers =
         ingress_tensor(offsetof(DFlashDecodeIngress, context_frontiers), DType::I32, {batch});
+    draft_frontiers =
+        ingress_tensor(offsetof(DFlashDecodeIngress, draft_frontiers), DType::I32, {batch});
+    draft_floors = ingress_tensor(offsetof(DFlashDecodeIngress, draft_floors), DType::I32, {batch});
     proposal_extents =
         ingress_tensor(offsetof(DFlashDecodeIngress, proposal_extents), DType::I32, {batch});
     target_valid_columns =
@@ -483,6 +498,9 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
     verify_positions = layout.verify_positions.bind(backing);
     if (layout.candidate_ids) { candidate_ids = layout.candidate_ids->bind(backing); }
     if (layout.proposal_q) { proposal_q = layout.proposal_q->bind(backing); }
+    if (layout.packed_draft_tokens) packed_draft_tokens=layout.packed_draft_tokens->bind(backing);
+    if (layout.packed_candidate_ids) packed_candidate_ids=layout.packed_candidate_ids->bind(backing);
+    if (layout.packed_proposal_q) packed_proposal_q=layout.packed_proposal_q->bind(backing);
     target_rope_positions = ingress_tensor(offsetof(DFlashDecodeIngress, target_rope_positions),
                                            DType::I32, {width, batch});
     text_kv_table_rows =

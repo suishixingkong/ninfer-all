@@ -434,6 +434,8 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
             "session persistence does not support the DFlash/DFlash2/DSpine backends");
     }
     const SequenceState& sequence = continuation_states[ContractAccess::index(continuation)];
+    if (sequence.window.layer_views.active() || sequence.window.canonical_source || sequence.window.layerwise_request)
+        throw std::logic_error("layerwise native session requires its paired canonical/index/map codec before export");
 
     // The ledger frontier is not validated: abort salvage publishes without advancing it, and a
     // restored continuation sets it to the snapshot depth, as a finished continuation has it.
@@ -702,6 +704,13 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
         // continuation, so there is nothing a restored session could be adopted as.
         throw std::invalid_argument(
             "session restore is not available with the hybrid prefix cache");
+    }
+
+    // Version 3 contains native resident KV/state only; it carries no paired
+    // canonical source, per-layer maps, or recall statistics. Reject before
+    // allocating or uploading any state into a Layerwise Program.
+    if (kvmem_window_tokens && kvmem_options.recall_strategy == kvmem::RecallStrategy::Layerwise) {
+        throw std::invalid_argument("layerwise native session requires its paired canonical/index/map codec before import");
     }
 
     if (snapshot.size() < sizeof(kSessionSnapshotMagic) + sizeof(std::uint64_t)) {
@@ -1055,6 +1064,7 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
         sequence.text_kv_valid           = session.text_kv_valid;
         sequence.mtp_kv_valid            = session.mtp_kv_valid;
         sequence.dflash_context_frontier = 0;
+        sequence.dflash_context_floor = 0;
         sequence.rope_delta              = session.rope_delta;
         sequence.mtp_draft_count         = 0;
         sequence.mtp_drafts_pending      = false;

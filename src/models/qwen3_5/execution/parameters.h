@@ -3,6 +3,8 @@
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
 #include "ninfer/ops/loop.h"
+#include "core/arena.h"
+
 #include "ninfer/ops/weight_input.h"
 
 #include <algorithm>
@@ -335,6 +337,9 @@ public:
     std::optional<ProposalParameters> proposal;
     // --spec dspine: the standalone drafter's operands (Model::dspine()); null otherwise.
     const dspine::Model* dspine = nullptr;
+    [[nodiscard]] std::size_t fp4_choice_bytes() const noexcept { return fp4_choices_ ? fp4_choices_->size() : 0; }
+private:
+    std::optional<PinnedHostBuffer> fp4_choices_;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

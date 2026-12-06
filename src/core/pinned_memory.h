@@ -4,8 +4,11 @@
 // allocations for transfers and for kernels that read them in place.
 
 #include <cstddef>
+#include <memory>
 
 namespace ninfer {
+
+namespace core { class ResidentMemorySession; }
 
 class PinnedHostBuffer {
 public:
@@ -23,6 +26,7 @@ public:
 private:
     void* data_       = nullptr;
     std::size_t size_ = 0;
+    std::shared_ptr<core::ResidentMemorySession> resident_session_;
 };
 
 // Registers an existing host allocation without moving its bytes. The allocation must outlive

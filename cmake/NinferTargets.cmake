@@ -3,7 +3,8 @@
 function(ninfer_internal_includes target)
   target_include_directories(${target} PRIVATE
     ${PROJECT_SOURCE_DIR}/include
-    ${PROJECT_SOURCE_DIR}/src)
+    ${PROJECT_SOURCE_DIR}/src
+    "$<$<COMPILE_LANGUAGE:CXX>:${NINFER_KVMEM_SOURCE_DIR}/include>")
 endfunction()
 
 # Every translation unit under src/ compiles in exactly one target, whose component declares the
@@ -118,7 +119,7 @@ function(ninfer_cuda_non_rdc_archive target)
 endfunction()
 
 # Links a static archive whole into a Windows DLL and exports the `expected` explicit
-# instantiations of the function template `symbol` it defines, and nothing else of it. Automatic
+# instantiations of the function-template name pattern `symbol` it defines, and nothing else of it. Automatic
 # exports (WINDOWS_EXPORT_ALL_SYMBOLS) read only the DLL's own objects; CMake merges this
 # module-definition file into them. The archive's sources stay as every other build compiles them.
 # The archive's own link step writes the file. As the output of a custom command of the DLL, it

@@ -19,6 +19,8 @@
 #include <string_view>
 #include <vector>
 
+namespace ninfer { struct KvmemRequestPolicy; }
+
 namespace ninfer::models::qwen3_5 {
 
 struct Steering;
@@ -97,6 +99,8 @@ public:
     [[nodiscard]] PromptSummary summary() const;
     [[nodiscard]] PromptPreparationStats preparation_stats() const noexcept;
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
+    void set_layerwise_request_policy(const KvmemRequestPolicy& policy);
+    [[nodiscard]] const KvmemRequestPolicy* layerwise_request_policy() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] std::unique_ptr<NgramArchive::Request> bind_ngram(NgramArchive& archive,
                                                                     const NgramSessionHints& hints);
@@ -154,7 +158,8 @@ public:
                         const OutputOptions& output               = {},
                         const ThinkingControlOptions& thinking    = {},
                         const StructuredOutputOptions& structured = {},
-                        std::span<const std::string> bad_words    = {}) const;
+                        std::span<const std::string> bad_words    = {},
+                        const ToolChoice& tool_choice = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     // Publishes the resolved long-anchor count. Startup builds the frontend before the sequence

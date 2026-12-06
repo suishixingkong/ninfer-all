@@ -7,6 +7,8 @@
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/startup.h"
+#include "kvmem/layerwise_options.hpp"
+#include "kvmem/layerwise_mtp.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -84,7 +86,8 @@ struct SpeculativeOptions {
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
-    // Optional target-verified copy proposals with MTP, DFlash or DFlash2, C1 only.
+    // Optional target-verified copy proposals with MTP, DFlash or DFlash2.
+    // Engine clamps valid widths above 15 to 15 when max_concurrency > 1, at construction.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
@@ -525,6 +528,122 @@ struct NgramTableOptions {
     bool disabled = false;
 };
 
+enum class CudaMemoryPolicy : std::uint8_t {
+    DriverDefault,
+    StrictVram,
+    Mixed,
+};
+
+// Optional sparse KV working set. B and R are independent whole-page budgets;
+// Host retains native page records, including quantization scale planes.
+// NInfer owns this backend default. Shared LayerwiseOptions and other
+// backends keep their existing defaults; every explicit native value wins.
+inline constexpr std::uint32_t kDefaultLayerwiseCheckpointTarget = 10;
+inline constexpr std::uint32_t kMaxLayerwiseCheckpointTarget = 256;
+inline kvmem::LayerwiseOptions native_layerwise_defaults() noexcept {
+    kvmem::LayerwiseOptions result;
+    result.staging_bytes=0; // Resolve auto after model geometry, prefill chunk and KV layout are known.
+    result.metadata_bytes=0; // Resolve auto after the model StateImage layout is known.
+    return result;
+}
+
+struct KvmemOptions {
+    kvmem::RecallStrategy recall_strategy = kvmem::RecallStrategy::Legacy;
+    kvmem::LayerwiseOptions layerwise=native_layerwise_defaults();
+    std::uint32_t checkpoint_target = kDefaultLayerwiseCheckpointTarget;
+    bool layerwise_sample_thinking = true;
+    bool layerwise_unique_query_anchor = false;
+    std::uint32_t layerwise_score_tokens = 64;
+    bool layerwise_half_max = false;
+    bool layerwise_compact_rope = false;
+    bool compact_rope_bf16_source = false;
+    std::optional<std::uint32_t> compact_rope_reuse_limit;
+    [[nodiscard]] std::uint32_t rope_reuse_limit(KvCacheStorage storage) const {
+        switch (storage) {
+        case KvCacheStorage::BFloat16: case KvCacheStorage::Int8Group64:
+        case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return compact_rope_reuse_limit.value_or(32);
+        case KvCacheStorage::Fp8E4M3Row256: case KvCacheStorage::Fp8KeyNvfp4Value: return compact_rope_reuse_limit.value_or(8);
+        case KvCacheStorage::Nvfp4Group16: case KvCacheStorage::RotatedLloyd4KeyInt4Value: return compact_rope_reuse_limit.value_or(2);
+        case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return compact_rope_reuse_limit.value_or(1);
+        case KvCacheStorage::RotatedE8RootKeyInt4Value: return compact_rope_reuse_limit.value_or(0);
+        case KvCacheStorage::Bf16Packed: case KvCacheStorage::Float16:
+        case KvCacheStorage::Mxfp8: break;
+        }
+        throw std::invalid_argument("--kvmem-re-rope does not support this KV format");
+    }
+    [[nodiscard]] std::uint32_t mean_key_block_tokens() const {
+        if (layerwise_half_max && (recall_strategy != kvmem::RecallStrategy::Layerwise || layerwise_score_tokens != 32))
+            throw std::invalid_argument("half-page max requires layerwise recall and 32-token Mean-K");
+        if (recall_strategy != kvmem::RecallStrategy::Layerwise) return 64;
+        if (layerwise_score_tokens != 32 && layerwise_score_tokens != 64)
+            throw std::invalid_argument("native layerwise score tokens must be 32 or 64");
+        return layerwise_score_tokens;
+    }
+    // No default has been selected for layerwise native MTP. Its draft owns
+    // independent K/V for these original historical IDs; target selection is
+    // fresh and per layer under either explicit experimental alternative.
+    kvmem::LayerwiseMtpHistory layerwise_mtp_history = kvmem::LayerwiseMtpHistory::Unspecified;
+    // Optional requested override in tokens. std::nullopt or 0 selects the
+    // unified symmetric auto formula (1% B clamped to 1024..2048, <= B/4,
+    // >= 1 block); positive values round upward to 64-token pages.
+    std::optional<std::uint32_t> layerwise_sink_tokens,layerwise_recent_tokens;
+    // Gate lookup copies against request-local neural draft yield.
+    bool ngram_arbitration = true;
+    std::uint32_t query_replay_max_tokens = 0; // zero: complete causal replay, across windows
+    std::uint32_t query_max_tokens = 0; // zero: the full proven last-user Query
+    bool lrfu = false;
+    double lrfu_lambda = 0.5;
+    double lrfu_top_fraction = 0.9;
+    bool score_agg_max = false;
+    bool query_meanq_cosine = false;
+    double graph_alpha = 0.2;
+    std::uint32_t selected_tokens = 0; // B; zero disables KVMem
+    std::uint32_t reserve_tokens = 0;  // R; also covers each prefill chunk
+    // Whole-page rounding uses this backend's fixed 64-token page.
+    // 0 selects unified symmetric auto for both sink and recent; positive values
+    // round upward to whole 64-token pages. After normalization both hold the
+    // resolved effective token counts (>= 64, multiples of 64).
+    std::uint32_t sink_tokens = 0;
+    std::uint32_t recent_tokens = 0;
+    std::uint64_t host_bytes = 0;      // H; hard bound on archived native payload
+    [[nodiscard]] std::int64_t requested_sink_tokens() const noexcept {
+        if (layerwise_sink_tokens.has_value()) {
+            return *layerwise_sink_tokens > 0 ? static_cast<std::int64_t>(*layerwise_sink_tokens) : -1;
+        }
+        if (recall_strategy == kvmem::RecallStrategy::Legacy && sink_tokens > 0) {
+            return static_cast<std::int64_t>(sink_tokens);
+        }
+        return -1;
+    }
+    [[nodiscard]] std::int64_t requested_recent_tokens() const noexcept {
+        if (layerwise_recent_tokens.has_value()) {
+            return *layerwise_recent_tokens > 0 ? static_cast<std::int64_t>(*layerwise_recent_tokens) : -1;
+        }
+        if (recall_strategy == kvmem::RecallStrategy::Legacy && recent_tokens > 0) {
+            return static_cast<std::int64_t>(recent_tokens);
+        }
+        return -1;
+    }
+    [[nodiscard]] bool sink_is_auto() const noexcept { return requested_sink_tokens() <= 0; }
+    [[nodiscard]] bool recent_is_auto() const noexcept { return requested_recent_tokens() <= 0; }
+    [[nodiscard]] std::uint32_t sink_blocks() const noexcept {
+        return sink_tokens < 64 ? 1U : (sink_tokens + 63U) / 64U;
+    }
+    [[nodiscard]] std::uint32_t recent_blocks() const noexcept {
+        return recent_tokens == 0 ? 0U : (recent_tokens + 63U) / 64U;
+    }
+    std::uint32_t cache_min_tokens = 0; // complete accepted history, not newly evaluated tokens
+    std::uint32_t retained_sessions = 4; // bounded inactive Host histories, 1..16
+    bool verify_transfers = false;    // correctness diagnostics, off in product runs
+    // Process-local active/idle native KV tier. H bounds resident payload; D
+    // bounds reserved disk extents. No restart persistence or DirectStorage.
+    std::filesystem::path disk_path;
+    std::uint64_t disk_bytes = 0;
+    [[nodiscard]] std::uint64_t device_tokens() const noexcept {
+        return static_cast<std::uint64_t>(selected_tokens) + reserve_tokens;
+    }
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
@@ -593,6 +712,8 @@ struct EngineOptions {
     // Past the model's native window (max_position_embeddings), up to four times it: positions run
     // unscaled RoPE, or with rope_yarn the whole window takes Qwen's YaRN at factor
     // max_context / native (ops::RopeYarn).
+    // Per-request bounded working sets; RoPE positions stay logical.
+    KvmemOptions kvmem;
     bool rope_yarn = false;
     // A fixed YaRN factor in (1,4] for every position of the text and MTP layers, whatever
     // max_context is: Qwen documents one factor per deployment rather than one per window. 1 leaves
@@ -605,8 +726,8 @@ struct EngineOptions {
     float rope_scaling_factor = 1.0F;
     // The interpolation threshold; 0 is the model's native window.
     std::uint32_t rope_scaling_original_context = 0;
-    // Reserves the grammar mask planes that JSON and JSON Schema constrained requests sample
-    // through. Off, those requests are refused and a DFlash round carries no grammar stage.
+    // Enables JSON/JSON Schema request formats. Native tool constraints are available by default
+    // and share the per-lane mask planes even when JSON request formats are disabled.
     bool structured_output = false;
     // Every sampled request draws its tokens by Gumbel-max over keyed noise
     // (ResolvedSamplingParameters::gumbel) instead of by inverse CDF, and its chained drafts (an
@@ -630,6 +751,17 @@ struct EngineOptions {
     // generation until the memory comes back. Not for a GPU that drives the desktop, whose
     // allocations are often not evictable.
     bool wddm_evictable_budget         = false;
+    // StrictVram is a Windows single-device residency guard and selects the Hybrid prefix cache.
+    // Mixed is Windows single-device text generation using ordinary cudaMalloc: it attempts the
+    // requested capacity even above reported CUDA free and accepts driver paging to Shared memory.
+    // Mixed automatic capacity covers at most max_concurrency full max_context windows, without
+    // expanding an idle prefix cache or probing system RAM. Normalization sets its automatic
+    // headroom to zero; StrictVram sets it to cuda_vram_reserve_bytes. Only DriverDefault uses
+    // the independently configured automatic KV headroom.
+    // StrictVram probes may exceed reported free, but only a verified resident layout is admitted.
+    CudaMemoryPolicy cuda_memory_policy = CudaMemoryPolicy::DriverDefault;
+    std::size_t cuda_vram_reserve_bytes = 64ULL << 20;
+    std::size_t cuda_memory_probe_step_bytes = 128ULL << 20;
     ModelSuspendOptions suspend;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
     KvHostTier kv_host_tier;
@@ -704,6 +836,7 @@ struct EngineOptions {
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
+    std::uint32_t cpu_vision_idle_seconds = 300; // 0 retains lazily loaded Qwen CPU Vision weights
     // Speed-for-quality trades, opt-in and off by default. Measured in
     // docs/maintainer/quality-trade-experiments.md: lm_head_q4 costs +0.69% perplexity for a
     // C8 decode gain (~3%, real chat prompts); gdn_state_fp16 is free within measurement noise

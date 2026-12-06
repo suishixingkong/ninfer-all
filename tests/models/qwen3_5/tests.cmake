@@ -2,6 +2,23 @@ ninfer_add_test(ninfer_ngram_proposer_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp"
   LIBRARIES ninfer_core)
 
+# Explicit native fixture executables keep focused layerwise validation outside
+# the all-model numerical bundle. Building one still requires scope inspection.
+foreach(fixture layerwise_attention layerwise_program_query layerwise_kv_transfer layerwise_kv_write layerwise_dflash_features layerwise_dflash_checkpoint)
+  ninfer_add_test(ninfer_qwen3_5_${fixture}_test STANDALONE
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${fixture}.cpp"
+    LIBRARIES ninfer_model_runtime ninfer_core ninfer_ops ninfer::json)
+  target_compile_features(ninfer_qwen3_5_${fixture}_test PRIVATE cxx_std_20)
+  set_tests_properties(ninfer_qwen3_5_${fixture}_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_stage_runtime_dlls(ninfer_qwen3_5_${fixture}_test)
+endforeach()
+ninfer_add_test(ninfer_qwen3_5_layerwise_engine_query_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_layerwise_engine_query.cpp"
+  LIBRARIES ninfer_engine)
+target_compile_features(ninfer_qwen3_5_layerwise_engine_query_test PRIVATE cxx_std_20)
+set_tests_properties(ninfer_qwen3_5_layerwise_engine_query_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_stage_runtime_dlls(ninfer_qwen3_5_layerwise_engine_query_test)
+
 ninfer_add_test(ninfer_ngram_archive_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_archive.cpp"
   LIBRARIES ninfer_model_runtime)
@@ -37,7 +54,10 @@ ninfer_add_test(ninfer_qwen3_5_loading_real_test
 
 ninfer_add_test(ninfer_qwen3_5_loading_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp"
-  LIBRARIES ninfer_model_loading)
+  LIBRARIES ninfer_model_runtime)
+add_test(NAME ninfer_qwen3_5_tp_precision
+  COMMAND ninfer_tests ninfer_qwen3_5_loading_test --tp-policy)
+set_tests_properties(ninfer_qwen3_5_tp_precision PROPERTIES SKIP_RETURN_CODE 77)
 
 set_tests_properties(
   ninfer_qwen3_5_loading_real_test
@@ -261,7 +281,17 @@ ninfer_add_test(ninfer_qwen3_5_mtp_adaptive_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_adaptive.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_qwen3_5_dflash_conditioning_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash_conditioning.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_qwen3_5_structured_round_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_structured_round.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)
 set_tests_properties(ninfer_qwen3_5_structured_round_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Lazy CPU Vision ownership, timed idle release, failure retry, and concurrent first users.
+ninfer_add_test(ninfer_cpu_vision_cache_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_vision_cache.cpp"
+  LIBRARIES ninfer_model_loading)
+ninfer_stage_runtime_dlls(ninfer_cpu_vision_cache_test)

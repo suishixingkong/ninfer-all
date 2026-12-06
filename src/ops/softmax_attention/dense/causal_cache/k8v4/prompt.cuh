@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_tile.cuh"
+
 // Asymmetric K8V4 causal prompt kernel. Unlike this fork's INT8 prompt kernel (which keeps QK on
 // native s8 Tensor Cores, since Ampere/Ada have INT8 tensor-core support), sm_86/sm_89 have no FP8
 // tensor-core path at all, so K is dequantized to BF16 before QK, same as this fork's plain-FP8
@@ -70,7 +72,7 @@ __global__ __maxnreg__(120) void causal_attention_prompt_k8v4_kernel(
     const std::uint8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
     const std::uint8_t* __restrict__ cache_v_scale, Metadata metadata,
     const std::int32_t* __restrict__ positions, float scale, __nv_bfloat16* __restrict__ out,
-    std::int32_t width) {
+    std::int32_t width, PromptPageLseTile page_lse) {
     constexpr int D             = kCausalPromptHeadDim;
     constexpr int Br            = kCausalPromptK8V4Br;
     constexpr int Bc            = kCausalPromptK8V4Bc;
@@ -251,6 +253,9 @@ __global__ __maxnreg__(120) void causal_attention_prompt_k8v4_kernel(
         for (int i = 0; i < 4; ++i) acc[n][i] = 0.0F;
     }
     const float scale_l2 = scale * Log2E;
+    const int producer_row = q0 + (warp >> 1) * 16 + gid;
+    PromptHalfPageLse lse0{prompt_page_lse_slot(page_lse, producer_row)};
+    PromptHalfPageLse lse1{prompt_page_lse_slot(page_lse, producer_row + 8)};
     for (int kb = 0; kb < key_blocks; ++kb) {
         const int k0 = kb * Bc;
         if (warp < ProducerWarps) {
@@ -358,6 +363,8 @@ __global__ __maxnreg__(120) void causal_attention_prompt_k8v4_kernel(
             if (col_half == 0 && lid == 0) {
                 const float tile_l0 = partial_l_s[row0] + partial_l_s[Br + row0];
                 const float tile_l1 = partial_l_s[row1] + partial_l_s[Br + row1];
+                lse0.add(page_lse, kb, kb + 1 == key_blocks, q_head, q_heads, nm0 * scale, alpha0, tile_l0);
+                lse1.add(page_lse, kb, kb + 1 == key_blocks, q_head, q_heads, nm1 * scale, alpha1, tile_l1);
                 running_l_s[row0]   = __fmaf_rn(running_l_s[row0], alpha0, tile_l0);
                 running_l_s[row1]   = __fmaf_rn(running_l_s[row1], alpha1, tile_l1);
                 running_m_s[row0]   = nm0;

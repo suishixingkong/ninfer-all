@@ -88,7 +88,7 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
  * Evaluates B independent normalized Gated DeltaNet recurrences from absolute state-pool slots
  * without modifying any state. q/k are BF16 [128,Hq,T,B], v/out are BF16 [128,Hv,T,B], g/beta
  * are FP32 [Hv,T,B], and ssm_states is FP32 [128,128,Hv,S]. The ReplaySSM execution domain is
- * B=1..8 and T=1..16, plus B=1 and T=17..64, with Hq=16 and Hv in {32,48}. T=1 records a row
+ * B=1..8 and T=1..16, plus B=1 and T=17..64, with Hq=16 and Hv in {16,32,48}. T=1 records a row
  * verified at its anchor alone.
  * scale is 1/sqrt(128).
  *

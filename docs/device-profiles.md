@@ -116,6 +116,7 @@ survives a second interleaved measurement, and its output matches the compiled r
 
 | route key | chooses | measured on |
 |---|---|---|
+| `gguf_vector/q4_k`, `gguf_vector/q6_k` | scalar or cooperative weight loads for dense GGUF vector products; both retain decoded values and dot-product rounding | widths 1 to 8, wide and tall products plus fused SwiGLU; a width takes cooperative loads only when both families win |
 | `t2_i8_route` | small-T kernel or prefill GEMM per width, ternary (Bonsai) projections | the GDN layer's projections at widths 16 to 192 |
 | `t2_i8_small/<N>x<K>` | row and column tile of the ternary small-T kernel; past 32 columns a single launch of 40, 48, 56 or 64 columns (`r32c40`, `r32c48`, `r32c56`, `r32c64`, `r32c64w1`, `r16c64w1`) instead of the compiled launches of 32 columns and the rest | every ternary projection shape, widths 1 to 32, 40, 48, 56 and 64 |
 | `q4_q5_attn_input/...`, `q4_q5_gdn_input/...`, `q5_linear_add/...`, `q4_linear_swiglu/...` | fused groupwise (Qwen3.6/3.8) projection schedules | the model shapes, widths 1 to 64 |
@@ -145,6 +146,11 @@ survives a second interleaved measurement, and its output matches the compiled r
 `NINFER_GDN_TWO_STAGE` (`0` or `1`) override the profile for their route; `NINFER_PROMPT_SPLITS=0`
 turns the prompt key splits off and `N` forces N splits wherever a call may split; `NINFER_LINEAR_ROUTES`
 (`legacy` or `unified`) takes one table for every Linear shape and every `unified/*` switch. `--fast-prefill-kernel` turns the fast prompt kernel on regardless.
+
+The scoped `int8:legacy|unified` forms affect only NVFP4 W4A8; the `a16:` forms
+affect only NVFP4 A16/A4. Plain NVFP4 W4A8 Linear defaults to Unified at every
+width, including MTP T=1, because Legacy has no implementation for that policy.
+An explicit Legacy override is rejected by both planning and execution.
 
 ## Batch composition
 

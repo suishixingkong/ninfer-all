@@ -1,6 +1,7 @@
 #include "runtime/engine/device_profile.h"
 
 #include "runtime/engine/device_profiles_builtin.h"
+#include "runtime/engine/mxfp8_profile_compat.h"
 
 #include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>
@@ -284,6 +285,13 @@ std::optional<ops::DeviceRouteProfile> find_device_route_profile(
                 note(path.string() + ": the entry for " + std::string(hardware_class) +
                      " records no route catalog and is ignored; recalibrate (ninfer-calibrate, or "
                      "--device-profile calibrate)");
+            } else if (detail::additive_mxfp8_catalog(route_catalog, found->calibration->route_catalog)) {
+                measured = found->profile;
+                std::erase_if(measured->routes, [](const auto& item) {
+                    return item.first.starts_with(detail::kMxfp8ProfilePrefix);
+                });
+                note(path.string() + ": retained unchanged pre-MXFP8 calibrated routes; "
+                     "new FP8 keys require current-catalog calibration");
             } else if (found->calibration->route_catalog != route_catalog) {
                 note(path.string() + ": the entry for " + std::string(hardware_class) +
                      " was calibrated against route catalog " + found->calibration->route_catalog +
@@ -321,9 +329,13 @@ DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::pat
             existing.profile.multiprocessors != profile.multiprocessors) {
             continue;
         }
+        const bool additive = existing.calibration && entry.calibration &&
+            detail::additive_mxfp8_catalog(entry.calibration->route_catalog,
+                                           existing.calibration->route_catalog);
         if (!replaced && existing.calibration && entry.calibration &&
-            existing.calibration->route_catalog == entry.calibration->route_catalog) {
+            (existing.calibration->route_catalog == entry.calibration->route_catalog || additive)) {
             for (const auto& [key, bands] : existing.profile.routes) {
+                if (additive && key.starts_with(detail::kMxfp8ProfilePrefix)) { continue; }
                 stored.profile.routes.try_emplace(key, bands);
             }
         }
