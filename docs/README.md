@@ -90,6 +90,7 @@ other references own narrower contracts:
 | [Paged KV context store](maintainer/paged-kv-cache.md) | typed pools, pages, replicas, address spaces, reservations and consumer views |
 | [ReplaySSM GDN](maintainer/replayssm-gdn.md) | raw transition records and faithful commitment of the verified state prefix |
 | [Op development](maintainer/op-development.md) | semantic boundaries, source ownership, numerical qualification and performance evidence |
+| [Volta port from v100xN](maintainer/volta-port-from-v100xn.md) | the sm_70 routes ninfer-v100xN adds over this tree's dequant+cuBLAS tier, the five ABI/semantic differences that block a copy, which candidates were measured and rejected, and the one route that shipped (MoE prefill, 1.65–1.98x) |
 | [Operational logging](maintainer/logging.md) | log ownership, presentation, severity and data policy |
 | [Cutting a release](maintainer/release-process.md) | the release-archive flow, the packagers and their checks |
 | [Launcher profiles](maintainer/launcher-profiles.md) | `run` and `download-model`, the serving profile per model, and the reasons behind each flag |
