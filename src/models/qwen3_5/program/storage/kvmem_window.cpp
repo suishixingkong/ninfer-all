@@ -3116,8 +3116,12 @@ void ProgramImpl::capture_memory_anchor(SequenceState& sequence, std::uint32_t c
         for (const auto kind : checkpoint_kinds(window)) {
             const auto& candidate = memory_checkpoint_slot(window, kind);
             if (candidate && candidate->prefix.size() == sequence.text_kv_valid) {
-                auto shared = candidate;
-                memory_checkpoint_slot(window, KvmemCheckpointKind::ReuseAnchor) = std::move(shared);
+                // Deep-copy the checkpoint so the ReuseAnchor owns an independent
+                // prefix_digest and prefix_identity. A shared_ptr alias would let a
+                // later sequence's capture overwrite the shared state and corrupt
+                // cross-session prefix matching.
+                auto copy = std::make_shared<KvmemPrefixCheckpoint>(*candidate);
+                memory_checkpoint_slot(window, KvmemCheckpointKind::ReuseAnchor) = std::move(copy);
                 window.coverage.remember({kvmem::CheckpointPurpose::ReuseAnchor,
                     memory_checkpoint_slot(window,KvmemCheckpointKind::ReuseAnchor)},kvmem::CoveragePurpose::Anchor);
                 window.checkpoints.prune();
@@ -3128,7 +3132,7 @@ void ProgramImpl::capture_memory_anchor(SequenceState& sequence, std::uint32_t c
         if (!chunk_tokens) return; // A restored boundary can only alias an existing complete state.
         if (skip_memory_coverage(sequence)) return;
         copy_tail(sequence, prefill_hidden.slice(1, static_cast<std::int32_t>(chunk_tokens) - 1, 1));
-        { auto cp = capture_memory_checkpoint(sequence); std::fprintf(stderr,"KVMEM_ANCHOR_CAPTURE frontier=%zu tok0=%d tok1=%d tok2=%d tok3=%d\n",(size_t)sequence.text_kv_valid,(int)sequence.ledger.empty()?-1:(int)sequence.ledger[0],sequence.ledger.size()>1?(int)sequence.ledger[1]:-1,sequence.ledger.size()>2?(int)sequence.ledger[2]:-1,sequence.ledger.size()>3?(int)sequence.ledger[3]:-1); memory_checkpoint_slot(window, KvmemCheckpointKind::ReuseAnchor) = std::move(cp); }
+        memory_checkpoint_slot(window, KvmemCheckpointKind::ReuseAnchor) = capture_memory_checkpoint(sequence);
         window.coverage.remember({kvmem::CheckpointPurpose::ReuseAnchor,
             memory_checkpoint_slot(window,KvmemCheckpointKind::ReuseAnchor)},kvmem::CoveragePurpose::Anchor);
         window.checkpoints.prune();
@@ -3695,7 +3699,7 @@ std::optional<KvmemHistoryMatch> ProgramImpl::memory_restorable_history(
             for(const auto kind:checkpoint_kinds(*history)) {
                 const auto* cp=memory_checkpoint(*history,kind);
                 const auto order=rank++;
-                if(!cp || !seen.insert(cp).second || !cp->prefix.size() || cp->prefix.size()>limit) continue;
+                if(!cp || !seen.insert(cp).second || cp->prefix.size() < 64 || cp->prefix.size()>limit) continue;
                 {
                     if(!digests || digests->size()!=prompt.token_ids.size()) {
                         incoming.assign(prompt); digests=&incoming;

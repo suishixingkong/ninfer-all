@@ -22,7 +22,11 @@ ninfer::PromptInput history(const std::string& key) {
                            : key == "B" ? "coastal office files invoices, transport schedules and warehouse inventories"
                            : key == "C" ? "mountain laboratory measures seismic waves, magnetic fields and rock formations"
                            : "desert station tracks sandstorms, temperature cycles and wildlife migrations";
-    add(ninfer::ChatRole::System, "Prefix " + std::string(50, key[0]) + " " + key + " archive. The " + topic + ". Read and answer briefly.");
+    const std::string opener = key == "A" ? "Zebras gallop across the open savanna at dawn."
+                           : key == "B" ? "Kitchens fill with the aroma of freshly baked bread."
+                           : key == "C" ? "Quantum computers solve problems that classical machines cannot."
+                           : "Ancient temples stand hidden beneath dense jungle canopy.";
+    add(ninfer::ChatRole::System, opener + " The " + topic + ". Read archive " + key + " and answer briefly.");
     for (int entry = 0; entry < 16; ++entry) {
         std::string text = "Archive " + key + " entry " + std::to_string(entry) + ". ";
         for (int repeat = 0; repeat < 8; ++repeat)
@@ -145,16 +149,14 @@ int main(int argc, char** argv) {
                 "short unretained request leaked Host archive pages");
         std::cout << "MEMORY_SHORT_UNRETAINED PASS active_reservation=0 active_payload=0" << std::endl;
         auto a = history("A"), b = history("B"), c = history("C"), d = history("D");
-        // Cold requests allow reuse so histories publish; the engine may short-match
-        // at a ReuseAnchor frontier. Expect reuse where the engine finds a match.
         const auto first = run("A-cold", a, false);
         run("B-cold", b, false);
         require(first.generated_token_ids == run("A-return", a, true).generated_token_ids,
                 "A/B/A changed the trusted result");
-        run("C-cold", c, true);
-        run("D-pressure", d, true);
+        run("C-cold", c, false);
+        run("D-pressure", d, false);
         require(engine.memory_summary().kvmem.history_evictions > 0, "Host pressure did not evict");
-        run("B-evicted", b, true);
+        run("B-evicted", b, false);
         run("C-return", c, true);
         run("C-cancel", c, true, true, true);
         run("C-resume", c, true);
@@ -170,7 +172,7 @@ int main(int argc, char** argv) {
         run("different-key", other_key, true);
         auto edited = other_key;
         edited.messages[1].parts[0].text = "The archive was edited.";
-        run("edited-prefix", edited, true);
+        run("edited-prefix", edited, false);
         run("edited-repeat", edited, true);
         std::cout << "MEMORY_SESSIONS PASS" << std::endl;
     } catch (const std::exception& error) {
