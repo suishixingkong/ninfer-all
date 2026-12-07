@@ -543,6 +543,16 @@
   （0.94 / 10.09 GiB），而 decode 本身是**带宽受限**（27B：23 ms/step 读 10.9 GiB ≈ 474 GB/s），
   GEMM 效率不是那一步的瓶颈。按「不提速不进树」的判据，**不搬**。
 - **PDL：不必移植**（`core/pdl.cuh` 只在 120a 上有效，sm_70 上 `pdl::launch_arch` 退化为普通启动）。
+- **`--volta-fast-decode`：评估后不移植（2026-12-07）。** 该开关在 v100xN 里的语义是「QUASAR SM70
+  packed NVFP4 的 FP32 epilogue + packed MTP W8 归约」，并且**硬依赖 QUASAR 产物**（`bindings.cpp`
+  直接 `throw "volta_fast_decode requires QUASAR SM70 TP1/TP2/TP4 PP1"`）。实现落点全部是 NVFP4/QPN
+  路径（`nvfp4_volta_qpn_gemm.cu`、`nvfp4_linear_swiglu_qpn_split.cu`、`nvfp4_gdn_input_sm70.cu`、
+  `w8_prepack_sm70.cu` 的 `w8_dflash_projection`）。本机三模型的产物是 IQ3_S/PTQ1_0/IQ1_S 等 gguf
+  块格式，一个 NVFP4/FP8 都没有 ⇒ 开关在本机**永远无法触发**；即便有产物，它也「may change logits,
+  acceptance and output」，与 §11「不在默认路径上启用任何允许改变输出的数值 profile」冲突。
+  v100xN 文档里 TP2 DFlash 122.65 → 168.15 tok/s 的数字是 long-attention + fast-decode **两者叠加**
+  在 NVFP4 QUASAR 双卡上的结果，不可迁移到本机单卡 gguf 形态。判据仍是「不提速不进树」——此处是
+  「无产物可提速 + 质量换速度」，**不移植、不加开关**。
 - **多卡无法实机：把测试修到能在单卡上模拟，并跑通了。** `ninfer_multi_gpu_test` 原本在这台机器上
   永远是红的，两处都是**测试自己的问题**，与交换无关：
   1. 它按 `cudaGetDeviceCount` 把 rank 摊到所有卡上，于是摊到了机器里那张 **GTX 950（compute 5.2）**，
