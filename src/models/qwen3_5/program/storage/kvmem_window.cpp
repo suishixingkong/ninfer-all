@@ -3128,7 +3128,7 @@ void ProgramImpl::capture_memory_anchor(SequenceState& sequence, std::uint32_t c
         if (!chunk_tokens) return; // A restored boundary can only alias an existing complete state.
         if (skip_memory_coverage(sequence)) return;
         copy_tail(sequence, prefill_hidden.slice(1, static_cast<std::int32_t>(chunk_tokens) - 1, 1));
-        memory_checkpoint_slot(window, KvmemCheckpointKind::ReuseAnchor) = capture_memory_checkpoint(sequence);
+        { auto cp = capture_memory_checkpoint(sequence); std::fprintf(stderr,"KVMEM_ANCHOR_CAPTURE frontier=%zu tok0=%d tok1=%d tok2=%d tok3=%d\n",(size_t)sequence.text_kv_valid,(int)sequence.ledger.empty()?-1:(int)sequence.ledger[0],sequence.ledger.size()>1?(int)sequence.ledger[1]:-1,sequence.ledger.size()>2?(int)sequence.ledger[2]:-1,sequence.ledger.size()>3?(int)sequence.ledger[3]:-1); memory_checkpoint_slot(window, KvmemCheckpointKind::ReuseAnchor) = std::move(cp); }
         window.coverage.remember({kvmem::CheckpointPurpose::ReuseAnchor,
             memory_checkpoint_slot(window,KvmemCheckpointKind::ReuseAnchor)},kvmem::CoveragePurpose::Anchor);
         window.checkpoints.prune();

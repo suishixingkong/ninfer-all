@@ -578,7 +578,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
               std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens) +
                  options.speculative.draft_tokens <= options.kvmem.reserve_tokens));
         const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2) && memory_ngram_supported &&
-            options.speculative.mtp_attention_window == 0;
+            (!options.speculative.mtp_attention_window || *options.speculative.mtp_attention_window == 0);
 
         if (options.purpose != EnginePurpose::Generation || options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency ||
             options.concurrent_prefill ||
