@@ -29,6 +29,14 @@ ninfer_add_op_test(ninfer_linear_t2_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_t2_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
 
+ninfer_add_op_test(ninfer_linear_ptq1_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ptq1.cpp"
+  LIBRARIES ninfer_linear_test_support)
+
+ninfer_add_op_test(ninfer_linear_ptq1_a8_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ptq1_a8.cpp"
+  LIBRARIES ninfer_linear_test_support)
+
 ninfer_add_op_test(ninfer_linear_t2_a8_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_t2_a8.cpp"
   LIBRARIES ninfer_linear_test_support)
@@ -131,3 +139,8 @@ target_include_directories(ninfer_linear_gguf_cooperative_test PRIVATE
 ninfer_add_op_test(ninfer_linear_stq_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq.cpp"
   LIBRARIES ninfer_ops)
+
+# T5's ternary projections (the row-split T5_G128_FP16 form) against an FP64 oracle.
+ninfer_add_op_test(ninfer_linear_t5_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_t5.cpp" LIBRARIES ninfer_ops)
+ninfer_stage_runtime_dlls(ninfer_linear_t5_test)

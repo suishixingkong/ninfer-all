@@ -722,3 +722,22 @@ The physical selection disables device-profile calibration (`device_profile=off`
 correctness gate. It does not qualify device-profile performance. The runner must record distinct
 GPU UUIDs for CUDA devices 0 and 1. A `0,0` result does not qualify two physical GPUs. On `sm_75`,
 use the pinned groupwise Qwen3.6 artifact; NVFP4 expert banks are not supported.
+
+## Ternary Bonsai (PTQ1_G128_FP16 / T5_G128_FP16)
+
+The native row-split ternary formats the Bonsai 2.5 artifacts store, and the T5 projections of
+`Bonsai2.5-T5-MTP-Q4.ninfer`. `ninfer_artifact_ptq1_test` decodes PTQ1 rows through the artifact
+reader; `ninfer_linear_ptq1_test`, `ninfer_linear_ptq1_a8_test`, `ninfer_linear_t5_test`,
+`ninfer_linear_add_ptq1_test` and `ninfer_linear_swiglu_ptq1_test` check the projection kernels
+against an FP64 oracle; `tests/artifact/test_ptq1.py` and `tests/artifact/test_t5.py` check the
+row-split codecs.
+
+`ninfer_qwen3_5_bonsai2_5_real_test` is the model-level gate. It skips without
+`NINFER_TEST_ARTIFACT`, requires an artifact whose `model_id` names Bonsai and whose `weights_id`
+carries `t5_g128_fp16`, then checks that greedy decode is deterministic and that a multi-chunk
+prefill over the T5 projections generates.
+
+```bash
+NINFER_TEST_ARTIFACT=/absolute/path/to/Bonsai2.5-T5-MTP-Q4.ninfer \
+  ./build/tests/ninfer_tests ninfer_qwen3_5_bonsai2_5_real_test
+```

@@ -1,4 +1,6 @@
 #include "core/qtype.h"
+#include "ops/linear/t5/t5_project.h"
+
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
@@ -7,6 +9,7 @@
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/linear/ptq1/ptq1_dispatch.h"
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
@@ -135,6 +138,18 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::Q8_G32_FP16:
         detail::q8_dispatch(x, w, out, policy, stream);
         return;
+    case QType::T5_G128_FP16: {
+        Tensor* outputs[]{&out};
+        detail::t5_project(x, w, outputs, false, policy, workspace, stream);
+        return;
+    }
+    case QType::PTQ1_G128_FP16:
+        if (workspace != nullptr && out.dtype == DType::BF16 && detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, x.ne[1])) {
+            detail::t2_a8_linear(x, w, out, *workspace, stream);
+            return;
+        }
+        detail::ptq1_dispatch(x, w, out, policy, stream);
+        return;
     case QType::T2_G128_FP16:
         if (workspace != nullptr && (out.dtype == DType::BF16 || out.dtype == DType::FP32) &&
             detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, x.ne[1])) {
@@ -180,6 +195,13 @@ std::size_t linear_route_workspace_bytes(QType qtype, std::int32_t output_rows,
         (void)detail::select_q8_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q8_launch(output_rows, input_rows, max_tokens, policy);
         return 0;
+    case QType::T5_G128_FP16:
+        if (output_rows <= 0) { throw std::invalid_argument("linear workspace: T5 rows must be positive"); }
+        return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
+    case QType::PTQ1_G128_FP16:
+        detail::validate_ptq1_shape(output_rows, input_rows, min_tokens, policy);
+        detail::validate_ptq1_shape(output_rows, input_rows, max_tokens, policy);
+        return detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens, true);
     case QType::T2_G128_FP16:
         (void)detail::select_t2_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_t2_launch(output_rows, input_rows, max_tokens, policy);
@@ -286,6 +308,8 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::Q6_G64_FP16:
     case QType::Q8_G32_FP16:
     case QType::T2_G128_FP16:
+    case QType::PTQ1_G128_FP16:
+    case QType::T5_G128_FP16:
     case QType::FP8_E4M3FN_ROW_BF16:
     case QType::NVFP4:
         return true;
@@ -306,9 +330,16 @@ GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
 }
 
 LinearShareUnits linear_share_units(QType format) noexcept {
+    // The GGUF integer matrix route requires whole 128-row output tiles on every rank.
+    // Stored GGUF blocks constrain columns separately; row-aligned cuts preserve the bytes.
+    if (is_gguf(format)) { return {128, 1}; }
     switch (format) {
     case QType::T2_G128_FP16:
         return {32, detail::kT2RuntimeShapeK};
+    case QType::PTQ1_G128_FP16:
+        return {64, 512};
+    case QType::T5_G128_FP16:
+        return {128, 1024};
     case QType::FP8_E4M3FN_ROW_BF16:
         return detail::kFp8ShareUnits;
     case QType::NVFP4:

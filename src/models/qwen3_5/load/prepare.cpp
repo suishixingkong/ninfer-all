@@ -42,6 +42,9 @@ bool stored_as(const artifact::Binder& binder, const artifact::ParameterReferenc
 
 bool keeps_permission(const artifact::Binder& binder, const artifact::ParameterReference& reference,
                       ops::LinearPolicy policy) {
+    if (ops::allows_a8(policy) && stored_as(binder, reference, QType::T5_G128_FP16)) {
+        return true; // Integer tensor cores; independent of FP8/FP4 architecture support.
+    }
     switch (policy) {
     case ops::LinearPolicy::AllowA4:
         return kNvfp4A4Built && stored_as(binder, reference, QType::NVFP4);

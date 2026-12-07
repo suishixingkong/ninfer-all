@@ -19,6 +19,7 @@ and `--source dflash2`, which share the geometry.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Callable
 
 import numpy as np
@@ -26,12 +27,16 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
+from .dense_geometry import DenseGeometry
 from .methods import AuxiliaryValue, cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, _optional
 from .sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
 
 T2 = "t2_g128_fp16"
+PTQ1 = "ptq1_g128_fp16"
+T5 = "t5_g128_fp16"
+GGUF_PTQ1 = "gguf_ptq1_0"
 
 # The DFlash2 adapter projections a ternary artifact encodes as Q4. The fused query/key/value
 # projection, which the context key/value Uses share, stays Q8 for its Q8-only three-output op.
@@ -60,9 +65,14 @@ GDN_CHANNELS = 2 * GDN_KEY_DIM + GDN_VALUE_DIM
 GDN_TAPS = 4
 HADAMARD_BLOCK = 1024
 SIGN_WIDTHS = (HIDDEN, ATTENTION_QUERY_ROWS, INTERMEDIATE)
+DENSE_GEOMETRY = DenseGeometry(
+    HIDDEN, INTERMEDIATE, VOCABULARY, LAYERS, ATTENTION_HEADS,
+    ATTENTION_KV_ROWS // ATTENTION_HEAD_DIM, ATTENTION_HEAD_DIM,
+    GDN_KEY_HEADS, GDN_VALUE_HEADS, GDN_HEAD_DIM, GDN_TAPS, False,
+)
 
 # The ternary GGUF types and the artifact format their rows take.
-TERNARY_FORMATS = {"PQ2_0": T2, "PTQ1_0": "gguf_ptq1_0"}
+TERNARY_FORMATS = {"PQ2_0": T2, "PTQ1_0": GGUF_PTQ1}
 # The storage the GDN A/B controls may have: BF16 words, or F32 words BF16 holds exactly.
 CONTROL_TYPES = ("BF16", "F32")
 MTP_BLOCK = LAYERS
@@ -321,25 +331,38 @@ def _flat(read_rows, k: int):
 
 
 def ternary_source(
-    gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap
+    gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap, format: str = T2
 ) -> LogicalSource:
-    """Rotated ternary rows as encoded T2 words, and their exact values for any other method."""
+    """Exact rotated ternary rows for native T2, PTQ1 or T5 storage."""
 
     k = shape[1]
 
     def encoded(begin: int, end: int) -> EncodedRows:
         index = select(begin, end)
         low, high = int(index.min()), int(index.max()) + 1
+        if format == PTQ1 and gguf.info(tensor).type_name == "PTQ1_0":
+            row_bytes = k // 128 * 28
+            raw = gguf.tensor_bytes(tensor, low * row_bytes, high * row_bytes)
+            selected = np.asarray(raw).reshape(high - low, k // 128, 28)[index - low]
+            codes = np.ascontiguousarray(selected[:, :, :26]).reshape(end - begin, -1)
+            scales = np.ascontiguousarray(selected[:, :, 26:]).view("<f2").reshape(end - begin, k // 128)
+            return EncodedRows(PTQ1, torch.from_numpy(codes), torch.from_numpy(scales), packed=True)
         blocks = gguf.read_ternary(tensor, low, high)
         return EncodedRows(
-            T2,
+            format,
             torch.from_numpy(np.ascontiguousarray(blocks.values[index - low])),
             torch.from_numpy(np.ascontiguousarray(blocks.scales[index - low])),
         )
 
     def values(first: int, last: int) -> torch.Tensor:
         words = encoded(first, last)
-        return words.codes.float() * words.scales.float().unsqueeze(-1)
+        if words.packed:
+            from tools.artifact.codecs.ptq1 import unpack
+            records = words.codes.reshape(-1, 26)
+            codes = unpack(records[:, :24], records[:, 24:]).reshape(last - first, k // 128, 128)
+        else:
+            codes = words.codes
+        return codes.float() * words.scales.float().unsqueeze(-1)
 
     return LogicalSource(shape, f"{tensor}{list(shape)}", _flat(values, k), encoded)
 
@@ -388,32 +411,20 @@ def mtp_sources(
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
     """Block 64's MTP head: its stored (unrotated) blocks as encoded rows and its norms."""
 
-    from .gguf_blocks import _attention, _layer, block_source
+    from .gguf_blocks import mtp_sources as dense_mtp_sources
 
-    g, p = f"blk.{MTP_BLOCK}.", "mtp/layers/0/"
-    encoded, direct = _layer(gguf, g, p)
-    e, d = _attention(gguf, g, p + "attention/")
-    encoded |= e
-    direct |= d
-    encoded["mtp/input_projection"] = block_source(
-        gguf, g + "nextn.eh_proj.weight", (HIDDEN, 2 * HIDDEN), rows()
-    )
-    for role, tensor in (
-        ("embedding_norm", "nextn.enorm.weight"),
-        ("hidden_norm", "nextn.hnorm.weight"),
-        ("final_norm", "nextn.shared_head_norm.weight"),
-    ):
-        direct["mtp/" + role] = _norm(gguf, g + tensor, True)
-    return encoded, direct
+    return dense_mtp_sources(gguf, DENSE_GEOMETRY)
 
 
 def text_sources(
-    gguf: GGUFFile,
+    gguf: GGUFFile, format: str | None = None,
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
     """Encoded sources (T2 words of PQ2_0 rows, the blocks of PTQ1_0 rows) and direct sources of
     every GGUF-backed text parameter."""
 
-    ternary_rows = ternary_source if ternary_kind(gguf) == "PQ2_0" else ptq1_source
+    if format is None:
+        format = TERNARY_FORMATS[ternary_kind(gguf)]
+    ternary_rows = ptq1_source if format == GGUF_PTQ1 else partial(ternary_source, format=format)
     encoded = {
         "text/output_head": ternary_rows(
             gguf, "output.weight", (VOCABULARY, HIDDEN), rows()
@@ -529,7 +540,7 @@ def _group_projections(recipe, prefix: str, gdn: bool, pairs: bool) -> None:
     recipe.group([prefix + "mlp/gate", prefix + "mlp/up"])
 
 
-def bonsai2_27b_ternary(model, recipe, sources):
+def bonsai2_27b_ternary(model, recipe, sources, *, format=None, use_embedded_mtp=True):
     """Ternary Bonsai 2 or 2.5 27B from `--source ternary=<the PQ2_0 or PTQ1_0 GGUF>`; with an
     `-mtp` GGUF the MTP head from its block 64, with `--source vision=<mmproj GGUF>` the release's
     Vision tower."""
@@ -545,8 +556,8 @@ def bonsai2_27b_ternary(model, recipe, sources):
         )
     gguf = sources["ternary"]
     validate(gguf)
-    kind = ternary_kind(gguf)
-    format = TERNARY_FORMATS[kind]
+    if format is None:
+        format = TERNARY_FORMATS[ternary_kind(gguf)]
     signs = sign_vectors(gguf)
     _optional(model, recipe)
     if "vision" in model.components and "vision" in sources:
@@ -560,17 +571,17 @@ def bonsai2_27b_ternary(model, recipe, sources):
         if name.startswith("dflash2/") and name.endswith(DFLASH2_Q4_PROJECTIONS):
             recipe.assign(name, format=Q4, method=grouped_absmax)
     # The GGUF's own MTP head (block 64), unless `--source mtp` names another one.
-    mtp = "mtp" in model.components and has_mtp(gguf) and "mtp" not in sources
-    encoded, direct = text_sources(gguf)
+    mtp = use_embedded_mtp and "mtp" in model.components and has_mtp(gguf) and "mtp" not in sources
+    encoded, direct = text_sources(gguf, format)
     mtp_encoded, mtp_direct = mtp_sources(gguf) if mtp else ({}, {})
-    blocks = format != T2
+    blocks = format == GGUF_PTQ1
     for name, source in encoded.items():
         recipe.assign(
             name,
             format=format,
             method=import_encoded,
             source=source,
-            activation_policy="AllowA8" if blocks else None,
+            activation_policy="AllowA8" if blocks or format == T5 else "A16Only",
         )
     for name, source in mtp_encoded.items():
         recipe.assign(
@@ -606,7 +617,47 @@ def bonsai2_27b_ternary(model, recipe, sources):
             )
 
 
-RECIPES = {"bonsai2_27b_ternary": bonsai2_27b_ternary}
+def bonsai2_27b_ternary_gguf_mtp(model, recipe, sources):
+    """Ternary text plus byte-preserving GGUF MTP from --source gguf=PATH.
+
+    The MTP GGUF uses the dense exporter's +1-stored norms, as the Bonsai r3
+    exports do. The regular companion still supplies the model's MTP geometry.
+    """
+    from .gguf_blocks import mtp_sources, _group_same_format
+
+    if "mtp" not in model.components:
+        raise ValueError("the GGUF MTP recipe requires --components text,mtp")
+    bonsai2_27b_ternary(model, recipe, sources, format=T2, use_embedded_mtp=False)
+    encoded, direct = mtp_sources(sources["gguf"], DenseGeometry.from_config(model.config))
+    formats = {}
+    for name, source in encoded.items():
+        formats[name] = source.read_encoded(0, 1).format
+        recipe.assign(name, format=formats[name], method=import_encoded,
+                      source=source, activation_policy="AllowA8")
+    for name, source in direct.items():
+        recipe.assign(name, format=model.parameters[name].direct_format,
+                      method=cast_direct, source=source)
+    p = "mtp/layers/0/"
+    _group_same_format(recipe, [p + "attention/" + role
+                               for role in ("query", "key", "gate", "value")], formats)
+    _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
+
+
+def bonsai2_27b_ptq1(model, recipe, sources):
+    """Native PTQ1 text weights; retain the companion's optional Vision/MTP components."""
+    bonsai2_27b_ternary(model, recipe, sources, format=PTQ1)
+
+
+def bonsai2_27b_t5(model, recipe, sources):
+    """Exact Bonsai ternary weights in the JGamboa T5 layout with A8 execution."""
+    bonsai2_27b_ternary(model, recipe, sources, format=T5)
+
+
+RECIPES = {"bonsai2_27b_t5": bonsai2_27b_t5,
+           "bonsai2_27b_ptq1": bonsai2_27b_ptq1,
+           "bonsai2_27b_ternary": bonsai2_27b_ternary,
+           "bonsai2_27b_ternary_gguf_mtp": bonsai2_27b_ternary_gguf_mtp}
+
 
 __all__ = [
     "EXPECTED_HEADER",

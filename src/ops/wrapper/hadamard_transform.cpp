@@ -268,20 +268,23 @@ void embedding_rotated(const Tensor& ids, const Weight& table, const Tensor& sig
     if (out.ne[0] != width || out.ne[1] != ids.ne[0] || out.ne[2] != 1 || out.ne[3] != 1) {
         throw std::invalid_argument("embedding_rotated: out must be [K, T] with K the sign width");
     }
-    const bool t2 = table.qtype == QType::T2_G128_FP16 && table.layout == QuantLayout::RowSplit &&
-                    table.scales != nullptr && table.scale_dtype == DType::FP16;
-    const bool ptq1 =
+    const bool native_ptq1 = table.qtype == QType::PTQ1_G128_FP16;
+    const bool native = is_ternary(table.qtype) && table.layout == QuantLayout::RowSplit &&
+                        table.scales != nullptr && table.scale_dtype == DType::FP16 &&
+                        table.padded_shape[1] == width && table.group == 128 &&
+                        (native_ptq1 ? table.qhigh != nullptr && table.high_plane_bytes != 0
+                                     : table.qhigh == nullptr && table.high_plane_bytes == 0);
+    const bool gguf_ptq1 =
         table.qtype == QType::GGUF_PTQ1_0 && table.layout == QuantLayout::GgufBlocks;
-    if ((!t2 && !ptq1) || table.qdata == nullptr || table.k != width || table.n <= 0 ||
+    if ((!native && !gguf_ptq1) || table.qdata == nullptr || table.k != width || table.n <= 0 ||
         !aligned4(table.qdata)) {
-        throw std::invalid_argument("embedding_rotated: table must be a row-split t2_g128_fp16 or "
-                                    "a gguf_ptq1_0 [vocab, K] weight");
+        throw std::invalid_argument("embedding_rotated: table must be a supported ternary [vocab, K] weight");
     }
     if (ids.ne[0] == 0) { return; }
-    if (t2) {
-        detail::embedding_rotated_t2_launch(ids, table, signs, out, stream);
-    } else {
+    if (gguf_ptq1) {
         detail::embedding_rotated_ptq1_launch(ids, table, signs, out, stream);
+    } else {
+        detail::embedding_rotated_ternary_launch(ids, table, signs, out, stream);
     }
 }
 

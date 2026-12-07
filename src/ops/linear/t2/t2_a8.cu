@@ -371,6 +371,23 @@ bool tile_rows_fast(std::int32_t output_rows, std::int32_t columns) {
 
 template <std::int32_t kCols, class Epilogue>
 void tile_gemm(const T2A8Activations& x, const Weight& w, Epilogue epilogue, cudaStream_t stream) {
+    if (w.qtype == QType::PTQ1_G128_FP16) {
+        // PTQ1_0's tile: its own schedule (128 rows, a single-buffered int8 plane), and the raw high
+        // plane handed to the kernel -- the only argument the T2 instantiation does not take.
+        using C                      = T2PrefillI8Ptq1;
+        const std::int32_t columns   = tile_columns(x.tokens);
+        const std::string key = "ptq1_i8_tile/" + std::to_string(w.n) + "x" + std::to_string(w.k);
+        const bool rows_fast = device_route_schedule(key, x.tokens) == "rows";
+        const unsigned column_blocks = static_cast<unsigned>(columns / C::kColumns);
+        const unsigned row_blocks    = static_cast<unsigned>(w.n / C::kRows);
+        const dim3 grid = rows_fast ? dim3(row_blocks, column_blocks) : dim3(column_blocks, row_blocks);
+        t2_prefill_i8_kernel<kCols, Epilogue, true><<<grid, C::kThreads, 0, stream>>>(
+            static_cast<const std::uint8_t*>(w.qdata), static_cast<const __half*>(w.scales), x.codes,
+            x.scales, columns, x.tokens, rows_fast, epilogue,
+            static_cast<const std::uint8_t*>(w.qhigh));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     using C                    = T2PrefillI8;
     const std::int32_t columns = tile_columns(x.tokens);
     const bool rows_fast       = tile_rows_fast(w.n, columns);
@@ -385,13 +402,14 @@ void tile_gemm(const T2A8Activations& x, const Weight& w, Epilogue epilogue, cud
 
 template <class Epilogue>
 void project(const T2A8Activations& x, const Weight& w, Epilogue epilogue, cudaStream_t stream) {
-    if (w.k != x.input_rows || !t2_a8_supported(w, x.tokens)) {
+    if ((w.qtype == QType::PTQ1_G128_FP16) != x.ptq1_tile ||
+        w.k != x.input_rows || !t2_a8_supported(w, x.tokens)) {
         throw std::invalid_argument("t2 a8: unsupported profile");
     }
-    if (route(x.tokens) == Route::SmallT) {
+    if (!x.ptq1_tile && route(x.tokens) == Route::SmallT) {
         return small_route<Epilogue>(x, {&w, epilogue}, nullptr, stream);
     }
-    if (prefill_tile()) {
+    if (x.ptq1_tile || prefill_tile()) {
         by_width(w.k, [&]<std::int32_t kCols>() { tile_gemm<kCols>(x, w, epilogue, stream); });
         return;
     }
@@ -404,7 +422,7 @@ template <class Epilogue>
 void run(const Tensor& x, const Weight& w, Epilogue epilogue, WorkspaceArena& workspace,
          cudaStream_t stream) {
     auto scope = workspace.scope();
-    project(t2_a8_quantize(x, workspace, stream), w, epilogue, stream);
+    project(t2_a8_quantize(x, workspace, stream, w.qtype == QType::PTQ1_G128_FP16), w, epilogue, stream);
 }
 
 void require_plane(const Tensor& plane, std::int32_t tokens, const char* label) {
@@ -459,6 +477,14 @@ bool t2_a8_small_shape_supported(std::int32_t output_rows, std::int32_t input_ro
 }
 
 bool t2_a8_supported(const Weight& w, std::int32_t tokens) {
+    if (w.qtype == QType::PTQ1_G128_FP16) {
+        // PTQ1's tile reads the same planes T2's does, but only from kPtq1TileMinTokens up and only
+        // where its own registered shapes cover the geometry.
+        return w.group == 128 && w.group_size == 128 && w.scale_dtype == DType::FP16 &&
+               tokens >= kPtq1TileMinTokens && w.qhigh != nullptr && w.high_plane_bytes != 0 &&
+               w.layout == QuantLayout::RowSplit && w.qdata != nullptr && w.scales != nullptr &&
+               w.padded_shape[1] == w.k && ptq1_a8_shape_supported(w.n, w.k);
+    }
     if (w.qtype != QType::T2_G128_FP16 || w.layout != QuantLayout::RowSplit || w.qdata == nullptr ||
         w.scales == nullptr) {
         return false;
@@ -492,7 +518,14 @@ std::size_t small_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
 
 } // namespace
 
-std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens) {
+std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens,
+                                   bool ptq1_tile) {
+    if (ptq1_tile) {
+        if (max_tokens < kPtq1TileMinTokens) { return 0; }
+        WorkspaceLayoutBuilder layout;
+        (void)t2_a8_layout_activations(layout, input_rows, max_tokens, true);
+        return layout.peak_bytes(1);
+    }
     const auto round  = [](std::size_t value) { return (value + 255) / 256 * 256; };
     std::size_t bytes = 0;
     if (max_tokens >= t2_a8_min_tokens() && prefill_tile()) {
@@ -542,8 +575,13 @@ std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
 }
 
 std::size_t t2_a8_workspace_bytes(std::int32_t output_rows, std::int32_t input_rows,
-                                  LinearPolicy policy, std::int32_t max_tokens) {
+                                  LinearPolicy policy, std::int32_t max_tokens, bool ptq1_tile) {
     if (!t2_a8_admits(policy)) { return 0; }
+    if (ptq1_tile) {
+        return ptq1_a8_shape_supported(output_rows, input_rows)
+                   ? t2_a8_activation_bytes(input_rows, max_tokens, true)
+                   : 0;
+    }
     if (t2_a8_shape_supported(output_rows, input_rows)) {
         return t2_a8_activation_bytes(input_rows, max_tokens);
     }
@@ -554,7 +592,14 @@ std::size_t t2_a8_workspace_bytes(std::int32_t output_rows, std::int32_t input_r
 }
 
 bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input_rows,
-                              std::int32_t tokens) {
+                              std::int32_t tokens, bool ptq1_tile) {
+    if (ptq1_tile) {
+        if (tokens < kPtq1TileMinTokens) { return false; }
+        const auto columns = static_cast<std::size_t>(tile_columns(tokens));
+        (void)layout.alloc_bytes(columns * input_rows);
+        (void)layout.alloc_bytes(columns * (input_rows / T2PrefillI8::kGroupK) * sizeof(__half));
+        return true;
+    }
     const Route taken = route(tokens);
     if (taken == Route::None) { return false; }
     const bool tile          = taken == Route::Prefill && prefill_tile();
@@ -570,19 +615,22 @@ bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input
     return true;
 }
 
-T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
+T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream, bool ptq1_tile) {
     const std::int32_t input_rows = x.ne[0];
     const std::int32_t tokens     = x.ne[1];
     const bool registered         = t2_a8_shape_supported(T2PrefillI8::kRows, input_rows);
     const bool small = route(tokens) == Route::SmallT &&
                        (registered || t2_a8_small_shape_supported(kT2A8SmallRows, input_rows));
     if (x.dtype != DType::BF16 || x.data == nullptr || !x.is_contiguous() || x.ne[2] != 1 ||
-        x.ne[3] != 1 || route(tokens) == Route::None || !(registered || small)) {
+        x.ne[3] != 1 ||
+        (ptq1_tile ? tokens < kPtq1TileMinTokens : route(tokens) == Route::None) ||
+        !(ptq1_tile ? ptq1_a8_shape_supported(T2PrefillI8Ptq1::kRows, input_rows)
+                    : (registered || small))) {
         throw std::invalid_argument(
             "t2 a8: x must be a contiguous BF16 [K, T] of a registered K, or of a whole number of "
             "512-k slabs inside the small-T band");
     }
-    if (route(tokens) == Route::SmallT) {
+    if (!ptq1_tile && route(tokens) == Route::SmallT) {
         const DeviceSpan codes  = workspace.alloc_bytes(static_cast<std::size_t>(tokens) *
                                                         static_cast<std::size_t>(input_rows));
         const DeviceSpan scales = workspace.alloc_bytes(
@@ -598,9 +646,9 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
             reinterpret_cast<const __nv_bfloat16*>(x.data), input_rows, tokens, code_data,
             scale_data);
         CUDA_CHECK(cudaGetLastError());
-        return {code_data, scale_data, tokens, input_rows};
+        return {code_data, scale_data, tokens, input_rows, ptq1_tile};
     }
-    if (prefill_tile()) {
+    if (ptq1_tile || prefill_tile()) {
         using C                    = T2PrefillI8;
         const std::int32_t columns = tile_columns(tokens);
         const std::size_t count    = static_cast<std::size_t>(columns);
@@ -616,7 +664,7 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
                     scale_data);
             CUDA_CHECK(cudaGetLastError());
         });
-        return {code_data, scale_data, tokens, input_rows};
+        return {code_data, scale_data, tokens, input_rows, ptq1_tile};
     }
     const std::size_t columns = static_cast<std::size_t>(a8::padded_tokens(tokens));
     const DeviceSpan codes  = workspace.alloc_bytes(columns * static_cast<std::size_t>(input_rows));
@@ -627,7 +675,7 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
     dispatch(input_rows, tokens, [&]<std::int32_t kCols, int NT>() {
         quantize<kCols, NT>(x, tokens, code_data, scale_data, stream);
     });
-    return {code_data, scale_data, tokens, input_rows};
+    return {code_data, scale_data, tokens, input_rows, ptq1_tile};
 }
 
 void t2_a8_project_split(const T2A8Activations& x, const Weight& w, Tensor& first,
@@ -641,7 +689,7 @@ void t2_a8_project_split_pair(const T2A8Activations& x, const T2A8Split& a, cons
                               cudaStream_t stream) {
     const SplitStoreEpilogue first  = split_epilogue(x, a);
     const SplitStoreEpilogue second = split_epilogue(x, b);
-    if (route(x.tokens) != Route::SmallT) {
+    if (x.ptq1_tile || route(x.tokens) != Route::SmallT) {
         project(x, a.weight, first, stream);
         project(x, b.weight, second, stream);
         return;

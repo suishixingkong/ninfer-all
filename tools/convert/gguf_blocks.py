@@ -15,7 +15,7 @@ of the grouped activation. Its values, like every source's, are in the grouped o
 that re-quantises ``ssm_out`` writes grouped columns and no gather.
 
 The GDN controls ``ssm_alpha`` and ``ssm_beta`` are BF16 operands of the Engine. Exporters store
-them as BF16 words or as Q8_0 blocks (Underdog-Saluki and similar releases), whose values are
+them as BF16 words, F32/F16 or quantized blocks (for example Q8_0 in Underdog-Saluki releases), whose values are
 rounded to BF16: the one place a stored value changes.
 
 Vision comes from the release's ``mmproj`` GGUF (``--source vision=mmproj.gguf``) with the official
@@ -32,6 +32,7 @@ context lookup; DFlash and DFlash2 drafters are trained on the official ids.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Callable
 
 import numpy as np
@@ -39,77 +40,36 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
+from .dflash2_gguf import draft_blocks
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
-from .sources.gguf import TYPE_BF16, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
+from .sources.gguf import TYPE_BF16, TYPE_PTQ1_0, GGUFFile, TYPE_NAMES, decode_ptq1_0
 from .sources.logical import EncodedRows, LogicalSource, array_source
-from .ternary import (
-    ATTENTION_HEAD_DIM,
-    ATTENTION_KV_ROWS,
-    ATTENTION_QUERY_ROWS,
-    GDN_CHANNELS,
-    GDN_HEAD_DIM,
-    GDN_KEY_DIM,
-    GDN_KEY_HEADS,
-    GDN_TAPS,
-    GDN_VALUE_DIM,
-    GDN_VALUE_HEADS,
-    HIDDEN,
-    INTERMEDIATE,
-    LAYERS,
-    VOCABULARY,
-    RowMap,
-    _direct,
-    _flat,
-    _norm,
-    attention_rows,
-    full_attention,
-    rows,
-    untile,
-    untiled_rows,
-)
+from .ternary import DENSE_GEOMETRY, HIDDEN, VOCABULARY, RowMap, _direct, _flat, _norm, rows
+from .dense_geometry import DenseGeometry
 
-MTP_BLOCK = LAYERS
-# The storage the GDN controls may have (gdn_control_source).
-GDN_CONTROL_TYPES = ("BF16", "Q8_0")
-# The storage the output head may have: stored blocks, or BF16 words (bf16_source).
+GDN_CONTROL_TYPES = ("F32", "F16", "BF16", *(TYPE_NAMES[t] for t in GGUF_FORMATS_BY_TYPE))
 HEAD_TYPES = ("blocks", "BF16")
 
-EXPECTED_HEADER = {
-    "general.architecture": "qwen35",
-    "qwen35.embedding_length": HIDDEN,
-    "qwen35.feed_forward_length": INTERMEDIATE,
-    "qwen35.attention.head_count": 24,
-    "qwen35.attention.head_count_kv": 4,
-    "qwen35.attention.key_length": ATTENTION_HEAD_DIM,
-    "qwen35.attention.value_length": ATTENTION_HEAD_DIM,
-    "qwen35.ssm.conv_kernel": GDN_TAPS,
-    "qwen35.ssm.state_size": GDN_HEAD_DIM,
-    "qwen35.ssm.group_count": GDN_KEY_HEADS,
-    "qwen35.ssm.time_step_rank": GDN_VALUE_HEADS,
-    "qwen35.ssm.inner_size": GDN_VALUE_DIM,
-    "qwen35.full_attention_interval": 4,
-}
 
-
-def _attention_tensors(prefix: str) -> dict[str, tuple[tuple[int, ...], str]]:
+def _attention_tensors(prefix: str, geom: DenseGeometry) -> dict[str, tuple[tuple[int, ...], str]]:
     return {
-        prefix + "attn_q.weight": ((2 * ATTENTION_QUERY_ROWS, HIDDEN), "blocks"),
-        prefix + "attn_k.weight": ((ATTENTION_KV_ROWS, HIDDEN), "blocks"),
-        prefix + "attn_v.weight": ((ATTENTION_KV_ROWS, HIDDEN), "blocks"),
-        prefix + "attn_output.weight": ((HIDDEN, ATTENTION_QUERY_ROWS), "blocks"),
-        prefix + "attn_q_norm.weight": ((ATTENTION_HEAD_DIM,), "F32"),
-        prefix + "attn_k_norm.weight": ((ATTENTION_HEAD_DIM,), "F32"),
+        prefix + "attn_q.weight": ((2 * geom.query_rows, geom.hidden), "blocks"),
+        prefix + "attn_k.weight": ((geom.kv_rows, geom.hidden), "blocks"),
+        prefix + "attn_v.weight": ((geom.kv_rows, geom.hidden), "blocks"),
+        prefix + "attn_output.weight": ((geom.hidden, geom.query_rows), "blocks"),
+        prefix + "attn_q_norm.weight": ((geom.attention_dim,), "F32"),
+        prefix + "attn_k_norm.weight": ((geom.attention_dim,), "F32"),
     }
 
 
-def _layer_tensors(prefix: str) -> dict[str, tuple[tuple[int, ...], str]]:
+def _layer_tensors(prefix: str, geom: DenseGeometry) -> dict[str, tuple[tuple[int, ...], str]]:
     return {
-        prefix + "attn_norm.weight": ((HIDDEN,), "F32"),
-        prefix + "post_attention_norm.weight": ((HIDDEN,), "F32"),
-        prefix + "ffn_gate.weight": ((INTERMEDIATE, HIDDEN), "blocks"),
-        prefix + "ffn_up.weight": ((INTERMEDIATE, HIDDEN), "blocks"),
-        prefix + "ffn_down.weight": ((HIDDEN, INTERMEDIATE), "blocks"),
+        prefix + "attn_norm.weight": ((geom.hidden,), "F32"),
+        prefix + "post_attention_norm.weight": ((geom.hidden,), "F32"),
+        prefix + "ffn_gate.weight": ((geom.intermediate, geom.hidden), "blocks"),
+        prefix + "ffn_up.weight": ((geom.intermediate, geom.hidden), "blocks"),
+        prefix + "ffn_down.weight": ((geom.hidden, geom.intermediate), "blocks"),
     }
 
 
@@ -203,67 +163,67 @@ def check_vocabulary(model, gguf: GGUFFile, vocabulary: int) -> None:
         )
 
 
-def expected_tensors(
-    mtp: bool, vocabulary: int = VOCABULARY
-) -> dict[str, tuple[tuple[int, ...], str | tuple[str, ...]]]:
-    """Row-major shape and kinds of every tensor: "blocks" (any stored ggml block type) and the
+def expected_tensors(mtp: bool, geom: DenseGeometry) -> dict[str, tuple[tuple[int, ...], str | tuple[str, ...]]]:
+    """Row-major shape and kind of every tensor: "blocks" (any stored ggml block type) or the
     ggml type names it may have."""
 
     out = {
-        "token_embd.weight": ((vocabulary, HIDDEN), "blocks"),
-        "output.weight": ((vocabulary, HIDDEN), HEAD_TYPES),
-        "output_norm.weight": ((HIDDEN,), "F32"),
+        "token_embd.weight": ((geom.vocabulary, geom.hidden), "blocks"),
+        "output.weight": ((geom.vocabulary, geom.hidden), HEAD_TYPES),
+        "output_norm.weight": ((geom.hidden,), "F32"),
     }
-    for layer in range(LAYERS):
+    if geom.tied:
+        del out["output.weight"]
+    for layer in range(geom.layers):
         p = f"blk.{layer}."
-        out |= _layer_tensors(p)
-        if full_attention(layer):
-            out |= _attention_tensors(p)
+        out |= _layer_tensors(p, geom)
+        if geom.full_attention(layer):
+            out |= _attention_tensors(p, geom)
             continue
         out |= {
-            p + "attn_qkv.weight": ((GDN_CHANNELS, HIDDEN), "blocks"),
-            p + "attn_gate.weight": ((GDN_VALUE_DIM, HIDDEN), "blocks"),
-            p + "ssm_out.weight": ((HIDDEN, GDN_VALUE_DIM), "blocks"),
-            p + "ssm_alpha.weight": ((GDN_VALUE_HEADS, HIDDEN), GDN_CONTROL_TYPES),
-            p + "ssm_beta.weight": ((GDN_VALUE_HEADS, HIDDEN), GDN_CONTROL_TYPES),
-            p + "ssm_a": ((GDN_VALUE_HEADS,), "F32"),
-            p + "ssm_dt.bias": ((GDN_VALUE_HEADS,), "F32"),
-            p + "ssm_conv1d.weight": ((GDN_CHANNELS, GDN_TAPS), "F32"),
-            p + "ssm_norm.weight": ((GDN_HEAD_DIM,), "F32"),
+            p + "attn_qkv.weight": ((geom.channels, geom.hidden), "blocks"),
+            p + "attn_gate.weight": ((geom.value_dim, geom.hidden), "blocks"),
+            p + "ssm_out.weight": ((geom.hidden, geom.value_dim), "blocks"),
+            p + "ssm_alpha.weight": ((geom.value_heads, geom.hidden), GDN_CONTROL_TYPES),
+            p + "ssm_beta.weight": ((geom.value_heads, geom.hidden), GDN_CONTROL_TYPES),
+            p + "ssm_a": ((geom.value_heads,), "F32"),
+            p + "ssm_dt.bias": ((geom.value_heads,), "F32"),
+            p + "ssm_conv1d.weight": ((geom.channels, geom.taps), "F32"),
+            p + "ssm_norm.weight": ((geom.head_dim,), "F32"),
         }
     if mtp:
-        p = f"blk.{MTP_BLOCK}."
-        out |= _layer_tensors(p) | _attention_tensors(p)
+        p = f"blk.{geom.layers}."
+        out |= _layer_tensors(p, geom) | _attention_tensors(p, geom)
         out |= {
-            p + "nextn.eh_proj.weight": ((HIDDEN, 2 * HIDDEN), "blocks"),
-            p + "nextn.enorm.weight": ((HIDDEN,), "F32"),
-            p + "nextn.hnorm.weight": ((HIDDEN,), "F32"),
-            p + "nextn.shared_head_norm.weight": ((HIDDEN,), "F32"),
+            p + "nextn.eh_proj.weight": ((geom.hidden, 2 * geom.hidden), "blocks"),
+            p + "nextn.enorm.weight": ((geom.hidden,), "F32"),
+            p + "nextn.hnorm.weight": ((geom.hidden,), "F32"),
+            p + "nextn.shared_head_norm.weight": ((geom.hidden,), "F32"),
         }
     return out
 
 
-def has_mtp(gguf: GGUFFile) -> bool:
-    return f"blk.{MTP_BLOCK}.nextn.eh_proj.weight" in gguf.tensors
+def has_mtp(gguf: GGUFFile, geom: DenseGeometry) -> bool:
+    return f"blk.{geom.layers}.nextn.eh_proj.weight" in gguf.tensors
 
 
-def validate(gguf: GGUFFile) -> None:
-    """Refuse any GGUF that is not a dense Qwen3.5/3.8-27B text tower of stored block types."""
+def validate(gguf: GGUFFile, geom: DenseGeometry = DENSE_GEOMETRY) -> None:
+    """Reject a GGUF whose dense text tower, MTP head or stored tensor types differ from config."""
 
     if any(key.startswith("prism.hadamard.") for key in gguf.kv):
         raise ValueError(
             f"{gguf.path}: a Hadamard-rotated PrismML GGUF converts with bonsai2_27b_ternary"
         )
-    for key, expected in EXPECTED_HEADER.items():
+    for key, expected in geom.expected_header().items():
         if gguf.kv.get(key) != expected:
             raise ValueError(
                 f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}"
             )
-    mtp = has_mtp(gguf)
+    mtp = has_mtp(gguf, geom)
     blocks = gguf.kv.get("qwen35.block_count")
-    if blocks != LAYERS + (1 if mtp else 0):
-        raise ValueError(f"{gguf.path}: {blocks} blocks, expected {LAYERS} (+1 for MTP)")
-    expected = expected_tensors(mtp, stored_vocabulary(gguf))
+    if blocks != geom.layers + (1 if mtp else 0):
+        raise ValueError(f"{gguf.path}: {blocks} blocks, expected {geom.layers} (+1 for MTP)")
+    expected = expected_tensors(mtp, replace(geom, vocabulary=stored_vocabulary(gguf)))
     if set(gguf.tensors) != set(expected):
         missing = sorted(set(expected) - set(gguf.tensors))[:5]
         extra = sorted(set(gguf.tensors) - set(expected))[:5]
@@ -599,16 +559,19 @@ def head_source(gguf: GGUFFile) -> tuple[LogicalSource, bool]:
     return block_source(gguf, "output.weight", padded, rows(), stored_rows=shape[0]), True
 
 
-def gdn_control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:
+def gdn_control_source(gguf: GGUFFile, tensor: str, geom: DenseGeometry) -> LogicalSource:
     """A GDN A/B control as its BF16 operand, its value heads in the grouped order: BF16 words
-    as stored, Q8_0 values rounded to BF16."""
+    as stored, quantized values rounded to BF16."""
 
-    if gguf.info(tensor).type_id == GGML_Q8_0:
-        values = untile(_dequantize(gguf, tensor, 0, GDN_VALUE_HEADS).numpy(), 1)
+    if gguf.info(tensor).type_id in GGUF_FORMATS_BY_TYPE:
+        values = geom.untile(_dequantize(gguf, tensor, 0, geom.value_heads).numpy(), 1)
         return array_source(
             torch.from_numpy(np.ascontiguousarray(values)).to(torch.bfloat16), tensor
         )
-    words = untile(gguf.read_bf16_words(tensor), 1)
+    if gguf.info(tensor).type_name != "BF16":
+        values = geom.untile(gguf.read_direct(tensor), 1)
+        return array_source(torch.from_numpy(np.ascontiguousarray(values)).to(torch.bfloat16), tensor)
+    words = geom.untile(gguf.read_bf16_words(tensor), 1)
     return array_source(
         torch.from_numpy(np.ascontiguousarray(words.view(np.int16))).view(torch.bfloat16),
         tensor,
@@ -683,31 +646,27 @@ def q8_native_source(
                          raw_source.read_values, encoded)
 
 
-def tiled_input_columns(
-    k_heads: int = GDN_KEY_HEADS,
-    v_heads: int = GDN_VALUE_HEADS,
-    head_dim: int = GDN_HEAD_DIM,
-) -> np.ndarray:
+def tiled_input_columns(geom: DenseGeometry = DENSE_GEOMETRY) -> np.ndarray:
     """For each stored ``ssm_out`` column (tiled value heads), its grouped activation element."""
 
-    columns = np.arange(v_heads * head_dim, dtype=np.int64)
-    tiled_head, lane = columns // head_dim, columns % head_dim
-    per_key = v_heads // k_heads
-    grouped_head = (tiled_head % k_heads) * per_key + tiled_head // k_heads
-    return (grouped_head * head_dim + lane).astype(np.int32)
+    columns = np.arange(geom.value_dim, dtype=np.int64)
+    tiled_head, lane = columns // geom.head_dim, columns % geom.head_dim
+    per_key = geom.value_heads // geom.key_heads
+    grouped_head = (tiled_head % geom.key_heads) * per_key + tiled_head // geom.key_heads
+    return (grouped_head * geom.head_dim + lane).astype(np.int32)
 
 
 def _attention(
-    gguf: GGUFFile, g: str, a: str
+    gguf: GGUFFile, g: str, a: str, geom: DenseGeometry
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
-    q_shape, kv_shape = (ATTENTION_QUERY_ROWS, HIDDEN), (ATTENTION_KV_ROWS, HIDDEN)
+    q_shape, kv_shape = (geom.query_rows, geom.hidden), (geom.kv_rows, geom.hidden)
     encoded = {
-        a + "query": block_source(gguf, g + "attn_q.weight", q_shape, attention_rows(False)),
-        a + "gate": block_source(gguf, g + "attn_q.weight", q_shape, attention_rows(True)),
+        a + "query": block_source(gguf, g + "attn_q.weight", q_shape, geom.attention_rows(False)),
+        a + "gate": block_source(gguf, g + "attn_q.weight", q_shape, geom.attention_rows(True)),
         a + "key": block_source(gguf, g + "attn_k.weight", kv_shape, rows()),
         a + "value": block_source(gguf, g + "attn_v.weight", kv_shape, rows()),
         a + "output": block_source(
-            gguf, g + "attn_output.weight", (HIDDEN, ATTENTION_QUERY_ROWS), rows()
+            gguf, g + "attn_output.weight", (geom.hidden, geom.query_rows), rows()
         ),
     }
     direct = {
@@ -718,13 +677,13 @@ def _attention(
 
 
 def _layer(
-    gguf: GGUFFile, g: str, p: str
+    gguf: GGUFFile, g: str, p: str, geom: DenseGeometry
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
     encoded = {
-        p + "mlp/gate": block_source(gguf, g + "ffn_gate.weight", (INTERMEDIATE, HIDDEN), rows()),
-        p + "mlp/up": block_source(gguf, g + "ffn_up.weight", (INTERMEDIATE, HIDDEN), rows()),
+        p + "mlp/gate": block_source(gguf, g + "ffn_gate.weight", (geom.intermediate, geom.hidden), rows()),
+        p + "mlp/up": block_source(gguf, g + "ffn_up.weight", (geom.intermediate, geom.hidden), rows()),
         p + "mlp/down": block_source(
-            gguf, g + "ffn_down.weight", (HIDDEN, INTERMEDIATE), rows()
+            gguf, g + "ffn_down.weight", (geom.hidden, geom.intermediate), rows()
         ),
     }
     direct = {
@@ -735,7 +694,7 @@ def _layer(
 
 
 def text_sources(
-    gguf: GGUFFile, *, mtp: bool, vocabulary: int | None = None
+    gguf: GGUFFile, *, mtp: bool, geom: DenseGeometry, vocabulary: int | None = None
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
     """Encoded block sources and direct sources of every GGUF-backed text (and MTP) parameter; a
     BF16 output head is a direct source."""
@@ -745,78 +704,98 @@ def text_sources(
         "text/token_embedding": block_source(
             gguf,
             "token_embd.weight",
-            (padded_rows(vocabulary), HIDDEN),
+            (padded_rows(vocabulary), geom.hidden),
             rows(),
             stored_rows=vocabulary,
         ),
     }
     direct = {"text/final_norm": _norm(gguf, "output_norm.weight", True)}
-    head, stored_blocks = head_source(gguf)
-    (encoded if stored_blocks else direct)["text/output_head"] = head
-    for layer in range(LAYERS):
+    if geom.tied:
+        encoded["text/output_head"] = encoded["text/token_embedding"]
+    else:
+        head, stored_blocks = head_source(gguf)
+        (encoded if stored_blocks else direct)["text/output_head"] = head
+    for layer in range(geom.layers):
         g, p = f"blk.{layer}.", f"text/layers/{layer}/"
-        e, d = _layer(gguf, g, p)
+        e, d = _layer(gguf, g, p, geom)
         encoded |= e
         direct |= d
-        if full_attention(layer):
-            e, d = _attention(gguf, g, p + "attention/")
+        if geom.full_attention(layer):
+            e, d = _attention(gguf, g, p + "attention/", geom)
             encoded |= e
             direct |= d
             continue
         n = p + "gdn/"
         qkv = g + "attn_qkv.weight"
-        encoded[n + "query"] = block_source(gguf, qkv, (GDN_KEY_DIM, HIDDEN), rows())
-        encoded[n + "key"] = block_source(gguf, qkv, (GDN_KEY_DIM, HIDDEN), rows(GDN_KEY_DIM))
+        encoded[n + "query"] = block_source(gguf, qkv, (geom.key_dim, geom.hidden), rows())
+        encoded[n + "key"] = block_source(gguf, qkv, (geom.key_dim, geom.hidden), rows(geom.key_dim))
         encoded[n + "value"] = block_source(
-            gguf, qkv, (GDN_VALUE_DIM, HIDDEN), untiled_rows(2 * GDN_KEY_DIM)
+            gguf, qkv, (geom.value_dim, geom.hidden), geom.untiled_rows(2 * geom.key_dim)
         )
         encoded[n + "z"] = block_source(
-            gguf, g + "attn_gate.weight", (GDN_VALUE_DIM, HIDDEN), untiled_rows(0)
+            gguf, g + "attn_gate.weight", (geom.value_dim, geom.hidden), geom.untiled_rows(0)
         )
         # Tiled input columns: an import keeps them and its Use gathers the grouped activation.
         encoded[n + "output"] = block_source(
             gguf,
             g + "ssm_out.weight",
-            (HIDDEN, GDN_VALUE_DIM),
+            (geom.hidden, geom.value_dim),
             rows(),
-            tiled_input_columns(),
+            tiled_input_columns(geom),
         )
         for role, tensor in (("a_projection", "ssm_alpha.weight"), ("b_projection", "ssm_beta.weight")):
-            direct[n + role] = gdn_control_source(gguf, g + tensor)
-        ssm_a = untile(gguf.read_direct(g + "ssm_a"), 1).astype(np.float64)
+            direct[n + role] = gdn_control_source(gguf, g + tensor, geom)
+        ssm_a = geom.untile(gguf.read_direct(g + "ssm_a"), 1).astype(np.float64)
         if not np.all(ssm_a < 0):
             raise ValueError(f"{g}ssm_a must be strictly negative (-exp(A_log))")
         direct[n + "a_log"] = _direct(
             np.log(-ssm_a).astype(np.float32), torch.float32, g + "ssm_a"
         )
         direct[n + "dt_bias"] = _direct(
-            untile(gguf.read_direct(g + "ssm_dt.bias"), 1), torch.float32, g + "ssm_dt.bias"
+            geom.untile(gguf.read_direct(g + "ssm_dt.bias"), 1), torch.float32, g + "ssm_dt.bias"
         )
         taps = gguf.read_direct(g + "ssm_conv1d.weight")
         channels = np.concatenate(
-            [taps[: 2 * GDN_KEY_DIM], untile(taps[2 * GDN_KEY_DIM :], GDN_HEAD_DIM)]
+            [taps[: 2 * geom.key_dim], geom.untile(taps[2 * geom.key_dim :], geom.head_dim)]
         )
         direct[n + "convolution"] = _direct(
             channels.T, torch.bfloat16, g + "ssm_conv1d.weight"
         )
         direct[n + "norm"] = _norm(gguf, g + "ssm_norm.weight", False)
     if mtp:
-        g, p = f"blk.{MTP_BLOCK}.", "mtp/layers/0/"
-        e, d = _layer(gguf, g, p)
-        encoded |= e
-        direct |= d
-        e, d = _attention(gguf, g, p + "attention/")
-        encoded |= e
-        direct |= d
-        encoded["mtp/input_projection"] = block_source(
-            gguf, g + "nextn.eh_proj.weight", (HIDDEN, 2 * HIDDEN), rows()
-        )
-        for role, tensor in (
-            ("embedding_norm", "nextn.enorm.weight"),
-            ("hidden_norm", "nextn.hnorm.weight"),
-            ("final_norm", "nextn.shared_head_norm.weight"),
-        ):
-            direct["mtp/" + role] = _norm(gguf, g + tensor, True)
+        e, d = mtp_sources(gguf, geom)
+        encoded.update(e)
+        direct.update(d)
+    return encoded, direct
+
+
+def mtp_sources(gguf: GGUFFile, geom: DenseGeometry) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
+    """Dense Qwen3.5 MTP blocks with the exporter's zero-centred (+1 stored) norms.
+
+    This is the same MTP schema used by the dense GGUF recipe. A ternary target
+    may use it independently; its main weights need not be GGUF block formats.
+    """
+    required = {name: value for name, value in expected_tensors(True, geom).items()
+                if name.startswith(f"blk.{geom.layers}.")}
+    for name, (shape, kind) in required.items():
+        info = gguf.info(name)
+        if info.shape != shape:
+            raise ValueError(f"{name}: MTP shape {info.shape} differs from {shape}")
+        if kind == "blocks":
+            block_format(gguf, name)
+        elif info.type_name not in ("F32", "F16", "BF16"):
+            raise ValueError(f"{name}: MTP norm must be a direct format")
+    g, p = f"blk.{geom.layers}.", "mtp/layers/0/"
+    encoded, direct = _layer(gguf, g, p, geom)
+    e, d = _attention(gguf, g, p + "attention/", geom)
+    encoded.update(e)
+    direct.update(d)
+    encoded["mtp/input_projection"] = block_source(
+        gguf, g + "nextn.eh_proj.weight", (geom.hidden, 2 * geom.hidden), rows())
+    for role, tensor in (("embedding_norm", "nextn.enorm.weight"),
+                         ("hidden_norm", "nextn.hnorm.weight"),
+                         ("final_norm", "nextn.shared_head_norm.weight")):
+        direct["mtp/" + role] = _norm(gguf, g + tensor, True)
     return encoded, direct
 
 
@@ -871,8 +850,14 @@ def _companions(model, recipe, sources) -> None:
 
     if "vision" in model.components:
         assign_vision(model, recipe, sources)
+    blocks = draft_blocks(model, sources["dflash2"]) if "dflash2" in model.components else {}
     for name, parameter in model.parameters.items():
         if name.startswith(("dflash/", "dflash2/")) and parameter.projection:
+            if name in blocks:
+                source = blocks[name]
+                recipe.assign(name, format=source.read_encoded(0, 1).format,
+                              method=import_encoded, source=source, activation_policy="AllowA8")
+                continue
             if name.endswith(
                 (
                     "/attention_conv/kernel_projection",
@@ -897,20 +882,14 @@ def _group_same_format(recipe, names: list[str], formats: dict[str, str]) -> Non
         recipe.group(names)
 
 
-def qwen3_8_27b_gguf(model, recipe, sources):
-    """A Qwen3.8-27B GGUF in its own block formats from `--source gguf=MODEL.gguf`."""
+def qwen3_5_dense_gguf(model, recipe, sources):
+    """A dense Qwen3.5-family GGUF in its own block formats from `--source gguf=MODEL.gguf`."""
 
-    config = model.config
-    if (
-        "num_experts" in config
-        or config["hidden_size"] != HIDDEN
-        or config["num_hidden_layers"] != LAYERS
-    ):
-        raise ValueError("the GGUF block recipe requires the Qwen3.8-27B Dense geometry")
+    geom = DenseGeometry.from_config(model.config)
     gguf = sources["gguf"]
     if not isinstance(gguf, GGUFFile):
         raise ValueError("--source gguf must name the model's .gguf file")
-    validate(gguf)
+    validate(gguf, geom)
     vocabulary = stored_vocabulary(gguf)
     check_vocabulary(model, gguf, vocabulary)
     # The GGUF's own MTP head (block 64), unless `--source mtp` names another one, which takes the
@@ -938,11 +917,13 @@ def qwen3_8_27b_gguf(model, recipe, sources):
             method=cast_direct,
             source=source,
         )
-    prefixes = [f"text/layers/{layer}/" for layer in range(LAYERS)]
+    if geom.tied:
+        recipe.share("text/output_head", "text/token_embedding")
+    prefixes = [f"text/layers/{layer}/" for layer in range(geom.layers)]
     if mtp:
         prefixes.append("mtp/layers/0/")
     for p in prefixes:
-        if p.startswith("text/") and not full_attention(int(p.split("/")[2])):
+        if p.startswith("text/") and not geom.full_attention(int(p.split("/")[2])):
             n = p + "gdn/"
             qkv = [n + "query", n + "key", n + "value"]
             recipe.group(qkv + [n + "z"] if formats[n + "z"] == formats[n + "query"] else qkv)
@@ -955,10 +936,9 @@ def qwen3_8_27b_gguf(model, recipe, sources):
         _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
 
 
-RECIPES = {"qwen3_8_27b_gguf": qwen3_8_27b_gguf}
+RECIPES = {"qwen3_5_dense_gguf": qwen3_5_dense_gguf}
 
 __all__ = [
-    "EXPECTED_HEADER",
     "RECIPES",
     "assign_vision",
     "block_format",
@@ -969,7 +949,7 @@ __all__ = [
     "gdn_control_source",
     "has_mtp",
     "head_source",
-    "qwen3_8_27b_gguf",
+    "qwen3_5_dense_gguf",
     "q2_native_source",
     "padded_rows",
     "stored_vocabulary",
