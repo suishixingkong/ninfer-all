@@ -25,16 +25,19 @@
    commits、v100xN 1064；v3 产物容器、三种模型、IQ/T2/PTQ1、qwen4 target 只在上游。
 2. **移植物是"路线（schedule）"，落点是 ninfer-all 已有的 `DeviceTier::Volta` 与
    `device_route` 校准表。** 不新增产物格式、不改 artifact 层、不复制 v100xN 的 target/绑定代码。
-3. **原以为收益集中在两处，量完只剩一处**：prefill 的 GEMM 路线（含融合投影）与长上下文/INT8
-   的 attention 都量到为负或没有可搬的实现（S2、S4）；真正拿回来的是 MoE 的 prefill（S5，
-   op 级 1.65–1.98×）。三模型全是 gguf 块格式（PTQ1_0 / T2 / IQ3_S / Q2_0），V100 没有整数张量核，
-   上游靠"dequant→FP16 slab→cuBLAS"绕开它；v100xN 用 CUTLASS 在寄存器内做同一件事、少一遍 weight
-   尺寸的显存往返，但同一 slab 上换引擎实测 −4~8%（S2.1），所以那条没有进树。
+3. **原以为收益集中在两处，量完两处都不是**：prefill 的 GEMM 路线（含融合投影）与长上下文/INT8
+   的 attention 都量到为负或没有可搬的实现（S2、S4）。真正进树的三处（S5、S8、S9）原本都不在
+   这张清单上——它们是同一个判断被反复推翻之后剩下的。三模型全是 gguf 块格式（PTQ1_0 / T2 /
+   IQ3_S / Q2_0），V100 没有整数张量核，上游靠"dequant→FP16 slab→cuBLAS"绕开它；v100xN 用
+   CUTLASS 在寄存器内做同一件事、少一遍 weight 尺寸的显存往返，但同一 slab 上换引擎实测 −4~8%
+   （S2.1），所以那条没有进树。
 4. **TP2/TP4 与 QPN（nvfp4 打包）不是本次的性能来源**：单卡不触发 TP，三个模型的产物都不含
    nvfp4。它们按"完整性"要求排到最后（S6），带独立开关，默认关闭。
-5. **唯一的新工作项（不是移植）是视觉塔的 packed attention，它是第二个进树的提速**：S4③ 判"没有
-   可搬的实现"是对的，但把 Volta 的 `mma.m8n8k4` 新写进那个 flash tile 拿到算子级 4.05–4.43×、
-   视觉塔 2.0–3.4×（S8）。所以进树的提速从一处变成两处：S5 的 MoE prefill 与本项。
+5. **进树的提速共三处，全都是"路线"，没有一处是格式**：S5 的 MoE prefill（op 级 1.65–1.98×）、
+   S8 的视觉塔 packed attention（算子 4.05–4.43×、视觉塔 2.0–3.4×）、S9 的 T5 ternary 直读 dp4a
+   （算子 3.92–4.47×、prefill 3.07–3.34×）。后两项都不是移植：S4③ 判"没有可搬的实现"是对的，
+   它们是把 Volta 的真实指令写成上游没有的形态。三者与 S2.1（同 slab 换 CUTLASS 引擎，−4~8%）
+   的对比就是判据——省掉重排、省掉一次显存往返是正的，换一个已经饱和的引擎是负的。
 
 ---
 
@@ -800,6 +803,79 @@ S4③ 的结论"没有可搬的实现"成立，但**新写**是另一件事：�
   把"组里只有 3 个在范围内"整组清零——症状是只有 `d % 4 == 3` 那一列偏小、且只在分段（S>1）用例
   上出现（S=1 的用例 key 数正好是 4 的倍数：4 / 256 / 68×2）。
 
+### S9 T5 ternary 的 int8 乘积：Volta 上没有整数张量核，仿真比指令本身贵（追加项，非移植；1 人日）→ **完成（2026-12-07）**
+
+第三节末尾那句"V100 没有整数张量核"说的是 **gguf 块格式**：上游用 dequant→FP16 slab→cuBLAS
+绕开它，v100xN 用 CUTLASS 在寄存器内做同一件事（S2.1 实测为负）。T5（`Bonsai 2.5` 的
+`t5_g128_fp16`）是另一条路：它本来就设计成 **A8**，权重在 smem 里解成 int8 码字、激活是 int8，
+靠 `mma.m16n8k32.s8` 相乘。sm_70 没有这个形状的硬件，所以 `mma_s8` 落到
+`sm70::mma_m16n8k32_s8` —— **仿真**，每 warp 32 次 `__shfl_sync` 把 ldmatrix 的片段重排成
+dp4a 要的形状，再 32 次 `__dp4a`。
+
+- **起因是一个 4.6 倍的差距**：S7 的表里 27B IQ3_S 的 prefill 是 900 tok/s，而 Bonsai 2.5 只有
+  192–216。两者都在同一张卡上，差在乘积的形态。
+- **先归因再改**（`mma_s8_probe.cu`，三个寄存器驻留循环、同一 trip count）：
+
+  | 循环 | TMAC/s | MAC/cycle/SM |
+  |---|---:|---:|
+  | 仿真整套（32 shfl + 32 dp4a） | 13.65 | 111.5 |
+  | 只留 32 dp4a | 29.31 | 239.4 |
+  | 只留 32 shfl | — | **0.9 shfl/cycle/SM** |
+
+  ⇒ shfl 在 Volta 是 **1/4 发射率**（每 SM 每周期不到 1 条 warp 指令），dp4a 是半发射率。
+  dp4a 的峰值 58.6 TOP/s 被仿真压到 **27.3**，而 `t5_a8` 的 prefill GEMM 实测只有 10.3 ——
+  重排比乘积本身贵一倍，kernel 再把剩下的折掉一半。
+- **实现**：`mma.m16n8k32.s8` 的 C 布局是 lane (g, t) 拥有 `C[g][2t]`、`C[g][2t+1]`、
+  `C[g+8][2t]`、`C[g+8][2t+1]`，所以它要的就是 A 的 g / g+8 两行的 32 列和 B 的 2t / 2t+1 两列
+  的 32 列。这两样在 smem 里**本来就是这个布局**：码字按 `gemm_word(row, word)` 的 16 字节块
+  swizzle（正好也满足 `LDS.128` 的对齐与无冲突），激活按 token 平铺、每 token 8 个 16 字节
+  chunk 按 `token & 7` swizzle。于是 `FourWords` + `dp4a_m16n8k32` 直接读它们：八条 16 字节
+  加载、A 每 16 行瓦片取一次、B 每 8 token 瓦片取一次，只剩 32 次 dp4a，**shfl 与 ldmatrix 都
+  不需要**。
+- **数字**（`bench/ops/t5_project_bench.cu`，新增——这条路线此前没有单独的计时，prefill 只能从
+  端到端读；冷缓存、中位数）：
+
+  | 量 | 仿真 | 直读 | 倍率 |
+  |---|---:|---:|---:|
+  | 算子 T=128 | 4.62 TOP/s | 20.67 | **4.47×** |
+  | 算子 T=512 | 9.33 | 41.41 | **4.44×** |
+  | 算子 T=4096 | 10.34 | 40.54 | **3.92×** |
+  | **端到端 prefill 4,032 token** | 215.6 tok/s | **720.6** | **3.34×** |
+  | **端到端 prefill 32,496 token** | 208.5 | **639.4** | **3.07×** |
+  | decode（4K / 32K） | 63.2 / 58.6 | 63.2 / 58.8 | 不变 |
+
+  算子到 40.5 TOP/s = 本卡 dp4a 峰值 58.6 的 **69%**；端到端三轮偏差 0.35%。decode 不动是因为
+  T ≤ 4 走 dp4a GEMV，本来就没有 shfl。
+- **正确性**：`ninfer_linear_t5_test` 46 个用例全过（FP64 oracle 的判据一个字没改），并且两种
+  形式在 T=129（含 narrow 64-token 瓦片）与 T=4096 上输出**逐位一致**——int32 累加只差顺序，
+  整数加法在这里可结合且不溢出，所以这不是"容差内相同"而是"同一个值"。
+- **切分**：Volta 默认走直读；sm_75 起 `mma.s8` 是**一条真指令**，换 32 条 dp4a 会大幅更慢，
+  所以那些架构继续走仿真路径（`if constexpr` 根本不编译直读分支）。`NINFER_T5_DP4A`
+  可取 `direct` / `emulated`，只作 A/B 与回退用。
+- **没做的部分**：只改了 prefill 主路径（`gemm_tall_tile`，T > 64 且 N % 128 == 0）。`small_t_kernel`
+  （T ≤ 32，MTP verify 用）与 `gemm_kernel`（T ≤ 64 与 N % 128 != 0）仍是仿真形态。它们的瓶颈
+  在带宽而不是发射率，收益要单独量。
+
+#### 附：`--volta-fast-decode` 的判定 —— 不移植
+
+它看起来像一个"多卡提速开关"，实际是 **QUASAR NVFP4 路线上的使能位**，而且整条路线在
+ninfer-all 都不存在：
+
+| 阻断 | 证据 |
+|---|---|
+| 权重 | `qwen3_6_27b/impl/load/bindings.cpp:1021` 硬校验 `volta_fast_decode requires QUASAR SM70 TP1/TP2/TP4 PP1`；QUASAR 是 NVFP4 的 Volta 打包布局，本仓库只有 `route_catalog.cpp` 一句注释提到它，无布局、无产物 |
+| 三处消费点的判据 | `use_mtp_candidate_fold` = `tp==4 && max_concurrency==1 && drafts∈{4,5} && mtp && long_attention && fast_decode`；`set_tp4_fast_greedy_mtp_verifier` = 2/4 卡 + k∈{4,5} + long attention + greedy；`prune_tail` = 2/4 卡 + batch 1 + k==4 + long attention + I8 KV |
+| 执行器 | 这三个消费点全部挂在**多卡** MTP 路径上：`mtp_forward_decode_batch` 的多设备重载带 `std::span<const Tensor> accepted / attention_column`（`text_context.h:357-367`），ninfer-all 的 `TextContext` 只有单设备签名 |
+| 缺失的 API | `use_mtp_candidate_fold`、`set_tp4_fast_greedy_mtp_verifier`、`volta_long_attention`、`gdn_replay_fold_candidate` 在 `src/` 里都是 **0 处**；`src/targets/` 这一层整个不存在（模型族是 qwen3_5 / qwen4_exp / deepseek_v41…，没有 qwen3_6） |
+| 本机 | 单卡，三个产物里没有 NVFP4、没有 W8-QPN（S6 已核查） |
+
+源仓库自己的数字也说明它是**合并效应**而不是独立收益：TP2 DFlash7 的 85K 上 122.65 → 168.15
+（long + fast 同开），TP4 192.10 → 231.30（同样同开）；文档写明两个选项都会改变输出，并且没有
+fast 单独的 A/B。所以把那个 `bool` 搬过来只会得到一个永远为 false 的使能位。
+
+**结论：不做。** 要拿这块的速度，前置是四件整活——QUASAR NVFP4 产物（S6 已判"无产物受益"）、
+long attention 的 kernel、qwen3_6 的 target 层、以及多卡 MTP 执行器的三个 API——不是这个开关。
+
 ---
 
 ## 6. 度量口径
@@ -953,3 +1029,5 @@ schedule 名（`NINFER_LOG=ops` 时打印路由决策）。
 - 不把 v100xN 的 v2 artifact 层、target 绑定代码、`variant.cpp` 搬进来（上游 v3 + 模型层是基座）。
 - 不为 `t5_g128_fp16`（JGamboa T5 repack）写解码器：该格式不在任何主流产物里，且位打包无公开规范。
 - 不在默认路径上启用任何"允许改变输出"的数值 profile。
+- 不移植 v100xN 的 `--volta-fast-decode`：它是 QUASAR NVFP4 + 多卡 + long attention 的使能位，
+  这四件在基座都不存在，搬过来只是一个永远为 false 的开关（见 S9 附）。
