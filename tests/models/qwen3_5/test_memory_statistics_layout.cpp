@@ -226,4 +226,5 @@ int main() {
         for(const auto rows:{1U,3U,64U}) check_feedback_readback(layers,pipeline,rows);
     std::cout << "OK: unequal heads, empty attention rank, layer pipeline, Query/MeanQ values, "
                  "accepted prefixes and invalid coverage\n";
+  return 0;
 }

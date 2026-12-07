@@ -3,7 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 
-void require(bool value) { if (!value) { throw std::runtime_error("memory recovery invariant failed"); } }
+static void require(bool value) { if (!value) { throw std::runtime_error("memory recovery invariant failed"); } }
 int main() {
     try {
         ninfer::EngineOptions options;

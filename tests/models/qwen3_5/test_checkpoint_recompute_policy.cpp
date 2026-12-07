@@ -168,4 +168,5 @@ int main() {
         CHECK(checkpoint_recompute_plan(points, 16) == std::vector<std::size_t>({keep, keep}));
     }
     std::cout << "PASS checkpoint recompute boundary, lifecycle and coverage contracts\n";
+  return 0;
 }

@@ -8,7 +8,7 @@
 #include <string>
 
 namespace {
-void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+static void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 void add(ninfer::PromptInput& p, ninfer::ChatRole role, const std::string& text) {
     ninfer::ChatMessage m; m.role = role;
     m.parts.push_back({.kind = ninfer::MessagePartKind::Text, .text = text});
@@ -152,4 +152,5 @@ int main(int argc, char** argv) {
         }
         std::cout << "P4_QUALITY PASS target=" << target << std::endl;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+  return 0;
 }

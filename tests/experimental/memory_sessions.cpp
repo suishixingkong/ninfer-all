@@ -6,7 +6,7 @@
 #include <string>
 
 namespace {
-void require(bool condition, const char* message) {
+static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 ninfer::PromptInput history(const std::string& key) {
@@ -172,4 +172,5 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         return 1;
     }
+  return 0;
 }

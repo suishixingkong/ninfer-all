@@ -276,4 +276,5 @@ int main() {
     expect(disabled.divided==0 && disabled.every==0 && disabled.first==0,
            "KVMem disabled must not change native tensor split estimates");
     std::cout << "OK: KVMem tensor-split costs share the exact startup allocation recipe\n";
+  return 0;
 }

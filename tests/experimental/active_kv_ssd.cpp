@@ -8,7 +8,7 @@
 #include <thread>
 
 namespace {
-void require(bool value, const char* message) {
+static void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 ninfer::PromptInput history() {
@@ -141,4 +141,5 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         return 1;
     }
+  return 0;
 }

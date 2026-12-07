@@ -17,7 +17,7 @@
 using namespace ninfer;
 using namespace ninfer::models::qwen3_5;
 using namespace ninfer::models::qwen3_5::detail;
-void require(bool value,std::source_location at=std::source_location::current()) {if (!value) throw std::runtime_error("graph feedback Host contract failed at line "+std::to_string(at.line()));}
+static void require(bool value,std::source_location at=std::source_location::current()) {if (!value) throw std::runtime_error("graph feedback Host contract failed at line "+std::to_string(at.line()));}
 template<class F> void rejects(F&& f) {bool threw=false;try {f();} catch(const std::exception&) {threw=true;} require(threw);}
 
 int main() try {

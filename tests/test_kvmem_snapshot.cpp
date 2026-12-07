@@ -10,7 +10,7 @@
 #include <atomic>
 using namespace kvmem;
 using namespace ninfer::models::qwen3_5;
-void require(bool ok) { if (!ok) throw std::runtime_error("snapshot invariant failed"); }
+static void require(bool ok) { if (!ok) throw std::runtime_error("snapshot invariant failed"); }
 struct OpenGateOnExit {
     std::promise<void>& promise;
     ~OpenGateOnExit() { try { promise.set_value(); } catch(const std::future_error&) {} }
@@ -376,4 +376,5 @@ int main() {
         require(!published && held.charged_bytes()==0 && queue.pinned_bytes()==0);
     }
     std::cout << "NInfer snapshot host invariants passed (RAM, SSD, cancellation)\n";
+  return 0;
 }

@@ -21,7 +21,7 @@
 #include <windows.h>
 
 namespace {
-void require(bool value, const char* message) {
+static void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
@@ -456,6 +456,7 @@ int main(int argc, char** argv) {
             require(peer.get().generated_token_ids.size() == 512 && engine.is_available(),
                     "storage cancellation damaged the peer or Engine");
             std::cout << "SSD_CANCEL peer_tokens_while_io_blocked=" << advanced << " PASS" << std::endl;
+  return 0;
         }
         require(std::filesystem::is_empty(options.kvmem.disk_path), "failure path leaked its spill file");
         std::filesystem::remove(options.kvmem.disk_path);

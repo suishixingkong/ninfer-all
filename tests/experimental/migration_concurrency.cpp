@@ -78,4 +78,5 @@ int main(int argc, char** argv) {
         std::cerr << "MIGRATION_C8 FAIL " << error.what() << '\n';
         return 1;
     }
+  return 0;
 }

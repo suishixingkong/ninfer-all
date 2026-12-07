@@ -11,7 +11,7 @@
 #include <string>
 
 namespace {
-void require(bool condition, const char* message) {
+static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 void add(ninfer::PromptInput& p, ninfer::ChatRole role, const std::string& text) {
@@ -728,4 +728,5 @@ int main(int argc, char** argv) {
         }
         std::cout << "P4_HISTORY PASS" << std::endl;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+  return 0;
 }
