@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "ninfer/budget_plan.h"
 
 #include <chrono>
 #include <cstddef>
@@ -13,6 +14,8 @@
 #include <vector>
 
 namespace ninfer {
+
+struct KvmemRequestPolicy;
 
 class PreparedPrompt {
 public:
@@ -29,6 +32,7 @@ public:
     [[nodiscard]] const PromptPreparationStats& preparation_stats() const noexcept;
     // The prompt's token ids as the model reads them, media placeholders included.
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
+    void set_layerwise_request_policy(const KvmemRequestPolicy& policy);
     [[nodiscard]] explicit operator bool() const noexcept;
 
 private:
@@ -85,6 +89,9 @@ inline constexpr std::size_t kMaximumGenerationBranches = 1024;
 
 class Engine {
 public:
+    // Loads weights once, quotes the largest fitting KVMem budget with all other
+    // settings fixed, then releases the model. Does not create a serving Engine.
+    [[nodiscard]] static KvmemBudgetPlan plan_kvmem_budget(EngineOptions options);
     explicit Engine(EngineOptions options);
     ~Engine();
 
@@ -203,6 +210,8 @@ public:
     [[nodiscard]] LoadSummary load_summary() const;
     [[nodiscard]] ModelMetadata model_metadata() const;
     [[nodiscard]] MemorySummary memory_summary() const;
+    // Live CPU Vision cache metadata, independent of the execution lock. Empty when unsupported.
+    [[nodiscard]] std::optional<CpuVisionStatus> cpu_vision_status() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] bool is_available() const;

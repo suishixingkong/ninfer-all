@@ -25,6 +25,9 @@ struct CausalAttentionGeometry {
     static constexpr int SmallTMaximumSplits = 85 * SmallTSplitScale;
 };
 
+using CausalD256H8Kv2 = CausalAttentionGeometry<4, 2, 2>;
+using CausalD256H16Kv4 = CausalAttentionGeometry<4, 4, 1>;
+
 using CausalD256H24Kv4 = CausalAttentionGeometry<6, 4, 1>;
 using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
 
@@ -34,7 +37,8 @@ using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
     if (kv_heads <= 0 || query_heads % kv_heads != 0) { return false; }
     const std::int32_t group = query_heads / kv_heads;
     return (group == CausalD256H24Kv4::GroupSize && kv_heads <= CausalD256H24Kv4::ModelKVHeads) ||
-           (group == CausalD256H16Kv2::GroupSize && kv_heads <= CausalD256H16Kv2::ModelKVHeads);
+           (group == CausalD256H16Kv2::GroupSize && kv_heads <= CausalD256H16Kv2::ModelKVHeads) ||
+           (group == 4 && kv_heads <= 4);
 }
 
 // Calls `f.template operator()<Geometry>()` with the geometry of `query_heads` over `kv_heads`.
@@ -47,24 +51,11 @@ decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_he
     if (query_heads / kv_heads == CausalD256H24Kv4::GroupSize) {
         return f.template operator()<CausalD256H24Kv4>();
     }
+    if (query_heads / kv_heads == 4) {
+        if (kv_heads <= 2) return f.template operator()<CausalD256H8Kv2>();
+        return f.template operator()<CausalD256H16Kv4>();
+    }
     return f.template operator()<CausalD256H16Kv2>();
-}
-
-// The same for a call named by its query heads alone. A call holds whole groups of query heads, and
-// the geometries' counts (6, 12, 18 or 24, and 8 or 16) do not overlap.
-template <typename F>
-decltype(auto) with_causal_query_geometry(std::int32_t query_heads, F&& f) {
-    const std::int32_t group = query_heads % CausalD256H24Kv4::GroupSize == 0
-                                   ? CausalD256H24Kv4::GroupSize
-                                   : CausalD256H16Kv2::GroupSize;
-    return with_causal_geometry(query_heads, query_heads / group, static_cast<F&&>(f));
-}
-
-// The query heads of the model whose geometry a call with `query_heads` takes: a tensor-parallel
-// share takes its model's measured routes, chunks and tiles.
-[[nodiscard]] inline std::int32_t causal_attention_model_query_heads(std::int32_t query_heads) {
-    return with_causal_query_geometry(query_heads,
-                                      []<typename Geometry>() { return Geometry::ModelQHeads; });
 }
 
 } // namespace ninfer::ops

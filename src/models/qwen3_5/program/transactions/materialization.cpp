@@ -1,5 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/program/storage/layerwise_admission.h"
 #include "models/qwen3_5/program/context_work.h"
+#include "models/qwen3_5/program/planning/prefill_service_work.h"
 #include "models/qwen3_5/program/context.h"
 
 #include <algorithm>
@@ -324,14 +326,9 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
         materialization_identity_.assign(prompt);
         materialization_prefix_digests_.assign(prompt);
 
-        const std::uint32_t initial_mtp_extent =
-            speculative_backend == SpeculativeBackend::Mtp
-                ? std::min({draft_window,
-                            request_plan.summary.effective_output_tokens > 1
-                                ? request_plan.summary.effective_output_tokens - 2
-                                : 0U,
-                            capacity - prompt_tokens > 0 ? capacity - prompt_tokens - 1 : 0U})
-                : 0U;
+        const auto initial_mtp_extent = initial_mtp_prefill_extent(
+            speculative_backend == SpeculativeBackend::Mtp ? draft_window : 0U,
+            request_plan.summary.effective_output_tokens, capacity, prompt_tokens);
         const std::uint32_t prefill_base =
             request_plan.reuse == ReusePath::Root ? 0U : request_plan.reuse_base;
         // Without drafting, the drafter covers the prompt up to its deepest capture only.
@@ -352,12 +349,15 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             .base                  = prefill_base,
             .cursor                = prefill_base,
             .disk_restore_frontier = request_plan.disk_restore_frontier,
+            .memory_restore_frontier = request_plan.memory_restore_frontier,
+            .memory_restore_generation = request_plan.memory_restore_generation,
             .prompt_tokens      = prompt_tokens,
             .initial_mtp_extent = initial_mtp_extent,
             .drafter_frontier   = drafter_frontier,
             .elapsed_seconds    = 0.0,
             .prepare_mtp        = request_plan.prepare_mtp,
             .reuse              = request_plan.reuse,
+            .reported_reuse_path = request_plan.summary.prefix_reuse_path,
             .mtp_bridge         = request_plan.mtp_bridge,
         };
         request.prefill.emplace(std::move(prefill));
@@ -2284,7 +2284,22 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
     // This is the unique physical publication point. ResourceManager still owns the logical
     // catalog capabilities and adopts them only after validating this terminal result.
     try {
+        if (!prepare_memory_materialization(transaction)) {
+            out.status = runtime::ContextTransactionStatus::InProgress;
+            return out;
+        }
+    } catch (const ninfer::ContextCacheExhausted& error) {
+        // Admission failed while the old immutable history is still retained.
+        // Return the established per-request Aborted outcome; Engine maps it
+        // to RequestError(Overloaded), keeping this worker and peers alive.
+        fail_transaction(error);
+        return out;
+    }
+    try {
         out.published.emplace(start_request(transaction));
+        if (transaction.memory_history && transaction.memory_history->work &&
+            transaction.memory_history->work->layerwise_admission)
+            transaction.memory_history->work->layerwise_admission->publish_feedback_pool(layerwise_query_feedback_pool);
         materialization_ledger_.clear();
         materialization_identity_.clear();
         materialization_prefix_digests_.clear();
@@ -2388,6 +2403,18 @@ bool ProgramImpl::vision_pending(SequenceHandle sequence) const noexcept {
 }
 
 bool ProgramImpl::wait_context_transfer() noexcept {
+    // Called only when no runnable peer was selected. Normal boundaries poll;
+    // idle waits fence one private stream, never the whole device.
+    for (auto& sequence:continuation_states) {
+        if (auto* owner=sequence.window.layerwise_request.get()) {
+            try {if (owner->wait_pressure()) return true;} catch (...) {return false;}
+        }
+    }
+    if (memory_io && memory_io->pending_jobs()) {
+        const auto epoch = memory_io->completion_epoch();
+        memory_io->wait_for_completion(epoch, std::chrono::milliseconds(1));
+        return true;
+    }
     bool submitted = false;
     if (const auto* transaction = std::get_if<MaterializationTransaction>(&context_transaction_)) {
         submitted = transaction->transfer_submitted;

@@ -205,7 +205,7 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
             Tensor k_heads = k.view({d, kv, columns});
             ops::rope(flat_positions, d, config_.rope_theta, q_heads, k_heads, stream);
             Tensor attended = work.alloc(DType::BF16, {d, hq, w, b});
-            ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.lanes,
+            ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.lanes, Tensor{},
                                           {d, hq, kv}, *config_.sliding_window,
                                           config_.dflash2->causal
                                               ? ops::SlidingWindowMask::Causal

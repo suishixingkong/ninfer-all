@@ -4,6 +4,7 @@
 // (causal_softmax_attention.cpp) calls: BF16, bf16p and the INT8 family (small_t.cpp, which hands
 // FP8, NVFP4 and K8V4 caches to their own launchers), parallel query tiles and module loading.
 
+#include "ninfer/ops/attention_geometry.h"
 #include "core/paged_kv_view.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/ops/softmax_attention_envelope.h"
@@ -31,7 +32,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
 // tile width (0 when off) whose tiles run as the batch rows of one split-KV launch and one reduce,
 // after one batched append, instead of the serial fused chunks. Opt-in: NINFER_ATTN_PARALLEL_TILES
 // or the device profile's "attn_parallel_tiles".
-[[nodiscard]] std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads,
+[[nodiscard]] std::int32_t causal_attention_parallel_tile_width(AttentionHeadGeometry geometry,
                                                                 std::int32_t width,
                                                                 std::int32_t batch_size,
                                                                 KvCacheStorage storage);

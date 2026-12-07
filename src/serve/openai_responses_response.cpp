@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/openai_common.h"
+#include "serve/kvmem_metrics.h"
 
 #include <algorithm>
 #include <iterator>
@@ -15,8 +16,6 @@ namespace ninfer::serve {
 namespace {
 
 using Json = nlohmann::json;
-
-constexpr char kReasoningSummaryPlaceholder[] = "Reasoning summary is not supported. (Ninfer: OpenAI Responses API)";
 
 std::string response_status(ninfer::FinishReason reason) {
     switch (reason) {
@@ -82,12 +81,6 @@ void add_wire_function_identity(Json& object, const OpenAIResponsesCreateRequest
     }
     object["name"] = position->second.name;
     if (position->second.wire_namespace) { object["namespace"] = *position->second.wire_namespace; }
-}
-
-// Build the display-only reasoning summary requested by the client.
-Json reasoning_summary(const OpenAIResponsesCreateRequest& request) {
-    if (!request.prompt.reasoning_summary) { return Json::array(); }
-    return Json::array({Json{{"type", "summary_text"}, {"text", kReasoningSummaryPlaceholder}}});
 }
 
 // Mirror raw reasoning into the opaque field requested by Harness. This is deliberately not
@@ -275,6 +268,7 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
         {"output_tokens", outcome.completion_tokens},
         {"output_tokens_details", Json{{"reasoning_tokens", outcome.reasoning_tokens}}},
         {"total_tokens", outcome.prompt_tokens + outcome.completion_tokens}};
+    response["kvmem"] = kvmem_generation_metrics(outcome);
     built.body = std::move(response);
     return built;
 }
@@ -335,7 +329,7 @@ public:
         const Json added                = {{"id", item.id},
                                            {"type", "reasoning"},
                                            {"status", "in_progress"},
-                                           {"summary", summary},
+                                           {"summary", Json::array()},
                                            {"content", Json::array()}};
         const Json part                 = {{"type", "reasoning_text"}, {"text", ""}};
         std::vector<std::string> events = {

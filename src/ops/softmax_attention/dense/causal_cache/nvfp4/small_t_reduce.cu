@@ -3,7 +3,7 @@
 #include "ops/softmax_attention/dense/causal_cache/small_t_reduce_launch.h"
 
 #include "core/device_launch.h" // CUDA_CHECK
-#include "ops/softmax_attention/dense/causal_cache/geometry.cuh"
+#include "ops/softmax_attention/dense/causal_cache/small_t_geometry.cuh"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/small_t_reduce.cuh"
 
 #include <cuda_bf16.h>
@@ -13,7 +13,7 @@
 namespace ninfer::ops::detail {
 
 void launch_small_t_nvfp4_reduce(const SmallTReduceLaunch& launch) {
-    with_causal_query_geometry(launch.q_heads, [&]<typename Geometry>() {
+    with_causal_small_t_geometry(launch.q_heads, launch.kv_heads, [&]<typename Geometry>() {
         constexpr int kBlock = 256;
         const dim3 grid(launch.q_heads, launch.width * launch.batch_size);
         const auto issue = [&]<bool MultiBatch, bool Masked, bool Offset>() {

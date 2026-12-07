@@ -1,6 +1,9 @@
 ninfer_add_test(ninfer_admission_policy_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_admission_policy.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_prefill_service_work_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../host/test_prefill_service_work.cpp")
+
 ninfer_add_test(ninfer_host_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_memory.cpp"
   LIBRARIES ninfer_runtime_support)
 
@@ -31,12 +34,15 @@ endif()
 ninfer_add_test(ninfer_kv_capacity_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_capacity.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_graph_probe_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_graph_probe.cpp")
+
 ninfer_add_test(ninfer_device_profile_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_profile.cpp"
   LIBRARIES ninfer_runtime_support ninfer_calibration)
 
 ninfer_add_test(ninfer_context_cache_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_context_cache_defaults.cpp"
-  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+  LIBRARIES ninfer_engine ninfer_core ninfer::json kvmem)
 
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_sampling_defaults.cpp"
@@ -79,3 +85,7 @@ ninfer_add_test(ninfer_engine_bad_words_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_bad_words_real.cpp"
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_engine_bad_words_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_memory_recovery_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_memory_recovery.cpp"
+  LIBRARIES ninfer_engine ninfer::json)

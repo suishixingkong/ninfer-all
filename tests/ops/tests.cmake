@@ -53,6 +53,8 @@ endforeach()
 
 ninfer_add_op_test(ninfer_q8_1_value_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
+ninfer_add_op_test(ninfer_int4_value_exact_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_int4_value_exact.cu"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_gguf_moe_geglu_test STANDALONE
@@ -81,6 +83,10 @@ ninfer_add_op_test(ninfer_softmax_attention_test
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/plain_and_packed.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/context.cpp"
   LIBRARIES ninfer_ops)
+
+add_test(NAME ninfer_softmax_attention_module_load_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --module-load-only)
+set_tests_properties(ninfer_softmax_attention_module_load_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_test(NAME ninfer_softmax_attention_nvfp4_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --nvfp4-only)
@@ -179,9 +185,13 @@ add_test(NAME ninfer_kv_cache_append_nvfp4_test
 add_test(NAME ninfer_kv_cache_append_k8v4_test
   COMMAND ninfer_tests ninfer_kv_cache_append_test --k8v4-only)
 
+add_test(NAME ninfer_kv_cache_compact_rope_test
+  COMMAND ninfer_tests ninfer_kv_cache_append_test --compact-rope-only)
+
 set_tests_properties(
   ninfer_kv_cache_append_nvfp4_test
   ninfer_kv_cache_append_k8v4_test
+  ninfer_kv_cache_compact_rope_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_prepare_masked_block_test
@@ -434,3 +444,13 @@ ninfer_add_test(ninfer_stream_cpu_test
   LIBRARIES ninfer_ops)
 target_include_directories(ninfer_gguf_expert_cpu_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+
+# Public attention and page-feedback qualification; also supports --bench.
+ninfer_add_op_test(ninfer_prompt_page_lse_test STANDALONE
+  SOURCES ops/softmax_attention/page_lse.cpp LIBRARIES ninfer_ops ninfer_core)
+ninfer_stage_runtime_dlls(ninfer_prompt_page_lse_test)
+
+# Host-only regression for legal tensor-parallel projection boundaries.
+ninfer_add_op_test(ninfer_linear_share_units_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear/test_share_units.cpp"
+  LIBRARIES ninfer_ops ninfer_core)

@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/planning/pressure_planner.h"
+#include "models/qwen3_5/program/storage/kvmem_payload_budget.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -2657,6 +2658,18 @@ bool ProgramImpl::isolated_request_feasible(const RequestBasePlan& base) const n
     };
     return fits(base.impl_->root_demand.physical_peak_additional, capacity) &&
            fits(base.impl_->root_demand.final_added, capacity);
+}
+bool ProgramImpl::temporary_request_feasible(const RequestBasePlan& base) const noexcept {
+    if (!base.impl_) return false;
+    if (!kvmem_window_tokens) return true;
+    try {
+        // Only execution owners and in-flight readers can block Waiting. Idle
+        // cache directories remain optional and are reclaimed during preparation.
+        return required_memory_payload(base.impl_->memory_payload_envelope, nullptr, false).fits(memory_retained_budget);
+    } catch (...) {
+        // This scheduling probe is noexcept and cannot mutate resource owners.
+        return false;
+    }
 }
 
 bool ProgramImpl::persistent_backfill_safe(

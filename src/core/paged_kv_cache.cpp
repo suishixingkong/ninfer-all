@@ -858,6 +858,38 @@ void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle d
     }
 }
 
+void DeviceKVPagePool::copy_page_run_planes(std::span<const DeviceKVPageHandle> source,
+    std::span<const DeviceKVPageHandle> destination, std::span<const std::size_t> selected,
+    RankStreams streams) const {
+    if (source.empty() || source.size()!=destination.size() || selected.empty())
+        throw std::invalid_argument("native plane run has inconsistent extents");
+    const auto from=physical_index(source.front()),to=physical_index(destination.front());
+    for (std::size_t i=0;i<source.size();++i)
+        if (physical_index(source[i])!=std::int64_t(from)+i ||
+            physical_index(destination[i])!=std::int64_t(to)+i)
+            throw std::logic_error("native plane run is not physically consecutive");
+    if (from!=to && std::uint64_t(std::abs(std::int64_t(from)-to))<source.size())
+        throw std::logic_error("native plane run has overlapping CUDA copy ranges");
+    for (auto index:selected)
+        if (index>=planes_.size() || spec_.geometry.planes[index].page_stride!=1 ||
+            plane_ranks_[index]>=streams.size())
+            throw std::logic_error("native plane run has unsupported geometry or rank");
+    if (from==to) return;
+    for (auto index:selected) {
+        const auto& plane=planes_[index];
+        const HoldingDeviceBinding binding(plane_devices_[index]);
+        auto* base=static_cast<unsigned char*>(plane.data);
+        if (spec_.geometry.device_plane_order==PagedKVPlaneOrder::PageMajor)
+            CUDA_CHECK(cudaMemcpyAsync(base+std::int64_t(to)*plane.nb[3],
+                base+std::int64_t(from)*plane.nb[3],source.size()*plane.nb[3],
+                cudaMemcpyDeviceToDevice,streams[plane_ranks_[index]]));
+        else
+            CUDA_CHECK(cudaMemcpy2DAsync(base+std::int64_t(to)*plane.nb[2],plane.nb[3],
+                base+std::int64_t(from)*plane.nb[2],plane.nb[3],source.size()*plane.nb[2],
+                static_cast<std::size_t>(plane.ne[3]),cudaMemcpyDeviceToDevice,streams[plane_ranks_[index]]));
+    }
+}
+
 void DeviceKVPagePool::copy_residue_page(std::size_t first_sibling, std::int32_t source,
                                          std::int32_t destination, RankStreams streams) const {
     const std::int32_t stride  = spec_.geometry.planes[first_sibling].page_stride;
@@ -1049,6 +1081,35 @@ void validate_record_groups(std::span<const std::uint32_t> groups, std::size_t r
 }
 
 } // namespace
+
+DeviceKVPagePool::HostRecordCopyStats DeviceKVPagePool::host_record_copy_stats(
+    std::span<const DeviceKVPageHandle> pages, std::span<const std::byte* const> records,
+    std::span<const std::uint32_t> record_groups, const HostKVPageLayout& layout) const {
+    if (records.size() != pages.size() || layout.geometry != geometry()) {
+        throw std::invalid_argument("Paged KV copy statistics geometry or extent is inconsistent");
+    }
+    validate_record_groups(record_groups, records.size(), "Paged KV copy statistics");
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        (void)physical_index(pages[i]);
+        if (records[i] == nullptr) {
+            throw std::invalid_argument("Paged KV copy statistics record is null");
+        }
+    }
+    HostRecordCopyStats result;
+    const auto max_pitch = device_max_copy_pitch();
+    for (std::size_t begin = 0; begin < pages.size();) {
+        std::size_t pitch = 0;
+        begin = host_record_run_end(pages, records, record_groups, begin,
+                                    layout.page_stride, max_pitch, pitch);
+        ++result.runs;
+    }
+    for (std::size_t plane = 0; plane < planes_.size(); ++plane) {
+        result.payload_bytes += pages.size() * layout.planes[plane].page_payload_bytes;
+        result.copies += result.runs * (geometry().device_plane_order == PagedKVPlaneOrder::PageMajor
+            ? 1U : static_cast<std::uint64_t>(planes_[plane].ne[3]));
+    }
+    return result;
+}
 
 void DeviceKVPagePool::copy_to_host_records(std::span<const DeviceKVPageHandle> source,
                                             std::span<std::byte* const> records,

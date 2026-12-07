@@ -1,10 +1,12 @@
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/rotation.h"
+#include "core/device.h"
 
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rmsnorm_rope.h"
 #include "ninfer/ops/rope.h"
+#include "ninfer/ops/token_sums.h"
 
 #include <stdexcept>
 
@@ -104,21 +106,97 @@ void text_rope(const Tensor& positions, const RopeConfig& config, const ops::Rop
     ops::rope(positions, dimension(config.rotary_dim), config.rope_theta, yarn, query, key, stream);
 }
 
+void require_current_layer_query_eager(const CurrentLayerQueryBoundary& boundary, cudaStream_t stream) {
+    if (boundary.projected == nullptr && boundary.attended == nullptr) {
+        throw std::invalid_argument("current-layer Query boundary has no owner callback");
+    }
+    require_current_layer_query_eager(stream);
+}
+
+void require_current_layer_query_eager(cudaStream_t stream) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+        throw std::logic_error("current-layer Query boundary requires eager execution outside CUDA capture");
+    }
+}
+
+void text_qk_norm(const AttentionConfig& attention, float rms_norm_eps,
+                 const Tensor& q_norm_weight, const Tensor& k_norm_weight,
+                 const Tensor& query, const Tensor& key, Tensor& normalized_query,
+                 Tensor& normalized_key, cudaStream_t stream,
+                 const MemoryStatisticsShard* statistics, std::int32_t layer) {
+    ops::rmsnorm(query, q_norm_weight, rms_norm_eps, true, normalized_query, stream);
+    ops::rmsnorm(key, k_norm_weight, rms_norm_eps, true, normalized_key, stream);
+    if (statistics != nullptr) {
+        const auto tokens = query.ne[2];
+        const auto block = static_cast<std::int32_t>(statistics->block_tokens);
+        const auto chunk_tokens = statistics->chunk_tokens != 0 ? statistics->chunk_tokens : tokens;
+        const auto buckets = (chunk_tokens + 2 * block - 2) / block;
+        // Decode columns are independent candidates, potentially belonging to
+        // different requests. Copy their represented keys without interpreting
+        // flattened columns as a consecutive logical token range.
+        Tensor origin = block == 1 ? statistics->candidate_origin
+                                   : statistics->prefill_origin;
+        Tensor k_sum = statistics->key_sums.slice(2, layer, 1)
+                           .slice(1, 0, buckets).view({dimension(attention.key_width()), buckets});
+        ops::token_sums(normalized_key.view({dimension(attention.key_width()), tokens}),
+                        origin, statistics->ranges.slice(0, 0, 2), block, k_sum, stream,
+                        statistics->input_offset, statistics->chunk_tokens);
+        if (block != 1) {
+            Tensor q_values = statistics->query_values.slice(2, layer, 1)
+                                  .view({dimension(attention.query_width()), statistics->query_values.ne[1]});
+            const auto q_input = normalized_query.view({dimension(attention.query_width()), tokens});
+            const auto q_range = statistics->ranges.slice(0, 2, 2);
+            if (q_values.dtype == DType::FP32) {
+                ops::accumulate_query_sum(q_input, origin, q_range, q_values, stream,
+                                         statistics->input_offset, statistics->chunk_tokens);
+            } else {
+                ops::capture_query_rows(q_input, origin, q_range, q_values, stream,
+                                       statistics->input_offset, statistics->chunk_tokens);
+            }
+        }
+    }
+}
+
 void text_qk_norm_rope(const Tensor& positions, const RopeConfig& rope,
                        const AttentionConfig& attention, float rms_norm_eps,
                        const Tensor& q_norm_weight, const Tensor& k_norm_weight,
                        const Tensor& query, const Tensor& key, Tensor& normalized_query,
-                       Tensor& normalized_key, const ops::RopeYarn& yarn, cudaStream_t stream) {
+                       Tensor& normalized_key, const ops::RopeYarn& yarn, cudaStream_t stream,
+                       const MemoryStatisticsShard* statistics, std::int32_t layer) {
+    text_qk_norm_rope(positions, rope, attention, rms_norm_eps, q_norm_weight, k_norm_weight,
+                      query, key, normalized_query, normalized_key, yarn, stream,
+                      statistics, layer, nullptr, {});
+}
+
+void text_qk_norm_rope(const Tensor& positions, const RopeConfig& rope,
+                       const AttentionConfig& attention, float rms_norm_eps,
+                       const Tensor& q_norm_weight, const Tensor& k_norm_weight,
+                       const Tensor& query, const Tensor& key, Tensor& normalized_query,
+                       Tensor& normalized_key, const ops::RopeYarn& yarn, cudaStream_t stream,
+                       const MemoryStatisticsShard* statistics, std::int32_t layer,
+                       const CurrentLayerQueryBoundary* boundary, CurrentLayerQueryIdentity identity,
+                       const ops::RawKeyWrite& raw_key) {
     require_rope_axes(positions, rope);
+    if (boundary != nullptr) { require_current_layer_query_eager(*boundary, stream); }
     // The fused Op rotates unscaled positions at the unscaled frequencies, so YaRN or position
     // interpolation keeps the three separate calls.
-    if (!yarn.active() && fused_text_qk_norm_rope(positions, rope, attention, rms_norm_eps, query.ne[2])) {
+    const bool positions_only = raw_key && raw_key.pages->dtype == DType::I32;
+    if (boundary == nullptr && statistics == nullptr && (!raw_key || positions_only) && !yarn.active() &&
+        fused_text_qk_norm_rope(positions, rope, attention, rms_norm_eps, query.ne[2])) {
+        if (positions_only) ops::write_raw_keys(raw_key, normalized_key, stream);
         ops::rmsnorm_rope(positions, q_norm_weight, k_norm_weight, query, key, normalized_query,
                           normalized_key, stream);
         return;
     }
-    ops::rmsnorm(query, q_norm_weight, rms_norm_eps, true, normalized_query, stream);
-    ops::rmsnorm(key, k_norm_weight, rms_norm_eps, true, normalized_key, stream);
+    text_qk_norm(attention, rms_norm_eps, q_norm_weight, k_norm_weight, query, key,
+                 normalized_query, normalized_key, stream, statistics, layer);
+    if (raw_key) ops::write_raw_keys(raw_key, normalized_key, stream);
+    if (boundary != nullptr && boundary->projected != nullptr) {
+        boundary->projected(boundary->owner,
+            CurrentLayerQueryFrame{identity, normalized_query, normalized_key, positions, stream});
+    }
     ops::rope(positions, dimension(rope.rotary_dim), rope.rope_theta, yarn, normalized_query,
               normalized_key, stream);
 }

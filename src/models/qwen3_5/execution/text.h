@@ -1,4 +1,5 @@
 #pragma once
+#include "models/qwen3_5/execution/memory_statistics.h"
 #include "models/qwen3_5/program/internal.h"
 
 
@@ -12,6 +13,7 @@
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/softmax_attention_envelope.h"
+namespace ninfer::ops { struct PromptPageLse; struct RawKeyWrite; }
 #include "ninfer/ops/sparse_moe.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -34,6 +36,12 @@ namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
 class ExpertReadAhead;
+struct CurrentLayerQueryBoundary;
+struct LayerwiseOutputBatchObserver;
+struct LayerwiseGraphCaptureView;
+class PreparedLayerQuery;
+struct PreparedLayerQueryStorage;
+struct CurrentLayerQueryIdentity;
 
 using Phase = qwen3_5::TextPhase;
 
@@ -132,6 +140,27 @@ struct PrefillBatchHost {
 
 class TextContext {
 public:
+    // Binds one native heads-TP share for a layer-major operation. The caller
+    // owns the device/arena rank and stable FP32 output partial until its
+    // producer stream finishes. Destruction restores only host bindings; it
+    // does not reduce, synchronize, allocate, or publish an accepted frontier.
+    class TensorQueryScope {
+    public:
+        ~TensorQueryScope();
+        TensorQueryScope(TensorQueryScope&&) noexcept;
+        TensorQueryScope(const TensorQueryScope&) = delete;
+        TensorQueryScope& operator=(const TensorQueryScope&) = delete;
+        TensorQueryScope& operator=(TensorQueryScope&&) = delete;
+    private:
+        friend class TextContext;
+        TensorQueryScope(TextContext&, std::uint32_t rank, Tensor* partial);
+        TextContext* owner_;
+        std::size_t previous_rank_;
+        Tensor* previous_partial_;
+    };
+    [[nodiscard]] TensorQueryScope query_tensor_scope(std::uint32_t rank,
+                                                      Tensor* residual_partial = nullptr);
+
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
                 qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool& state,
                 qwen3_5::RoundState& io, Tensor& prefill_hidden, std::uint32_t prefill_chunk,
@@ -158,7 +187,62 @@ public:
         proposal_head_shares_ = shares;
     }
 
+    void set_memory_statistics(const MemoryStatistics* value) noexcept { statistics_ = value; }
+    // Layer-major Query primitives. Program owns stable chunk buffers, source
+    // leases, all-layer ordering, native KV restore, and rollback/acceptance.
+    // These issue the same native Ops as prefill, without replaying projection
+    // or running a whole layer stack for each chunk. Initial route is one rank;
+    // TP/stage orchestration must bind all ranks explicitly before using it.
+    void query_embed(const Tensor& ids, Tensor& residual);
+    // Native embedding + native visual scatter into Program-admitted stable
+    // storage. The complete prompt/session own the borrowed media handoff;
+    // this call fences its consumption before returning.
+    void query_embed_multimodal(const Tensor& ids, Tensor& residual,
+        const qwen3_5::PreparedPromptData&, VisionPrefillSession&, std::uint32_t begin);
+    void query_statistics(const Tensor& ids, std::uint32_t logical_begin);
+    // A later pipeline stage cannot dereference rank 0's origin. The caller
+    // owns this stable rank-local scalar for the complete TextContext use.
+    void query_statistics(const Tensor& ids, std::uint32_t logical_begin,
+                          const Tensor& rank_origin);
+    void query_gdn_mixer(std::uint32_t model_layer, Tensor& residual);
+    void query_post_mixer(std::uint32_t model_layer, Tensor& residual);
+    void query_final_norm(const Tensor& residual, Tensor& hidden);
+    void query_head(const Tensor& hidden, Tensor& logits);
+    // Uses the existing native MTP prefill operation once on actual target
+    // hidden rows. The owner supplies independently compacted auxiliary cache
+    // positions, original RoPE positions and the ordinary shifted token IDs.
+    // Draft/MTP tensors never enter target layer Query scoring.
+    void query_mtp_prefill(const Tensor& ids, const Tensor& hidden,
+        const Tensor& cache_positions, const Tensor& rope_positions,
+        ops::CausalAttentionExecutionEnvelope envelope, bool final_chunk,
+        Tensor* final_hidden=nullptr, Tensor* logits=nullptr, Tensor* draft_token=nullptr);
+    void query_mtp_prefill(const Tensor& ids,const Tensor& hidden,
+        const Tensor& cache_positions,const Tensor& rope_positions,
+        ops::CausalAttentionExecutionEnvelope envelope,bool final_chunk,
+        Tensor* final_hidden,Tensor* logits,Tensor* draft_token,const Tensor* input_embeddings);
+    // The Program keeps the boundary alive and selects eager Query execution.
+    // Clear it before ordinary decode, verification, or captured graph launches.
+    void set_layerwise_output_batch_observer(const LayerwiseOutputBatchObserver* observer) noexcept {
+        layerwise_output_batch_observer_=observer;
+    }
+    // Only target decode bodies bind Program-stable graph capture. Query,
+    // private probe, prefill and auxiliary draft execution keep this null.
+    void set_layerwise_graph_capture(const LayerwiseGraphCaptureView* view) noexcept {
+        layerwise_graph_capture_=view;
+    }
+    void set_current_layer_query_boundary(const CurrentLayerQueryBoundary* boundary) noexcept {
+        current_layer_query_boundary_ = boundary;
+    }
+    // One actual target attention layer. The Program supplies stable storage,
+    // handles tape transfers and full-Query selection, and orders both calls on
+    // the same rank/stream. Consumption updates only the supplied residual and
+    // this layer's native KV; FFN, GDN, frontier and acceptance remain with Program.
+    void project_query_attention(const Tensor& residual, const Tensor& cache_positions,
+                                 const Tensor& rope_positions, PreparedLayerQuery&);
+    void consume_query_attention(PreparedLayerQuery&, const Tensor& kv_table_row,
+                                 ops::CausalAttentionExecutionEnvelope envelope);
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
+    void set_cache_position_shift(std::uint32_t shift) noexcept { cache_position_shift_ = shift; }
 
     // Proposals drawn from the drafter's own distribution instead of its argmax: `configs` holds a
     // device SamplingConfig per proposal column (runtime::draft_sampling; a greedy row keeps the
@@ -247,6 +331,15 @@ public:
 
     [[nodiscard]] int proposal_head_n() const noexcept { return proposal_head_n_; }
 
+    [[nodiscard]] PrefillChunkResult prefill_positioned_chunk(const qwen3_5::PreparedPromptData&,
+        std::uint32_t begin,std::uint32_t count,VisionPrefillSession*,bool finalize_at_end);
+    [[nodiscard]] PrefillChunkResult prefill_positioned_chunk(const qwen3_5::PreparedPromptData&,
+        std::uint32_t begin,std::uint32_t count,VisionPrefillSession*,bool finalize_at_end,DFlashFeatureSink&);
+    // One frozen target-only chunk. No VisionSession or auxiliary state is
+    // consulted; embeddings/positions remain borrowed until the producer fence.
+    [[nodiscard]] PrefillChunkResult prefill_composed_chunk(std::span<const int> full_ids,
+        std::uint32_t begin, const Tensor& embeddings,
+        std::span<const std::int32_t> positions, std::int32_t rope_delta);
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
@@ -315,13 +408,30 @@ public:
                              const Tensor& position, ops::CausalAttentionExecutionEnvelope envelope,
                              Tensor& mtp_hidden, Tensor& logits, Tensor& draft_token);
 private:
+    void require_layer_major_query(bool head = false) const;
+    void require_query_layer_owner(std::uint32_t model_layer) const;
+    const BlockParameters& query_block(std::uint32_t model_layer) const;
+    void validate_query_partial(const Tensor& residual) const;
+    void validate_query_partial(const PreparedLayerQueryStorage&) const;
+    void require_stable_query_tensor(const Tensor&, const char* name) const;
+    void capture_attention_tokens(const Tensor&);
     [[nodiscard]] bool mtp_enabled() const noexcept {
         return mtp_kv_.valid() || batch_mtp_kv_ != nullptr;
     }
 
-    // `kv_only` appends the layer's K/V rows and returns before its attention output.
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase,
-                  bool kv_only = false);
+                  std::uint32_t model_layer, bool kv_only = false);
+    void attn_project(const BlockParameters&, const Tensor& x,
+                      Tensor query, Tensor gate, Tensor key, Tensor value);
+    void attn_consume(const BlockParameters&, Tensor& residual, int index, Phase,
+                      Tensor query, Tensor key, Tensor value, Tensor gate, Tensor attention,
+                      const Tensor& cache_positions, const Tensor& table_rows,
+                      ops::CausalAttentionExecutionEnvelope, ops::PromptPageLse* = nullptr,
+                      bool kv_only = false);
+    const MemoryStatisticsShard* memory_statistics_for_layer(int index,
+        MemoryStatisticsShard& local, std::int32_t& statistics_layer) const;
+    void capture_post_rope_query(const Tensor&, int index, const MemoryStatisticsShard*);
+    const BlockParameters& query_attention_parameters(const CurrentLayerQueryIdentity&) const;
     // Position-split attention's second half on a rank: the merge of every rank's partial for its
     // query heads, gated by the gates attn_mix kept, and its share of the output projection.
     void attn_merge_output(const BlockParameters& weights, Tensor& x,
@@ -432,6 +542,9 @@ private:
                                   ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                   Tensor& logits, Tensor& target_tokens, Tap& tap);
 
+    [[nodiscard]] ops::RawKeyWrite raw_key_destination(
+        std::uint32_t layer, const Tensor& positions, bool auxiliary = false) const;
+
     // `ah`, where given, takes the attention's input; a divided attention normalizes on each rank.
     void mtp_forward_stem(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
                           Tensor& x, Tensor* ah);
@@ -473,12 +586,19 @@ private:
     void project_head(const Tensor& hidden, const LinearParameters& whole,
                       const HeadShares* shares, Tensor& logits);
 
+    struct ComposedPrefill {
+        const Tensor* embeddings = nullptr;
+        std::span<const std::int32_t> positions;
+        std::uint32_t begin = 0;
+        std::int32_t rope_delta = 0;
+    };
     struct MultimodalPrefill {
         std::span<const int> token_ids;
         std::span<const std::int32_t> positions;
         VisionPrefillSession* vision = nullptr;
         std::uint32_t begin          = 0;
         std::int32_t rope_delta      = 0;
+        std::span<const std::uint8_t> token_types;
     };
 
     struct TextPrefill {
@@ -489,7 +609,8 @@ private:
     template <class Tap>
     [[nodiscard]] PrefillChunkResult
     prefill_impl(std::span<const int> ids, const TextPrefill* text_prefill,
-                 const MultimodalPrefill* multimodal, Tap& tap, bool finalize_at_end);
+                 const MultimodalPrefill* multimodal, Tap& tap, bool finalize_at_end,
+                 const ComposedPrefill* composed=nullptr);
 
     // A batched prefill segment's columns and sequence bindings within one pass. A negative
     // destination slot leaves the segment's GDN state in a transient buffer (a branch block).
@@ -517,14 +638,22 @@ private:
     qwen3_5::RoundState& io_;
     Tensor& prefill_hidden_;
     std::uint32_t prefill_chunk_;
+    const MemoryStatistics* statistics_ = nullptr;
+    const CurrentLayerQueryBoundary* current_layer_query_boundary_ = nullptr;
+    const LayerwiseOutputBatchObserver* layerwise_output_batch_observer_ = nullptr;
+    const LayerwiseGraphCaptureView* layerwise_graph_capture_ = nullptr;
     bool fast_prefill_kernel_ = false;
     std::uint32_t text_kv_base_;
+    std::uint32_t cache_position_shift_ = 0;
     const Tensor* active_cache_positions_                                          = nullptr;
     const Tensor* active_rope_positions_                                           = nullptr;
     const Tensor* active_kv_table_rows_                                            = nullptr;
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;
     const Tensor* active_valid_columns_                                            = nullptr;
+    const Tensor* active_memory_prefill_origin_                                    = nullptr;
+    std::int32_t active_memory_input_offset_ = 0;
+    std::int32_t active_memory_chunk_tokens_ = 0;
     const Tensor* active_backend_kv_table_rows_                                    = nullptr;
     const ops::CausalAttentionExecutionEnvelope* active_causal_attention_envelope_ = nullptr;
     std::int32_t active_sequence_batch_                                            = 0;

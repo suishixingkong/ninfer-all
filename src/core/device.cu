@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/resident_memory.h"
 
 #include "core/device_wait.h"
 #include "core/nvlink.h"

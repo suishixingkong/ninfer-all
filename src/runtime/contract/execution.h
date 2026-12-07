@@ -9,6 +9,13 @@
 
 namespace ninfer::runtime {
 
+// A deferred request asset could not be loaded before its consumer executed. The Engine aborts
+// only that request; this is distinct from an execution invariant or a device-wide failure.
+class RequestResourceError final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // Prefill units a prompt may be passed over for shorter ones before it runs ahead of them: each
 // unit goes to the shortest remaining prompt, so a short or prefix-cached request is not held
 // behind a long prompt for its whole prefill, and this bound keeps the long one from starving.
@@ -107,6 +114,7 @@ struct PrefillStepResult {
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
     ExecutionTiming timing;
+    std::optional<std::uint32_t> actual_reused_prompt_tokens;
 };
 
 struct RoundBudget {

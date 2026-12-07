@@ -1,6 +1,7 @@
 #include "ninfer_build_id.h"
 #include "corpus.h"
 #include "evaluation.h"
+#include "ops/linear/gguf/gguf_prefill_modes.h"
 
 #include "ninfer/engine.h"
 #include "product/logging/engine_diagnostics.h"
@@ -737,6 +738,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"windows", options.disjoint ? "disjoint" : "sliding"},
           {"prefill_chunk_tokens", 1024},
           {"score_tile_tokens", 1024},
+          {"gguf_prefill_nvfp4", ninfer::ops::gguf::nvfp4_enabled()},
+          {"gguf_prefill_mxfp8", ninfer::ops::gguf::mxfp8::enabled()},
           {"kv_dtype", kv_name(kv)},
           {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
           {"loop_adapter", options.loop_depth.adapter.empty()

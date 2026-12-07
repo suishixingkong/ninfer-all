@@ -23,6 +23,7 @@
 #include "ops/kv_cache/bf16p_codec.cuh"
 #include "ops/softmax_attention/common/bf16_attention.cuh"
 #include "ops/softmax_attention/dense/causal_cache/prompt_common.cuh"
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_tile.cuh"
 
 namespace ninfer::ops {
 
@@ -265,7 +266,10 @@ __device__ __forceinline__ void causal_prompt_softmax(float (&score)[kCausalProm
                                                       float (&acc)[kCausalPromptPVNt][4], float& m0,
                                                       float& m1, float& l0, float& l1, int q0,
                                                       int k0, int tokens, int base_pos,
-                                                      float scale_l2, int warp_row0, int lane) {
+                                                      float scale_l2, int warp_row0, int lane,
+                                                      const PromptPageLseTile& feedback,
+                                                      const PromptPageLseRows& page_rows,
+                                                      int q_head, int q_heads, float scale) {
     constexpr int Br            = kCausalPromptBr;
     constexpr int Bc            = kCausalPromptBc;
     constexpr int QKNt          = kCausalPromptQKNt;
@@ -362,6 +366,8 @@ __device__ __forceinline__ void causal_prompt_softmax(float (&score)[kCausalProm
 
     l0 = __fmaf_rn(l0, alpha0, bl0);
     l1 = __fmaf_rn(l1, alpha1, bl1);
+    page_rows.store(feedback, k0 / Bc, q_head, q_heads,
+                    nm0 * scale, nm1 * scale, bl0, bl1, lane);
     m0 = nm0;
     m1 = nm1;
 #pragma unroll
@@ -377,12 +383,12 @@ __device__ __forceinline__ void causal_prompt_softmax(float (&score)[kCausalProm
 // software-pipelined: the transposed ldmatrix for the next V fragment is issued while the current
 // MMA runs. Each x4.trans load covers 2 output n-tiles (16 dims); the next load is pipelined
 // against the current pair of MMAs.
-template <class Mma>
+template <int ContractionSteps = kCausalPromptPVKs, class Mma>
 __device__ __forceinline__ void causal_prompt_pv(float (&acc)[kCausalPromptPVNt][4],
                                                  const unsigned (&p_frag)[kCausalPromptPVKs][4],
                                                  const CausalPromptWarpTiles& tiles, Mma&& mma) {
     constexpr int PVHalf  = kCausalPromptPVNt / 2;      // 16 n-tile pairs
-    constexpr int PVLoads = kCausalPromptPVKs * PVHalf; // 64 x4.trans loads
+    constexpr int PVLoads = ContractionSteps * PVHalf; // 64 x4.trans loads
     // Swizzled V x4.trans addresses via precomputed per-lane base + immediates.
     unsigned vf[2][4];
     ldmatrix_x4_t(vf[0][0], vf[0][1], vf[0][2], vf[0][3],
@@ -456,7 +462,8 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                                              Plane cache_v, Metadata metadata,
                                              const std::int32_t* __restrict__ positions,
                                              float scale, __nv_bfloat16* __restrict__ out,
-                                             std::int32_t width) {
+                                             std::int32_t width,
+                                             const __grid_constant__ PromptPageLseTile feedback) {
     if constexpr (!shape_set_in_image(false)) { return; } // not this image's set
     constexpr int D       = kCausalPromptHeadDim; // 256
     constexpr int Br      = kCausalPromptBr;      // 64 query rows
@@ -492,6 +499,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
     const int base_pos              = positions[0];
     const std::int32_t* block_table = metadata.block_table();
     const int warp_row0             = warp * 16; // this warp owns rows [warp_row0, warp_row0+16)
+    const PromptPageLseRows page_rows(feedback, q0 + warp_row0 + (lane >> 2));
     const CausalPromptWarpTiles tiles =
         causal_prompt_warp_tiles(smem_addr(q_s), smem_addr(k_s), smem_addr(v_s), warp_row0, lane);
     const auto bf16_mma = [](float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
@@ -569,7 +577,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
             causal_prompt_qk(score, packed_tiles, bf16_mma);
             unsigned p_frag[kCausalPromptPVKs][4];
             causal_prompt_softmax(score, p_frag, acc, m0, m1, l0, l1, q0, k0, tokens, base_pos,
-                                  scale_l2, warp_row0, lane);
+                                  scale_l2, warp_row0, lane, feedback, page_rows, q_head, q_heads, scale);
 
             ninfer::ops::cp_wait<0>(); // raw V(kb) landed
             __syncthreads();           // and the QK product is done with k_s
@@ -614,7 +622,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
             causal_prompt_qk(score, tiles, bf16_mma);
             unsigned p_frag[kCausalPromptPVKs][4];
             causal_prompt_softmax(score, p_frag, acc, m0, m1, l0, l1, q0, k0, tokens, base_pos,
-                                  scale_l2, warp_row0, lane);
+                                  scale_l2, warp_row0, lane, feedback, page_rows, q_head, q_heads, scale);
 
             ninfer::ops::cp_wait<0>(); // V(kb) landed; QK done reading k_s
             __syncthreads();

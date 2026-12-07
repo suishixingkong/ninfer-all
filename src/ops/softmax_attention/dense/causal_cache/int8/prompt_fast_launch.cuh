@@ -52,7 +52,7 @@ void launch_prompt_i8_fast(const PromptLaunch& launch) {
                     static_cast<const __half*>(launch.cache_k_scale),
                     static_cast<const __half*>(launch.cache_v_scale), metadata, launch.positions,
                     launch.scale, static_cast<__nv_bfloat16*>(launch.out), launch.tokens,
-                    launch.split_rows, launch.split_stats);
+                    launch.split_rows, launch.split_stats, launch.page_lse);
             };
             if (launch.splits == 1) {
                 if constexpr (kWide) {

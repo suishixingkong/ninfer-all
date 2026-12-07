@@ -26,6 +26,9 @@
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 #include "ops/linear/common/route_table.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/gguf/gguf_mxfp8.h"
+#include "ops/linear/gguf/gguf_prefill_route.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_add/q4/q4_linear_add_dispatch.h"
@@ -139,13 +142,17 @@ SyntheticWeight row_split_weight(QType qtype, std::int32_t n, std::int32_t k) {
     case QType::T2_G128_FP16:
         group = 128;
         break;
+    case QType::PTQ1_G128_FP16:
+        group = 128;
+        high_bytes = 2;
+        break;
     default:
         throw std::invalid_argument("calibration: unsupported synthetic weight format");
     }
     const auto align    = [](std::uint64_t value) { return (value + 255) / 256 * 256; };
     const std::uint64_t groups =
         static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(k / group);
-    const std::uint64_t low_bytes    = groups * 32;
+    const std::uint64_t low_bytes    = groups * (qtype == QType::PTQ1_G128_FP16 ? 24 : 32);
     const std::uint64_t high_total   = groups * static_cast<std::uint64_t>(high_bytes);
     const std::uint64_t high_offset  = align(low_bytes);
     const std::uint64_t scale_offset = high_offset + align(high_total);
@@ -301,9 +308,15 @@ struct Family {
     std::function<std::pair<const void*, std::size_t>(std::int32_t)> output;
     // Restores any state a run accumulates into (a residual) before a checked run.
     std::function<void()> reset;
+    DType output_dtype = DType::BF16;
 };
 
-std::vector<float> bf16_host(std::pair<const void*, std::size_t> output) {
+std::vector<float> output_host(std::pair<const void*, std::size_t> output, DType dtype) {
+    if (dtype == DType::FP32) {
+        std::vector<float> values(output.second);
+        CUDA_CHECK(cudaMemcpy(values.data(), output.first, values.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        return values;
+    }
     std::vector<std::uint16_t> raw(output.second);
     CUDA_CHECK(
         ninfer::copy_and_wait(raw.data(), output.first, raw.size() * 2, cudaMemcpyDeviceToHost));
@@ -349,7 +362,7 @@ std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
             if (family.reset) { family.reset(); }
             family.run(width, nullptr);
             CUDA_CHECK(ninfer::wait_for_device());
-            reference = bf16_host(family.output(width));
+            reference = output_host(family.output(width), family.output_dtype);
         }
         double best_us = compiled;
         std::string best;
@@ -365,7 +378,7 @@ std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
                     cudaGetLastError();
                     continue;
                 }
-                const double difference = relative_difference(reference, bf16_host(family.output(width)));
+                const double difference = relative_difference(reference, output_host(family.output(width), family.output_dtype));
                 if (!(difference <= 0.05)) {
                     char line[256];
                     std::snprintf(line, sizeof(line), "%s w=%d %s rejected: output differs by %.3g",
@@ -442,8 +455,10 @@ std::vector<std::int32_t> decode_widths() {
 }
 
 SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
-                                   std::uint32_t seed = 0) {
+                                   std::uint32_t seed = 0, bool prefill = false) {
     const GgufBlockShape block = gguf_block_shape(qtype);
+    const bool fp8_format = std::any_of(ops::gguf::mxfp8::kPrefillFormats.begin(),
+        ops::gguf::mxfp8::kPrefillFormats.end(), [=](const auto& f) { return f.qtype == qtype; });
     const bool known = qtype == QType::GGUF_Q4_K || qtype == QType::GGUF_Q6_K ||
                        qtype == QType::GGUF_Q5_K || qtype == QType::GGUF_Q4_0 ||
                        qtype == QType::GGUF_Q5_0 || qtype == QType::GGUF_Q8_0 ||
@@ -455,7 +470,7 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
                        qtype == QType::GGUF_IQ3_XXS || qtype == QType::GGUF_IQ3_S ||
                        qtype == QType::GGUF_IQ1_S || qtype == QType::GGUF_MXFP4 ||
                        qtype == QType::GGUF_PTQ1_0;
-    if (!known || block.elements == 0 || k % block.elements != 0) {
+    if ((prefill ? !fp8_format : !known) || block.elements == 0 || k % block.elements != 0) {
         throw std::invalid_argument("calibration: unsupported GGUF vector weight format");
     }
     const std::uint64_t blocks = static_cast<std::uint64_t>(n) * (k / block.elements);
@@ -468,7 +483,7 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
     }
     for (std::uint64_t index = 0; index < blocks; ++index) {
         const std::size_t base = static_cast<std::size_t>(index) * block.bytes;
-        const std::uint16_t d = 0x3c00;
+        const std::uint16_t d = prefill ? 0x2266 : 0x3c00;
         if (qtype == QType::GGUF_IQ1_M) {
             // IQ1_M spreads its FP16 scale over the top nibbles of its four scale words (bytes 48
             // to 55): nibble i of d tops word i.
@@ -496,11 +511,11 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
                                                              : 0;
         std::memcpy(host.data() + base + at, &d, sizeof(d));
         if (qtype == QType::GGUF_Q2_K) {
-            const std::uint16_t dmin = 0x3800;
+            const std::uint16_t dmin = prefill ? d : 0x3800;
             std::memcpy(host.data() + base + 82, &dmin, sizeof(dmin));
         }
         if (qtype == QType::GGUF_Q4_K || qtype == QType::GGUF_Q5_K) {
-            const std::uint16_t dmin = 0x3800;
+            const std::uint16_t dmin = prefill ? d : 0x3800;
             std::memcpy(host.data() + base + 2, &dmin, sizeof(dmin));
         }
     }
@@ -523,6 +538,54 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
     weight.layout           = QuantLayout::GgufBlocks;
     weight.scale_dtype      = DType::FP16;
     return result;
+}
+
+void calibrate_gguf_mxfp8(ops::DeviceRouteProfile& profile, Timer& timer,
+                          const CalibrationOptions& options) {
+    namespace mx = ops::gguf::mxfp8;
+    if (!mx::enabled() || !mx::supported(ops::gguf::GgmlType::IQ3_S, 256)) { return; }
+    // Initially measure one width. A 256-only entry must not extrapolate a
+    // winner through the wave-fill discontinuities at 384, 512, ... .
+    constexpr int tokens = 256;
+    for (const auto& format : mx::kPrefillFormats) for (const auto shape : mx::kPrefillShapes) {
+        bool selected = options.only.empty();
+        for (const auto epilogue : mx::kPrefillEpilogues) {
+            const auto key = mx::prefill_route_key(format.type, shape.n, shape.k, epilogue);
+            selected |= key.starts_with(options.only);
+        }
+        if (!selected) { continue; }
+        auto weight = gguf_vector_weight(format.qtype, shape.n, shape.k, 5526, true);
+        auto input = bf16_buffer(std::size_t(shape.k)*tokens);
+        DeviceBuffer output(std::size_t(shape.n)*tokens*sizeof(float));
+        DeviceBuffer gate(std::size_t(shape.n)*tokens*sizeof(float));
+        fill_f32_kernel<<<fill_grid(std::size_t(shape.n)*tokens),256>>>(
+            static_cast<float*>(gate.p), std::size_t(shape.n)*tokens, 0.5f);
+        CUDA_CHECK(cudaGetLastError());
+        const ops::detail::GgufShape ws_shape{format.qtype,shape.n,shape.k};
+        WorkspaceArena workspace(ops::detail::gguf_project_workspace_bytes({&ws_shape,1},tokens,tokens));
+        const Tensor x(input.p,DType::BF16,{shape.k,tokens});
+        for (const auto epilogue : mx::kPrefillEpilogues) {
+            const auto key = mx::prefill_route_key(format.type,shape.n,shape.k,epilogue);
+            if (!options.only.empty() && !key.starts_with(options.only)) { continue; }
+            const bool f32 = epilogue == mx::PrefillEpilogue::F32;
+            Tensor y(output.p,f32?DType::FP32:DType::BF16,{shape.n,tokens});
+            ops::detail::GgufProduct product{&weight.weight,&y};
+            if (f32) { product.f32=static_cast<float*>(output.p);product.f32_rows=shape.n; }
+            if (epilogue == mx::PrefillEpilogue::Add) {
+                product.epilogue=ops::detail::GgufEpilogue::Accumulate;
+            } else if (epilogue == mx::PrefillEpilogue::Silu) {
+                product.epilogue=ops::detail::GgufEpilogue::GateProduct;
+                product.gate=static_cast<const float*>(gate.p);
+            }
+            const Family family{key,{tokens},
+                [&](int, cudaStream_t stream) {
+                    ops::detail::gguf_project(x,{&product,1},workspace,stream);
+                },
+                [&](int) { return std::pair<const void*,std::size_t>{output.p,std::size_t(shape.n)*tokens}; },
+                [&] { output.fill(0); }, f32?DType::FP32:DType::BF16};
+            profile.routes[key]=sweep(family,timer,options);
+        }
+    }
 }
 
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
@@ -1302,6 +1365,40 @@ void calibrate_ternary(ops::DeviceRouteProfile& profile, Timer& timer,
         auto bands = sweep(family, timer, options);
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
+            ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+        }
+    }
+}
+
+// PTQ1's compact planes and 128-row kernel have their own measurements. A T2
+// profile cannot steer this family, even when both artifacts describe Bonsai.
+void calibrate_ptq1(ops::DeviceRouteProfile& profile, Timer& timer,
+                    const CalibrationOptions& options) {
+    constexpr std::int32_t max_tokens = 512;
+    for (const auto [n, k] : {std::pair{4096, 5120}, std::pair{12288, 5120},
+                             std::pair{7168, 5120}, std::pair{5120, 6144},
+                             std::pair{34816, 5120}, std::pair{5120, 17408},
+                             std::pair{248320, 5120}}) {
+        const std::string key = "ptq1_i8_tile/" + std::to_string(n) + "x" + std::to_string(k);
+        if (!options.only.empty() && key.rfind(options.only, 0) != 0) { continue; }
+        auto weight = row_split_weight(QType::PTQ1_G128_FP16, n, k);
+        auto input = bf16_buffer(static_cast<std::size_t>(k) * max_tokens);
+        auto output = bf16_buffer(static_cast<std::size_t>(n) * max_tokens);
+        WorkspaceArena workspace(ops::detail::t2_a8_workspace_bytes(
+            n, k, ops::LinearPolicy::AllowA8Int, max_tokens, true));
+        const Family family{key, {33, 64, 65, 128, 256, 512},
+            [&](std::int32_t cols, cudaStream_t stream) {
+                auto scope = workspace.scope();
+                Tensor x(input.p, DType::BF16, {k, cols});
+                Tensor y(output.p, DType::BF16, {n, cols});
+                ops::detail::t2_a8_linear(x, weight.weight, y, workspace, stream);
+            },
+            [&](std::int32_t cols) {
+                return std::pair<const void*, std::size_t>{output.p, static_cast<std::size_t>(n) * cols};
+            }, {}};
+        auto bands = sweep(family, timer, options);
+        if (!bands.empty()) {
+            profile.routes[key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
         }
     }
@@ -2223,6 +2320,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     const bool attention   = projections && options.attention && !gguf_only;
     if (projections && options.ternary && !gguf_only) {
         calibrate_ternary(profile, timer, options);
+        calibrate_ptq1(profile, timer, options);
     }
     if (options.groupwise) {
         if (projections && !gguf_only) {
@@ -2231,6 +2329,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_q8_ksplit(profile, timer, options);
         }
         calibrate_gguf_vector(profile, timer, options);
+        calibrate_gguf_mxfp8(profile, timer, options);
         calibrate_gguf_moe_vector(profile, timer, options);
         calibrate_gguf_moe_up(profile, timer, options);
         for (const MoeColumnsFormat& format : kMoeColumnsFormats) {

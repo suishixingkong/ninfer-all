@@ -122,7 +122,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         if (workspace == nullptr) {
             throw std::invalid_argument("linear: a GGUF weight needs the workspace overload");
         }
-        detail::gguf_linear(x, w, out, *workspace, stream, vector_input);
+        detail::gguf_linear(x, w, out, *workspace, stream, vector_input, policy);
         return;
     }
     switch (w.qtype) {

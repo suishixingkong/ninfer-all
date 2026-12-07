@@ -1,6 +1,7 @@
 #pragma once
 #include "models/qwen3_5/program/program.h"
 #include "ninfer/ops/attention_geometry.h"
+#include <span>
 
 namespace ninfer::models::qwen3_5::detail {
 
@@ -29,6 +30,18 @@ mtp_graph_profiles(std::uint32_t capacity, std::uint32_t draft_window,
                    ops::AttentionHeadGeometry attention, KvCacheStorage storage) {
     return mtp_graph_profiles(capacity, draft_window, draft_window, attention, storage);
 }
+
+// Layerwise Main and auxiliary native stores have distinct physical extents.
+// Legacy equal-capacity planning above keeps its original route contract.
+struct MtpGraphCapacities {std::uint32_t main=0,own=0;};
+std::vector<ops::AttentionHeadGeometry>
+layerwise_graph_target_geometries(const execution::Parameters&);
+std::vector<GraphExecutionProfile> layerwise_ordinary_graph_profiles(std::uint32_t capacity,
+    std::uint32_t batch_size,std::span<const ops::AttentionHeadGeometry> targets,KvCacheStorage storage);
+std::vector<GraphExecutionProfile> layerwise_mtp_graph_profiles(MtpGraphCapacities,
+    std::uint32_t verify_window,std::uint32_t draft_window,
+    std::span<const ops::AttentionHeadGeometry> targets,ops::AttentionHeadGeometry own,
+    KvCacheStorage storage,std::uint32_t batch_size=1);
 
 // The narrowest width adaptive MTP captures: the controller never selects fewer than three while
 // three drafts are ready, and a round with fewer ready drafts verifies them at this width.

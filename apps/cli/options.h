@@ -3,6 +3,7 @@
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/layerwise_request.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/request.h"
 #include "product/logging/logging.h"
@@ -59,9 +60,12 @@ struct Options {
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv     = LoopKvCache::PerPass; // Inkling 2: --loop-kv
     LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
+    KvmemOptions kvmem;
+    std::optional<KvmemRequestPolicy> layerwise_request;
     SpeculativeOptions speculative;
     bool enable_vision  = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
+    std::uint32_t cpu_vision_idle_seconds = 300; // 0: retain lazily loaded Qwen CPU Vision weights
     std::uint32_t vision_max_merged_tokens = 16384;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
@@ -77,6 +81,10 @@ struct Options {
     float rope_scaling_factor                   = 1.0F;
     std::uint32_t rope_scaling_original_context = 0;
     bool wddm_evictable_budget = false;
+    CudaMemoryPolicy cuda_memory_policy = CudaMemoryPolicy::DriverDefault;
+    std::size_t cuda_vram_reserve_bytes = 64ULL << 20;
+    std::size_t cuda_memory_probe_step_bytes = 128ULL << 20;
+    bool use_alt_prefix_caching = false;
     bool mlp_a8_decode  = false;
     bool prefill_a8     = true;
     bool nvfp4_w4a8_int = false;

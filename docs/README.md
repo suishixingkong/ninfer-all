@@ -19,6 +19,8 @@ spelling and defaults.
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [GGUF block formats](gguf.md) | GGUF releases with a ggml type per tensor: the twenty block formats, their products, serving and measurements |
 | [Looped Qwen3.8](looped-qwen.md) | Jason Titus's loop adapters over Qwen3.8-27B, Ternary Bonsai 2 and 2.5, Qwen3.8-Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1-Flash: their mathematics, converting, the published adapter overlays, `--loop-adapter`, `--loop-passes` and LoopCD, several GPUs, drafting and measurements |
+| [Experimental GGUF MXFP8 prefill](gguf-mxfp8-prefill.md) | opt-in Blackwell block-scaled prefill, numerical tradeoffs, width limits and qualification |
+| [Experimental GGUF NVFP4 prefill](gguf-nvfp4-prefill.md) | A4-permitted GGUF prefill, immutable scale-choice caches, precision scopes and qualification |
 | [Qwen3.8-Flash-Next](qwen3-8-flash-next.md) | converting the GSQ-RCO GGUF releases and their n-gram table; experts on one or several GPUs, in host memory or on disk; measurements |
 | [Native Flash-Next with DFlash2](flash-next-native-dflash2.md) | GGUF text and NVIDIA FP8 PLE sources, explicit operand-preservation choices, Q8PLE and DFlash2 attachment |
 | [Edge0](edge0.md) | Edge0-145B and Edge0-120B, latent-MoE models on the Flash-Next skeleton: converting the release folders, placements, tensor parallelism by groups, what differs from Flash-Next |

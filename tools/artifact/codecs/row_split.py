@@ -581,7 +581,6 @@ def dequantize_row_split(
         exponents = planes.scale.view(torch.uint8).reshape(geometry.n, -1, 1).to(torch.int32)
         physical = torch.ldexp(codes.float(), exponents - 127).reshape(geometry.n, geometry.k_pad)
         return physical[:, : geometry.k].to(dtype)
-    if dtype == torch.bfloat16:
     if dtype == torch.bfloat16 and spec.name not in ("ptq1_g128_fp16", "t5_g128_fp16"):
         byte_indices, shifts = _high_indices(
             target.type, target.index, spec.bits, spec.group_size

@@ -244,7 +244,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     if (is_gguf(w.qtype)) {
-        detail::gguf_linear_add(x, w, residual_out, ws, stream, vector_input);
+        detail::gguf_linear_add(x, w, residual_out, ws, stream, vector_input, policy);
         return;
     }
 

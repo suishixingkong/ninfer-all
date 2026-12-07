@@ -23,6 +23,14 @@ int main() {
     ServeOptions options;
     options.max_request_bytes = 1234;
 
+    const ninfer::serve::ApiError exhausted = ninfer::serve::request_error_to_api_error(
+        ninfer::RequestError(ninfer::RequestErrorKind::Overloaded,
+                             "KVMem required execution payload exceeds the retained budget"));
+    failures += check(exhausted.status == 429 && exhausted.code == "server_overloaded" &&
+                          exhausted.type == "rate_limit_error" && exhausted.param.empty() &&
+                          exhausted.message == "KVMem required execution payload exceeds the retained budget",
+                      "owned execution capacity failure lost its resource classification");
+
     const ninfer::serve::ApiError media_budget = ninfer::serve::request_error_to_api_error(
         ninfer::RequestError(ninfer::RequestErrorKind::MediaBudgetExceeded,
                              "the prompt's prepared media reach 2100 MiB, past the media "

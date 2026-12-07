@@ -174,6 +174,15 @@ void ServeMetrics::record_done(const GenerationOutcome& outcome) {
     bad_words_rewinds_total_ += outcome.bad_words.rewinds;
     bad_words_dropped_tokens_total_ += outcome.bad_words.dropped_tokens;
     bad_words_rewind_seconds_total_ += outcome.bad_words.rewind_seconds;
+    if (metrics.speculative_backend != SpeculativeBackend::None) {
+        kvmem::SpeculativeStatistics stats;
+        stats.requests = 1; stats.rounds = metrics.speculative_rounds;
+        stats.drafted_tokens = metrics.speculative_draft_tokens;
+        stats.accepted_tokens = metrics.speculative_accepted_tokens;
+        stats.generated_tokens = outcome.tokens.size();
+        stats.fallback_steps = metrics.speculative_fallback_steps;
+        speculative_statistics_.add(stats);
+    }
 }
 
 void ServeMetrics::record_failure() {

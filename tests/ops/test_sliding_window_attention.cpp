@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/device_buffer.h"
+#include "core/device.h"
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/oracle.h"
 
@@ -70,13 +71,14 @@ void sliding_window_attention_oracle(int window, ops::SlidingWindowMask mask,
                                      const std::vector<float>& context_k,
                                      const std::vector<float>& context_v,
                                      const std::vector<int>& positions, int context_length,
-                                     int valid_columns, std::vector<double>& out) {
+                                     int valid_columns, std::vector<double>& out,
+                                     int floor = 0) {
     const int tokens = static_cast<int>(positions.size());
     out.assign(static_cast<std::size_t>(kD) * g_query_heads * tokens, 0.0);
 
     for (int token = 0; token < valid_columns; ++token) {
         const int query_position = positions[static_cast<std::size_t>(token)];
-        const int context_begin  = std::max(0, query_position - (window - 1));
+        const int context_begin  = std::max(floor, query_position - (window - 1));
         const int context_keys   = std::max(0, context_length - context_begin);
         const int query_keys =
             mask == ops::SlidingWindowMask::Causal ? token + 1 : valid_columns;
@@ -127,7 +129,8 @@ struct Profile {
 };
 
 int run_case(Profile p, int tokens, int context_length, InputProfile profile = InputProfile::Random,
-             int envelope_max = -1, int valid_columns = -1) {
+             int envelope_max = -1, int valid_columns = -1, int floor = -1,
+             bool graph_replay = false) {
     const int kWindow = p.window;
     if (envelope_max < 0) envelope_max = context_length;
     if (valid_columns < 0) valid_columns = tokens;
@@ -174,7 +177,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     }
     std::vector<double> reference;
     sliding_window_attention_oracle(kWindow, p.mask, q, query_k, query_v, context_k, context_v,
-                                    positions, context_length, valid_columns, reference);
+                                    positions, context_length, valid_columns, reference, std::max(floor, 0));
 
     const auto q_expected         = bf16_bits(q);
     const auto query_k_expected   = bf16_bits(query_k);
@@ -192,6 +195,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     DeviceBuffer d_positions = to_device_i32(positions);
     DeviceBuffer d_valid     = to_device(valid_expected);
     DeviceBuffer d_lane      = to_device(lane_expected);
+    DeviceBuffer d_floor     = to_device_i32({std::max(floor, 0)});
     GuardedDeviceBuffer d_out(q_count * sizeof(std::uint16_t));
     d_out.fill(0x7f);
 
@@ -202,6 +206,8 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     Tensor valid_tensor(d_valid.p, DType::I32, {1});
     Tensor lane_tensor(d_lane.p, DType::I32, {1});
     Tensor out_tensor(d_out.data(), DType::BF16, {kD, g_query_heads, tokens, 1});
+    Tensor floor_tensor = floor >= 0 ? Tensor(d_floor.p, DType::I32, {1}) : Tensor{};
+    Tensor out_tensor(d_out.data(), DType::BF16, {kD, kQHeads, tokens, 1});
     CyclicKVCacheLayerView context = make_context_view(kWindow, d_context_k, d_context_v);
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
         0, static_cast<std::uint32_t>(envelope_max)};
@@ -212,6 +218,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
                                   valid_tensor, lane_tensor, geometry(), kWindow, p.mask, kScale,
+                                  valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow, p.mask, kScale,
                                   context, envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
 
@@ -224,6 +231,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
         label += " envelope=[0," + std::to_string(envelope_max) + "]";
     }
     if (profile == InputProfile::WindowBoundary) label += " window-boundary";
+    if (floor >= 0) label += " floor=" + std::to_string(floor);
 
     int failures =
         valid_columns == 0
@@ -232,6 +240,32 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
             : verify_reduction(label.c_str(), from_device_bf16(d_out.data(), q_count), reference,
                                kSlidingWindowBf16Criterion);
     failures += d_out.verify_guards((label + " output guards").c_str());
+    if (graph_replay) {
+        cudaStream_t stream{};
+        cudaGraph_t graph{};
+        cudaGraphExec_t executable{};
+        CUDA_CHECK(cudaStreamCreate(&stream));
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
+                                      valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow,
+                                      p.mask, kScale, context, envelope, workspace, out_tensor, stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        // Reuse one captured envelope after a reselection changes the device-side floor.
+        for (int replay_floor : {context_length - 3, context_length, context_length + 1}) {
+            CUDA_CHECK(cudaMemcpy(d_floor.p, &replay_floor, sizeof(replay_floor), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaGraphLaunch(executable, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            sliding_window_attention_oracle(kWindow, p.mask, q, query_k, query_v, context_k,
+                                            context_v, positions, context_length, valid_columns,
+                                            reference, replay_floor);
+            failures += verify_reduction((label + " graph floor=" + std::to_string(replay_floor)).c_str(),
+                from_device_bf16(d_out.data(), q_count), reference, kSlidingWindowBf16Criterion);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(executable));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(stream));
+    }
     failures += verify_exact((label + " q unchanged").c_str(),
                              from_device<std::uint16_t>(d_q, q_count), q_expected);
     failures +=
@@ -259,7 +293,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     return failures;
 }
 
-int run_batch_case(Profile p) {
+int run_batch_case(Profile p, bool with_floors = false) {
     const int kWindow                    = p.window;
     constexpr int tokens                 = 2;
     constexpr int batch                  = 2;
@@ -287,6 +321,7 @@ int run_batch_case(Profile p) {
     const std::vector<int> positions{kWindow, kWindow + 1, 65, 65};
     const std::vector<std::int32_t> valid{2, 1};
     const std::vector<std::int32_t> lanes{1, 0};
+    const std::vector<std::int32_t> floors{4093, 65};
 
     DeviceBuffer d_q         = to_device(bf16_bits(q));
     DeviceBuffer d_query_k   = to_device(bf16_bits(query_k));
@@ -296,6 +331,7 @@ int run_batch_case(Profile p) {
     DeviceBuffer d_positions = to_device_i32(positions);
     DeviceBuffer d_valid     = to_device(valid);
     DeviceBuffer d_lanes     = to_device(lanes);
+    DeviceBuffer d_floors    = to_device(floors);
     GuardedDeviceBuffer d_out(row_q_count * batch * sizeof(std::uint16_t));
     d_out.fill(0x7f);
 
@@ -306,6 +342,8 @@ int run_batch_case(Profile p) {
     Tensor valid_tensor(d_valid.p, DType::I32, {batch});
     Tensor lanes_tensor(d_lanes.p, DType::I32, {batch});
     Tensor out_tensor(d_out.data(), DType::BF16, {kD, g_query_heads, tokens, batch});
+    Tensor floors_tensor = with_floors ? Tensor(d_floors.p, DType::I32, {batch}) : Tensor{};
+    Tensor out_tensor(d_out.data(), DType::BF16, {kD, kQHeads, tokens, batch});
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
         0, static_cast<std::uint32_t>(kWindow)};
     DeviceArena workspace(
@@ -337,13 +375,14 @@ int run_batch_case(Profile p) {
         sliding_window_attention_oracle(kWindow, p.mask, row_q, row_query_k, row_query_v,
                                         row_context_k, row_context_v, row_positions,
                                         row_positions.front(), valid[static_cast<std::size_t>(b)],
-                                        row_expected);
+                                        row_expected, with_floors ? floors[static_cast<std::size_t>(b)] : 0);
         std::copy(row_expected.begin(), row_expected.end(),
                   expected.begin() + static_cast<std::ptrdiff_t>(b * row_q_count));
     }
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
                                   valid_tensor, lanes_tensor, geometry(), kWindow, p.mask, kScale,
+                                  valid_tensor, lanes_tensor, floors_tensor, kGeometry, kWindow, p.mask, kScale,
                                   context, envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
 
@@ -434,6 +473,14 @@ int main() {
         std::cerr << "sliding_window_attention accepted T=9 at 16x2 heads\n";
         ++failures;
     } catch (const std::invalid_argument&) {}
+    failures += run_batch_case(dflash, true);
+    for (int window : {4096, 2048}) {
+        const Profile captured{window, ops::SlidingWindowMask::Symmetric};
+        failures += run_case(captured, 4, 65, InputProfile::Random, 96, 4, 63, true);
+        failures += run_case(captured, 4, 8194, InputProfile::Random, 262144, 4, 8178, true);
+        failures += run_case(captured, 16, 8194, InputProfile::Random, 262144, 16, 8194);
+        failures += run_case(captured, 8, 8194, InputProfile::Random, 262144, 0, 8194);
+    }
     } catch (const std::exception& error) {
         std::cerr << "sliding_window_attention threw: " << error.what() << (char)10;
         return 1;

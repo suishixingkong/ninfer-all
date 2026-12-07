@@ -1,5 +1,6 @@
 #pragma once
 
+#include "serve/agent_adapter.h"
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
@@ -26,6 +27,8 @@ inline constexpr std::size_t kDefaultResponseStoreRecords = 1024;
 inline constexpr std::size_t kDefaultResponseStoreBytes   = 256ULL << 20;
 
 struct ServeOptions {
+    // Set only when a valid requested copy width was reduced for concurrent execution.
+    std::optional<std::uint32_t> requested_ngram_draft_tokens;
     bool help_requested = false;
     bool version_requested = false;
     // `<VERSION>+<build id>` of this binary, set by ninfer-serve from its build stamp (not a flag):
@@ -55,6 +58,7 @@ struct ServeOptions {
     std::uint32_t request_log_keep     = 4;
     std::uint32_t max_context          = 8192;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
+    KvmemOptions kvmem;
     std::optional<std::size_t> kv_headroom_mib;
     KvHostTier kv_host_tier;           // --kv-host-mib
     std::uint32_t max_concurrency      = 1;
@@ -126,6 +130,7 @@ struct ServeOptions {
     std::string catalog_cache_flag;
     bool enable_vision      = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
+    std::uint32_t cpu_vision_idle_seconds = 300; // 0: retain lazily loaded Qwen CPU Vision weights
     std::uint32_t vision_max_merged_tokens = 16384;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
@@ -141,6 +146,9 @@ struct ServeOptions {
     float rope_scaling_factor                   = 1.0F;
     std::uint32_t rope_scaling_original_context = 0;
     bool wddm_evictable_budget = false;
+    CudaMemoryPolicy cuda_memory_policy = CudaMemoryPolicy::DriverDefault;
+    std::size_t cuda_vram_reserve_bytes = 64ULL << 20;
+    std::size_t cuda_memory_probe_step_bytes = 128ULL << 20;
     // --model-suspend and its options: the residency API (suspend, resume) over fixed-address
     // device memory.
     ModelSuspendOptions suspend;
@@ -231,6 +239,11 @@ struct ServeOptions {
     // ui_settings, which llama.cpp's WebUI applies as its defaults. Empty without the option.
     std::string ui_settings;
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
+    // --default-tool-constraints basic|auto: the constraint for requests that omit the
+    // tool_constraints field. Only tool-carrying requests are upgraded; an explicit request
+    // field still wins. Nullopt keeps the native automatic default.
+    std::optional<ToolConstraintMode> default_tool_constraints;
+    kvmem::AgentAdapterMode agent_adapter = kvmem::AgentAdapterMode::Automatic;
     bool concurrent_prefill = false; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
     bool recover_invariant_failures = false;
@@ -276,8 +289,12 @@ struct ServeOptions {
                          .max_context               = static_cast<int>(options.max_context),
                          .assistant_prefill         = options.assistant_prefill,
                          .lenient_assistant_history = options.lenient_assistant_history,
-                         .lenient_image_detail      = options.lenient_image_detail};
+                         .lenient_image_detail      = options.lenient_image_detail,
+                         .default_tool_constraints  = options.default_tool_constraints};
 }
+
+// Pure conversion; requires no Engine or service runtime.
+[[nodiscard]] ninfer::EngineOptions make_engine_options(const ServeOptions& options);
 
 // argv, with its --config files (product::read_command_line).
 ServeOptions parse_serve_options(int argc, char** argv);

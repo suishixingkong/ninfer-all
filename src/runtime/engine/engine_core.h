@@ -3,6 +3,7 @@
 // Small fixed-capacity request execution for every backend.
 
 #include "core/device.h"
+#include "core/resident_memory.h"
 #include "core/device_snapshot.h"
 #include "core/device_wait.h"
 #include "core/nvtx.h"
@@ -23,7 +24,9 @@
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
+#include "runtime/engine/storage_failure.h"
 #include "text/structured_output.h"
+#include "kvmem/memory_contract.hpp"
 
 #include <algorithm>
 #include <array>
@@ -104,6 +107,7 @@ public:
                ContextMachineCostModel context_cost)
         : instance_(instance), device_(device), max_context_(options.max_context),
           structured_output_(options.structured_output), max_concurrency_(options.max_concurrency),
+          kvmem_enabled_(options.kvmem.selected_tokens != 0),
           thorough_admission_search_(options.context_cache.thorough_admission_search),
           branch_anchors_(options.context_cache.enabled && options.context_cache.branch_anchors),
           endpoint_anchors_(options.context_cache.enabled && options.context_cache.endpoint_anchors),
@@ -384,13 +388,14 @@ public:
                     instance_.frontend.thinking_control_token_count());
                 auto output = instance_.frontend.make_output_session(
                     member.prompt, options.stop, options.output, options.execution.thinking,
-                    options.execution.structured_output, options.execution.bad_words);
-                // Strict tool arguments bring a grammar without a structured final format.
-                if (output.grammar_state() && !structured_output_) {
+                    options.execution.structured_output, options.execution.bad_words,
+                    options.tool_choice);
+                if (!options.execution.bad_words.empty() && !structured_output_) {
                     throw std::invalid_argument(
-                        "strict tool arguments require an Engine started with structured_output");
+                        "bad_words require an Engine started with structured_output");
                 }
                 options.execution.grammar = output.grammar_state();
+                options.execution.suppressed_tool_open = output.suppressed_tool_open();
                 // Banned words go back to where a word began by queueing the request again
                 // (requeue_request), from a copy of its prompt, and a park queues it again where
                 // it stands (park_for_device_kv). A branched read keeps every completing token
@@ -936,6 +941,9 @@ private:
         if constexpr (requires { instance_.program->expert_residency_stats(); }) {
             snapshot.experts = instance_.program->expert_residency_stats();
         }
+        // Sample Program-owned host gauges at the existing execution boundary.
+        // HTTP pollers read only this published snapshot and never query CUDA.
+        if (kvmem_enabled_) snapshot.kvmem = instance_.program->memory_summary().kvmem;
         {
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
@@ -1328,6 +1336,7 @@ private:
             .reused_prompt_tokens    = begin.reused_prompt_tokens,
             .processed_prompt_tokens = begin.reused_prompt_tokens + request->computed_prompt_tokens,
             .elapsed_ns              = elapsed_ns(*request->admitted_at, Clock::now()),
+            .actual_reused_prompt_tokens = request->materialization_diagnostics.actual_reused_prompt_tokens,
         };
         {
             std::lock_guard lock(request->mutex);
@@ -1486,6 +1495,9 @@ private:
                     .count();
             generation_wall_seconds =
                 std::chrono::duration<double>(*request->last_token - *request->first_token).count();
+        } else if (request->observation.phase_timings && request->admitted_at) {
+            prompt_wall_seconds =
+                std::chrono::duration<double>(Clock::now() - *request->admitted_at).count();
         }
         release_planning_state(request);
         request->prompt      = {};
@@ -1507,6 +1519,7 @@ private:
         result.finish_reason           = reason;
         result.matched_stop_string     = request->output.matched_stop_string();
         result.timings.prepare_seconds = request->prepare_seconds;
+        result.computed_prompt_tokens = request->computed_prompt_tokens;
         const std::optional<BeginSummary>& begin =
             request->requeue && request->requeue->begin ? request->requeue->begin
                                                             : request->begin;
@@ -1606,7 +1619,10 @@ private:
         accumulate_measurements(words.speculative, std::move(request->speculative_stats));
         request->generation_timings = {};
         request->speculative_stats  = {};
-        if (words.requeues == 0) { words.begin = request->begin; }
+        if (words.requeues == 0) {
+            words.begin = request->admitted_begin;
+            words.first_computed_prompt_tokens = request->computed_prompt_tokens;
+        }
         ++words.requeues;
 
         ResolvedExecutionOptions& execution = request->options.execution;
@@ -1687,7 +1703,14 @@ private:
         if (instance_.program->has_context_transaction()) { return cancelled; }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] != nullptr) {
-                cancelled[lane] = slots_[lane]->cancelled.load(std::memory_order_acquire);
+                cancelled[lane] = slots_[lane]->storage_failure || slots_[lane]->cancelled.load(std::memory_order_acquire);
+                if constexpr (requires { instance_.program->cancel_memory_ready(*slots_[lane]->sequence); }) {
+                    if (cancelled[lane] && slots_[lane]->sequence &&
+                        !instance_.program->cancel_memory_ready(*slots_[lane]->sequence)) {
+                        slots_[lane]->storage_cancelling = true;
+                        cancelled[lane] = false;
+                    }
+                }
             }
         }
         return cancelled;
@@ -1802,6 +1825,13 @@ private:
             if (!request->sequence || !request->lane || request->lane->value != lane) {
                 throw std::logic_error("active cancellation has no sequence binding");
             }
+            if (request->storage_failure) {
+                (void)resources_.abort(*instance_.program, *request->lane, *request->sequence);
+                remove_completed_slot(lane);
+                publish_runtime_stats();
+                complete_error(request, request->storage_failure);
+                continue;
+            }
             (void)request->output.preview_terminal(FinishReason::Cancelled);
             auto aborted                = abort_active_lane(*request);
             request->generation_timings = aborted.timings;
@@ -1828,7 +1858,8 @@ private:
     // Structured output: a lane whose next grammar mask is still computing sits out the round
     // (the others run without it), and one whose mask failed ends with an explicit error.
     void admit_structured_lanes(RoundMembership& membership, HostPhaseMeasurement& boundary) {
-        if (!structured_output_ || membership.empty()) { return; }
+        // Tool constraints are available without the final-response-format option too.
+        if (membership.empty()) { return; }
         const bool transaction = instance_.program->has_context_transaction();
         std::size_t kept       = 0;
         for (std::size_t row = 0; row < membership.size; ++row) {
@@ -2387,6 +2418,17 @@ private:
         const std::shared_ptr<Request>& request, typename ModelContract::PrefillProgress&& progress,
         const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start, bool paced = false) {
         EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
+        if constexpr (requires { progress.waiting_for_storage; }) {
+            // A storage yield can follow accepted tokens inside a planned
+            // chunk. Account those tokens as a cut, not another whole quantum.
+            // A pure wait consumes neither compute nor admission projection.
+            if (progress.waiting_for_storage) {
+                if (progress.complete || progress.pending || progress.capture)
+                    throw std::logic_error("storage wait also published terminal/capture work");
+                if (!progress.processed_prompt_tokens) return;
+                paced=true;
+            }
+        }
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
@@ -2399,6 +2441,12 @@ private:
             throw std::logic_error("prefill progress has no committed admission summary");
         }
         const BeginSummary& begin = *request->admitted_begin;
+        if constexpr (requires { progress.actual_reused_prompt_tokens; }) {
+            if (progress.actual_reused_prompt_tokens) {
+                request->materialization_diagnostics.actual_reused_prompt_tokens = progress.actual_reused_prompt_tokens;
+                request->materialization_diagnostics.planned_reused_prompt_tokens = begin.reused_prompt_tokens;
+            }
+        }
         if (begin.reused_prompt_tokens > begin.prompt_tokens) {
             throw std::logic_error("admitted prefix exceeds its prompt");
         }
@@ -2528,12 +2576,23 @@ private:
         return scheduler_.select_runnable_prefill_lane(
             max_concurrency_, [&](std::uint32_t lane) -> std::optional<std::uint32_t> {
                 const auto& request = slots_[lane];
-                if (request == nullptr || !request->is_prefilling() || request->capture_pending ||
+                if (request == nullptr || request->storage_failure || request->storage_cancelling ||
+                    !request->is_prefilling() || request->capture_pending ||
                     (request->sequence && instance_.program->vision_pending(*request->sequence))) {
                     return std::nullopt;
                 }
+                if constexpr (requires { instance_.program->memory_pending(*request->sequence); }) {
+                    if (request->sequence && instance_.program->memory_pending(*request->sequence)) return std::nullopt;
+                }
                 return remaining_prompt(lane);
             });
+    }
+
+    void fail_storage_request(std::uint32_t lane, const std::exception_ptr& error) {
+        const auto request = slots_[lane];
+        if (!request || !request->lane || !request->sequence)
+            throw std::logic_error("storage failure has no active request owner");
+        request->storage_failure = request_storage_failure(error);
     }
 
     void run_prefill_step(const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
@@ -2598,31 +2657,38 @@ private:
         const std::uint32_t step_cap    = paced_prefill_cap(lane);
         setup.finish();
         ProgramCallScope program_call(*this);
-        auto progress = instance_.program->advance_prefill(
-            *request->sequence, &program_call.failed_timing(), step_cap);
-        program_call.finish(progress.timing);
-        cumulative_stats_.prefill_seconds_total +=
-            static_cast<double>(progress.timing.elapsed_ns()) * 1e-9;
-        if (progress.processed_prompt_tokens != 0) {
-            pacing_.step_done(step_prefix, progress.processed_prompt_tokens,
-                              progress.timing.elapsed_ns());
+        try {
+            auto progress = instance_.program->advance_prefill(
+                *request->sequence, &program_call.failed_timing(), step_cap);
+            program_call.finish(progress.timing);
+            cumulative_stats_.prefill_seconds_total +=
+                static_cast<double>(progress.timing.elapsed_ns()) * 1e-9;
+            if (progress.processed_prompt_tokens != 0) {
+                pacing_.step_done(step_prefix, progress.processed_prompt_tokens,
+                                  progress.timing.elapsed_ns());
+            }
+            const bool paced = step_cap != 0 && progress.processed_prompt_tokens < planned;
+            if (paced) {
+                ++cumulative_stats_.paced_prefill_steps;
+                cumulative_stats_.paced_prefill_deferred_tokens +=
+                    planned - progress.processed_prompt_tokens;
+            }
+            consume_armed_worker_failure();
+            if (progress.complete && consume_armed_numerical_fault(armed_prefill_numerical_faults)) {
+                throw runtime::NumericalFault("injected numerical fault at the end of a prompt");
+            }
+            resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start, paced);
+            // A completed prefill already re-arms admission (owner cleared above). Re-arm again when
+            // the request keeps prefilling: each prefill boundary is an admission point, so a waiting
+            // request can be admitted to a free lane while another request is still prefilling.
+            if (!progress.complete && request->is_prefilling()) { request_admission_check(); }
+            publish_runtime_stats();
+        } catch (const RequestResourceError& error) {
+            fail_storage_request(lane, std::make_exception_ptr(
+                RequestError(RequestErrorKind::Unavailable, error.what())));
+        } catch (const kvmem::MemoryError&) {
+            fail_storage_request(lane, std::current_exception());
         }
-        const bool paced = step_cap != 0 && progress.processed_prompt_tokens < planned;
-        if (paced) {
-            ++cumulative_stats_.paced_prefill_steps;
-            cumulative_stats_.paced_prefill_deferred_tokens +=
-                planned - progress.processed_prompt_tokens;
-        }
-        consume_armed_worker_failure();
-        if (progress.complete && consume_armed_numerical_fault(armed_prefill_numerical_faults)) {
-            throw runtime::NumericalFault("injected numerical fault at the end of a prompt");
-        }
-        resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start, paced);
-        // A completed prefill already re-arms admission (owner cleared above). Re-arm again when
-        // the request keeps prefilling: each prefill boundary is an admission point, so a waiting
-        // request can be admitted to a free lane while another request is still prefilling.
-        if (!progress.complete && request->is_prefilling()) { request_admission_check(); }
-        publish_runtime_stats();
     }
 
     // One pass computes the rest of every lane's prompt; each lane's step then completes on its
@@ -2722,6 +2788,7 @@ private:
 
     void ensure_base_plan(const std::shared_ptr<Request>& request) {
         if (!request->base_plan) {
+            request->options.execution.publication_order = request->publication_order;
             std::array<std::uint32_t, 2> anchors{};
             std::size_t anchor_count = 0;
             if constexpr (kLegacyContextCache) {
@@ -3369,7 +3436,8 @@ private:
                 const OutputDecision decision =
                     request->output.preview_control(tokens, request->budget->remaining());
                 if (decision.accepted_tokens != membership.row_stride || decision.finished() ||
-                    decision.continuation != ContinuationAction::Decode ||
+                    (decision.continuation != ContinuationAction::Decode &&
+                     decision.continuation != ContinuationAction::ApplyTargetControl) ||
                     (decision.prefix_execution_split_after &&
                      (*decision.prefix_execution_split_after == 0 ||
                       *decision.prefix_execution_split_after > decision.accepted_tokens))) {
@@ -3415,7 +3483,8 @@ private:
             cumulative_stats_.committed_decode_tokens += membership.row_stride;
             auto timing = record_committed_output(request, membership.row_stride);
             append_output(request, commit_output(*request), std::move(timing));
-            request->model_state = EngineRequestState::DecodeReady;
+            request->model_state = request->output.pending_control_tokens().empty()
+                ? EngineRequestState::DecodeReady : EngineRequestState::ControlReady;
         }
         publish_runtime_stats();
     }
@@ -3673,7 +3742,18 @@ private:
         published_residency_ = std::move(status);
     }
 
+    [[nodiscard]] std::shared_ptr<core::ResidentMemorySession> residency_session() const {
+        if constexpr (requires { instance_.residency; }) {
+            return instance_.residency;
+        } else {
+            return {};
+        }
+    }
+
     void worker_loop() noexcept {
+        const auto residency = residency_session();
+        core::ResidentMemoryBinding resident_binding(residency);
+        Clock::time_point last_residency_check{};
         // Decode and control units executed since the last prefill unit; saturates.
         std::uint32_t decode_run = 0;
         for (;;) {
@@ -3681,11 +3761,18 @@ private:
                 std::unique_lock lock(queue_mutex_);
                 if (!stopping_ && pending_.empty()) {
                     bool active = materializing_.has_value();
+                    if constexpr (requires { instance_.program->memory_maintenance_pending(); })
+                        active = active || instance_.program->memory_maintenance_pending();
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                         active = active || slots_[lane] != nullptr;
                     }
                     if (!active) {
-                        queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                        if (residency) {
+                            queue_cv_.wait_for(lock, std::chrono::milliseconds(250),
+                                               [&] { return stopping_ || !pending_.empty(); });
+                        } else {
+                            queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                        }
                     }
                 }
                 if (stopping_) {
@@ -3721,8 +3808,19 @@ private:
                 continue;
             }
             try {
+                if (residency && Clock::now() - last_residency_check >=
+                                     std::chrono::milliseconds(250)) {
+                    residency->check("runtime boundary");
+                    last_residency_check = Clock::now();
+                }
                 set_host_work_class(HostWorkClass::Control);
                 HostPhaseMeasurement boundary = begin_host_phase();
+                if constexpr (requires { instance_.program->progress_memory_storage(); }) {
+                    if (instance_.program->progress_memory_storage()) {
+                        request_admission_check();
+                        publish_runtime_stats();
+                    }
+                }
                 const bool have_pending       = expire_pending_requests();
                 // A pure queue wait changes no state that would publish, so the waits /stats
                 // reports are refreshed here.
@@ -3746,6 +3844,7 @@ private:
                         have_pending, admission_check_pending, !membership.empty(), decode_run,
                         instance_.program->has_context_transaction(), staged_prefills_share()) &&
                     consume_admission_check()) {
+                    if (residency) { residency->check("request admission"); }
                     (void)try_admit_one();
                     // Every waiting request a lane can take now is admitted before the next unit
                     // while the gate stays open, so the last prompt chunks of short requests that
@@ -3770,8 +3869,41 @@ private:
                 // not reinterpret an already-issued unit with a later atomic read.
                 const auto cancelled_at_unit_start = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_unit_start, boundary);
-                const ControlMembership control_membership =
-                    scheduler_.build_control_membership(slots_, max_concurrency_);
+                std::uint32_t control_chunk = UINT32_MAX;
+                if constexpr (requires { instance_.program->memory_control_chunk(); }) {
+                    control_chunk = instance_.program->memory_control_chunk();
+                }
+                if constexpr (requires { instance_.program->memory_control_chunk(*slots_[0]->sequence); }) {
+                    for (std::uint32_t lane=0;lane<max_concurrency_;++lane) {
+                        const auto& request=slots_[lane];
+                        if (request && request->is_control_ready() && request->sequence && !request->capture_pending)
+                            control_chunk=std::min(control_chunk,instance_.program->memory_control_chunk(*request->sequence));
+                    }
+                }
+                ControlMembership control_membership =
+                    scheduler_.build_control_membership(slots_, max_concurrency_, control_chunk);
+                if constexpr (requires { instance_.program->prepare_control_memory(control_membership.sequences[0], control_membership.row_stride); }) {
+                    std::size_t ready = 0;
+                    for (std::size_t row = 0; row < control_membership.size; ++row) {
+                        try {
+                            if (!instance_.program->prepare_control_memory(control_membership.sequences[row],
+                                    control_membership.row_stride)) continue;
+                        } catch (const kvmem::MemoryError&) {
+                            fail_storage_request(control_membership.lanes[row], std::current_exception());
+                            continue;
+                        }
+                        if (ready != row) {
+                            control_membership.lanes[ready] = control_membership.lanes[row];
+                            control_membership.sequences[ready] = control_membership.sequences[row];
+                            std::copy_n(control_membership.tokens.begin() + row * control_membership.row_stride,
+                                control_membership.row_stride,
+                                control_membership.tokens.begin() + ready * control_membership.row_stride);
+                        }
+                        ++ready;
+                    }
+                    control_membership.size = ready;
+                    control_membership.tokens.resize(ready * control_membership.row_stride);
+                }
                 if (!control_membership.empty()) {
                     set_host_work_class(HostWorkClass::Control);
                     finish_engine_phase(boundary, EngineHostPhase::Boundary);
@@ -3782,6 +3914,25 @@ private:
                 }
                 membership = scheduler_.build_round_membership(slots_, max_concurrency_);
                 admit_structured_lanes(membership, boundary);
+
+                if constexpr (requires { instance_.program->prepare_decode_memory(membership.sequences[0]); }) {
+                    std::size_t ready = 0;
+                    for (std::size_t row = 0; row < membership.size; ++row) {
+                        try {
+                            if (!instance_.program->prepare_decode_memory(membership.sequences[row])) continue;
+                        } catch (const kvmem::MemoryError&) {
+                            fail_storage_request(membership.lanes[row], std::current_exception());
+                            continue;
+                        }
+                        if (ready != row) {
+                            membership.lanes[ready] = membership.lanes[row];
+                            membership.sequences[ready] = membership.sequences[row];
+                            membership.budgets[ready] = membership.budgets[row];
+                        }
+                        ++ready;
+                    }
+                    membership.size = ready;
+                }
 
                 const std::uint64_t prefill_mask = scheduler_.prefill_lane_mask();
                 for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -3936,6 +4087,7 @@ private:
     const std::uint32_t max_context_;
     const bool structured_output_;
     const std::uint32_t max_concurrency_;
+    const bool kvmem_enabled_;
     const bool thorough_admission_search_;
     const bool branch_anchors_;
     const bool endpoint_anchors_;

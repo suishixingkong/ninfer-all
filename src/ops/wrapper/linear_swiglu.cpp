@@ -218,7 +218,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const std::int32_t t   = x.ne[1];
     if (is_gguf(gate_up_weight.qtype)) {
         detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
-                            gguf::GateActivation::Silu, vector_input);
+                            gguf::GateActivation::Silu, vector_input, policy);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
@@ -358,7 +358,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
     validate_policy(policy);
     if (is_gguf(gate_weight.qtype) && is_gguf(up_weight.qtype)) {
         detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream,
-                            gguf::GateActivation::Silu, vector_input);
+                            gguf::GateActivation::Silu, vector_input, policy);
         return;
     }
     if (!fp32_pair(gate_weight.qtype, up_weight.qtype)) {

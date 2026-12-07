@@ -173,7 +173,8 @@ void HttpServer::handle_detokenize(const httplib::Request& req, httplib::Respons
 }
 
 void HttpServer::handle_apply_template(const httplib::Request& req, httplib::Response& res) const {
-    const RequestJson body          = parse_object_body(req);
+    RequestJson body = parse_object_body(req);
+    kvmem::adapt_agent_tools(body, req.get_header_value("User-Agent"), options_.agent_adapter);
     const OpenAIChatRequest request = parse_chat_completion_request(body, request_limits(options_));
     const ModelRegistry::Lease lease = lease_host_model(request.model, req);
     const std::string prompt         = lease.service().render_prompt(
@@ -234,7 +235,7 @@ void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& r
             PreparedRequest& prepared = *branched;
             const std::shared_ptr<RequestLifecycle> lifecycle =
                 begin_request(make_request_log_context(++request_seq_, "rerank", judgements.front(),
-                                                       metadata, prepared));
+                                                       metadata, prepared), prepared);
             GenerationOutcome outcome;
             try {
                 outcome = service.run(prepared, nullptr, cancelled);
@@ -271,7 +272,7 @@ void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& r
                 for (std::size_t offset = 0; offset < batch.size(); ++offset) {
                     lifecycles.push_back(begin_request(make_request_log_context(
                         ++request_seq_, "rerank", judgements[begin + offset], metadata,
-                        batch[offset])));
+                        batch[offset]), batch[offset]));
                 }
                 for (std::size_t offset = 0; offset < batch.size(); ++offset) {
                     GenerationOutcome outcome;
@@ -367,7 +368,7 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
     TextCompletionContext context =
         make_text_completion_context(request, std::move(prompt), prepared);
     auto lifecycle = begin_request(
-        make_request_log_context(req_id, protocol, request.generation, metadata, prepared));
+        make_request_log_context(req_id, protocol, request.generation, metadata, prepared), prepared);
 
     if (!request.response.stream) {
         GenerationOutcome outcome;

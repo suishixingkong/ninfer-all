@@ -13,7 +13,17 @@ class DeviceArena;
 using WorkspaceArena = DeviceArena;
 } // namespace ninfer
 
+namespace ninfer::ops { struct PromptPageLseTile; }
+
 namespace ninfer::ops::detail {
+
+void causal_attention_prompt_nvfp4_fast_launch(const Tensor& q, const Tensor& positions,
+                                               const Tensor* valid_columns,
+                                               const Tensor* table_rows, float scale,
+                                               PagedKVBatchLayerView cache,
+                                               std::uint32_t max_visible_keys,
+                                               WorkspaceArena& workspace, Tensor& out,
+                                               cudaStream_t stream, const PromptPageLseTile& page_lse);
 
 // The fast NVFP4 prompt kernel (block-scaled FP4 QK, V decoded in registers; Ian Ranson's
 // nvfp4/prompt_fast.cuh) over keys already in the cache. A single-row launch whose row blocks alone

@@ -5,7 +5,7 @@ ninfer_cuda_archive(ninfer_ops)
 target_link_libraries(ninfer_ops PUBLIC ninfer_core)
 # The opt-in cuBLAS prefill route hands its GEMM to cuBLAS; see
 # ops/linear_swiglu/q4cublas/w4_cublas_prefill.h for why that route exists.
-target_link_libraries(ninfer_ops PRIVATE ${NINFER_CUBLAS_TARGET})
+    target_link_libraries(ninfer_ops PRIVATE ${NINFER_CUBLAS_TARGET})
 
 # Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from
 # producer to consumer warpgroups. RDC makes ptxas discard that contract. These
@@ -23,7 +23,10 @@ if(NINFER_ARCH_BLACKWELL)
   target_link_libraries(ninfer_ops PRIVATE ninfer_nvfp4_non_rdc)
 endif()
 
+target_sources(ninfer_ops PRIVATE wrapper/linear_swiglu_add.cpp)
+
 include(basic_sources.cmake)
+include("${CMAKE_CURRENT_LIST_DIR}/token_sums/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/attn_input_proj/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/candidate_selector/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/context_kv_materialize/sources.cmake")

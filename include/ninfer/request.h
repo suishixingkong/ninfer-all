@@ -245,7 +245,17 @@ struct NgramSessionHints {
     // prior generated proposals must not reuse the random draws that produced them.
 };
 
+enum class ToolChoiceMode : std::uint8_t { Auto, None, Required };
+enum class ToolConstraintMode : std::uint8_t { Automatic, Basic };
+struct ToolChoice {
+    ToolChoiceMode mode = ToolChoiceMode::Auto;
+    std::optional<std::vector<std::string>> allowed_names;
+    bool parallel = true;
+    ToolConstraintMode constraints = ToolConstraintMode::Automatic;
+};
+
 struct RequestOptions {
+    ToolChoice tool_choice;
     ExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
@@ -560,6 +570,7 @@ enum class RequestErrorKind : std::uint8_t {
     ContextLengthExceeded,
     MediaBudgetExceeded,
     InvalidMedia,
+    InvalidToolConstraint,
     Overloaded,
     QueueTimeout,
     Cancelled,
@@ -664,6 +675,7 @@ struct PromptProgress {
     std::uint32_t reused_prompt_tokens    = 0;
     std::uint32_t processed_prompt_tokens = 0;
     std::uint64_t elapsed_ns              = 0;
+    std::optional<std::uint32_t> actual_reused_prompt_tokens;
 };
 
 // Cumulative timing snapshot at one stable output-commit boundary. Generated tokens count model
@@ -728,6 +740,9 @@ struct GenerationResult {
     std::uint32_t reasoning_tokens = 0;
     FinishReason finish_reason     = FinishReason::None;
     std::optional<std::string> matched_stop_string;
+    // Logical uncached prompt tokens accepted at completed prefill boundaries.
+    // Excludes reused prefixes and internal replay; may be partial or zero on cancellation.
+    std::uint32_t computed_prompt_tokens = 0;
     std::uint32_t reused_prompt_tokens = 0;
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::Root;
     MaterializationDiagnostics materialization;

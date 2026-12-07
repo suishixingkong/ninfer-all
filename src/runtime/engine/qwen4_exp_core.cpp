@@ -779,7 +779,6 @@ struct Qwen4ExpCore::Request {
     // are kept (saved_logits) and the token is sampled once the mask is ready.
     bool constrained = false;
     std::shared_ptr<runtime::GrammarMaskJob> mask;
-    runtime::GrammarMaskCost mask_cost; // whether its masks are cheap enough to speculate
     bool awaiting_sample          = false;
     // A stop string's match began at the first token the next step feeds: the step first keeps
     // the sequence's state (Slot::hold). In a speculative round the sequence keeps the verified
@@ -1140,7 +1139,7 @@ struct Qwen4ExpCore::Impl {
     void next_mask(const std::shared_ptr<Request>& request) {
         Request& r = *request;
         if (r.constrained && active(request) &&
-            (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
+            (r.awaiting_sample || drafts == 0)) {
             schedule_mask(r);
         } else {
             r.mask.reset();
@@ -1154,7 +1153,6 @@ struct Qwen4ExpCore::Impl {
     bool mask_usable(const std::shared_ptr<Request>& request) {
         const auto& job = request->mask;
         if (!job) { return true; }
-        request->mask_cost.observe(job->seconds());
         const std::string problem = runtime::grammar_mask_problem(*job);
         if (problem.empty()) { return true; }
         fail(request, std::make_exception_ptr(RequestError(
@@ -2183,6 +2181,7 @@ struct Qwen4ExpCore::Impl {
         result.thinking                        = r.output.thinking_stats();
         result.bad_words                       = r.output.bad_words_stats();
         result.thinking.post_thinking_sampling = r.post_thinking;
+        result.computed_prompt_tokens          = r.prefilled - r.reused;
         result.reused_prompt_tokens            = r.reused;
         result.prefix_reuse_path               = r.reuse_path;
         result.branches                        = std::move(r.branch_results);
@@ -3067,9 +3066,7 @@ struct Qwen4ExpCore::Impl {
     // switch of sampling parameters pending (a reasoning block that has not closed yet when the
     // request samples its answer differently).
     [[nodiscard]] bool speculates(const Request& r) const {
-        // A structured row speculates while its masks are cheap enough for the round to fill its
-        // columns during the verification; otherwise it decodes plainly, a mask ahead.
-        return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
+        return drafts > 0 && r.feed.size() == 1 &&
                instance.executor->can_draft(r.slot) &&
                r.position + drafts + 1 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
@@ -3453,7 +3450,6 @@ struct Qwen4ExpCore::Impl {
                                                   : nullptr;
             if (const auto& job = column_masks[j]) {
                 job->wait();
-                batch[j]->mask_cost.observe(job->seconds());
                 mask_failures[j] = runtime::grammar_mask_problem(*job);
                 if (mask_failures[j].empty()) {
                     // Columns past the row's own drafts are never taken; they stay unrestricted.
@@ -4016,11 +4012,9 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         impl_->instance.frontend.thinking_control_token_count());
     request->output = impl_->instance.frontend.make_output_session(
         prompt, options.stop, options.output, options.execution.thinking,
-        options.execution.structured_output, options.execution.bad_words);
-    // Strict tool arguments bring a grammar without a structured final format.
-    if (request->output.grammar_state() && !impl_->structured_output) {
-        throw std::invalid_argument(
-            "strict tool arguments require an Engine started with structured_output");
+        options.execution.structured_output, options.execution.bad_words, options.tool_choice);
+    if (!options.execution.bad_words.empty() && !impl_->structured_output) {
+        throw std::invalid_argument("bad_words require an Engine started with structured_output");
     }
     const std::optional<std::uint32_t> budget = request->output.thinking_stats().effective_budget;
     request->prompt                           = std::move(prompt);

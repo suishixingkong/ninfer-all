@@ -22,7 +22,7 @@ template <class G>
 void launch_fast_for(const Tensor& q, const Tensor& positions, const Tensor* valid_columns,
                      const Tensor* table_rows, float scale, const PagedKVBatchLayerView& cache,
                      std::uint32_t max_visible_keys, WorkspaceArena& workspace, Tensor& out,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const PromptPageLseTile& page_lse) {
     if (q.ne[3] != 1)
         throw std::invalid_argument("fast prompt attention requires a complete single query row");
     constexpr auto kStorage = KvCacheStorage::Nvfp4Group16;
@@ -51,10 +51,11 @@ void launch_fast_for(const Tensor& q, const Tensor& positions, const Tensor* val
                 causal_attention_prompt_rotated_fast_kernel<G, Metadata, Warps, Split>,
                 Shape::SmemBytes);
             const dim3 grid(div_up(width, Shape::Br), q.ne[1], plan.splits);
-            kernel<<<grid, Shape::Threads, Shape::SmemBytes, stream>>>(
+            causal_attention_prompt_rotated_fast_kernel<G, Metadata, Warps, Split>
+                <<<grid, Shape::Threads, Shape::SmemBytes, stream>>>(
                 q_data, keys, values, key_scales, value_scales, metadata, pos, scale, out_data,
                 width, static_cast<float*>(partials.rows.data),
-                static_cast<float2*>(partials.stats.data));
+                static_cast<float2*>(partials.stats.data), page_lse);
             CUDA_CHECK(cudaGetLastError());
         };
         const auto dispatch = [&]<bool Split>() {
@@ -99,11 +100,22 @@ void causal_attention_prompt_nvfp4_fast_launch(const Tensor& q, const Tensor& po
                                                PagedKVBatchLayerView cache,
                                                std::uint32_t max_visible_keys,
                                                WorkspaceArena& workspace, Tensor& out,
-                                               cudaStream_t stream) {
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+                                               cudaStream_t stream, const PromptPageLseTile& page_lse) {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         launch_fast_for<Geometry>(q, positions, valid_columns, table_rows, scale, cache,
-                                  max_visible_keys, workspace, out, stream);
+                                  max_visible_keys, workspace, out, stream, page_lse);
     });
+}
+
+void causal_attention_prompt_nvfp4_fast_launch(const Tensor& q, const Tensor& positions,
+                                               const Tensor* valid_columns,
+                                               const Tensor* table_rows, float scale,
+                                               PagedKVBatchLayerView cache,
+                                               std::uint32_t max_visible_keys,
+                                               WorkspaceArena& workspace, Tensor& out,
+                                               cudaStream_t stream) {
+    causal_attention_prompt_nvfp4_fast_launch(q, positions, valid_columns, table_rows, scale, cache,
+                                             max_visible_keys, workspace, out, stream, {});
 }
 
 } // namespace ninfer::ops::detail

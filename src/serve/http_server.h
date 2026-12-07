@@ -1,4 +1,5 @@
 #pragma once
+namespace kvmem { class monitor; class monitor_hardware; }
 
 #include "serve/answer_now.h"
 #include "serve/console_stats.h"
@@ -145,7 +146,8 @@ private:
         std::atomic<State> state_{State::Pending};
     };
 
-    [[nodiscard]] std::shared_ptr<RequestLifecycle> begin_request(RequestLogContext context);
+    [[nodiscard]] std::shared_ptr<RequestLifecycle> begin_request(RequestLogContext context, PreparedRequest& prepared);
+    void monitor_media_input(std::uint64_t id, const char* endpoint, const GenerationRequest& request);
 
     [[nodiscard]] httplib::Server::HandlerResponse pre_route(const httplib::Request& req,
                                                              httplib::Response& res) const;
@@ -208,6 +210,8 @@ private:
     // What the server reports about one loaded model, computed once per Engine instance: an
     // unload and a later load start a new one.
     struct ModelFacts {
+        nlohmann::json monitor_devices = nlohmann::json::array();
+        nlohmann::json tensor_shares = nlohmann::json::array();
         const GenerationService* service = nullptr;
         LoadCapacity capacity;
         ninfer::ModelMetadata metadata;
@@ -268,6 +272,8 @@ private:
     OperationalLog operational_log_;
     // Mutable: a model's server_start record is written when a const handler first sees it.
     mutable JsonlRequestLog request_jsonl_;
+    std::unique_ptr<kvmem::monitor> monitor_;
+    std::unique_ptr<kvmem::monitor_hardware> monitor_hardware_;
     ServeMetrics metrics_;
     std::unique_ptr<ConsoleStatsPanel> console_stats_;
     httplib::Server server_;

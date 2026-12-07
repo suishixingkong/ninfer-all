@@ -32,7 +32,8 @@ struct GenerationTimings {
     std::uint32_t overlay_exclusive_windows = 0;
     double decode_seconds      = 0.0;
     // Request wall phases at committed model-state boundaries. Prompt begins when admission and
-    // its exact reuse choice are published and ends at the first accepted output token. Generation
+    // its exact reuse choice are published and ends at the first accepted output token, or
+    // at termination when prefill is cancelled before output. Generation
     // spans the first through last accepted output token and therefore has N-1 token intervals.
     double prompt_wall_seconds     = 0.0;
     double generation_wall_seconds = 0.0;
@@ -184,6 +185,10 @@ materialization_search_phase_name(MaterializationSearchPhase phase) noexcept {
 }
 
 struct MaterializationDiagnostics {
+    // Admission accounting remains stable if a best-effort restore falls back.
+    // This independent native observation reports only the prefix actually restored.
+    std::optional<std::uint32_t> actual_reused_prompt_tokens;
+    std::uint32_t planned_reused_prompt_tokens = 0;
     std::uint64_t predicted_now_ns           = 0;
     std::uint64_t predicted_future_loss_ns   = 0;
     std::uint64_t predicted_total_ns         = 0;

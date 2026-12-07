@@ -1160,3 +1160,72 @@ Context cache disabled 时采用 root-only 语义：不读取或发布 inactive 
 | public capacity options | `include/ninfer/engine_options.h` |
 
 路径用于定位当前实现，不改变本文定义的所有权边界。
+
+## KVMem 内容快照目录
+
+Qwen3.5 KVMem 的内容快照目录按真实内容和原生恢复证明选择快照。
+Chat 的 key/ID 字段继续校验输入，但不选择可变 owner，不影响目录发布顺序。
+内部 session、generation、内容版本和执行 stamp 仍用于拒绝过期或不完整状态。
+
+恢复先获得独立分支，sealed KV 和只读 StateImage 可共享物理记录。
+statistics、selector、feedback、Query 和回滚状态归请求私有。
+源目录只在查找和取得完整恢复引用期间被借用；分支取得所需 checkpoint、前缀
+记录与状态，且完成最后一次源目录访问后，目录即可参与正常淘汰。generation
+记录来源身份，不是延续整个 prefill 的目录保护。复用本身不破坏源快照内容，
+但也不要求为了短前缀命中而保留来源的全部长尾。没有压力时目录仍可复用。
+
+目录淘汰与物理数据释放是两个事件。其他分支、准备中恢复、异步读写持有的
+record/source/lease 继续保有有效内容和资源 charge；只有最后一个使用者释放后
+才回收对应字节。共享记录按 allocation identity 去重，COW 目的地单独计费。
+取消释放本次分支和未使用额度；已经开始的 CPU I/O 持有独立输入直到完成，
+不能因为请求或目录消失而提前减账。新请求不按客户端 key 清除既有快照。
+
+Waiting 与准备阶段使用同一份必要 payload 账本。完整未来 archive 的容量 H 与
+prefill 的 archive 上界 P、必要私有执行版本按生命期报价为 max(H, P + 执行峰值)，
+不把未来输出与已结束的临时 Query 状态机械相加。Legacy partial Query 源需要一页
+私有版本；Layerwise MTP 的 Query 边界和最后 prompt 边界替换有两个完整 record 的
+重叠上界。稀疏来源即使 prompt 小于窗口仍可能需要 Query，候选单独报价；回退根
+执行恢复根报价。自动输出上限沿用原 token 容量规则，不对 -1 单独截断。
+
+每个请求的有限额度先支付真实 archive identity，再支付当前 checkpoint/在途复制；
+重复 identity 只消费一次，超过有限额度的字节仍单独收费。未占用的未来 archive
+额度可暂时承载可选快照，但 archive 增长和 COW 分配前必须重新核算并回收可选引用。
+pending append、Window transfer 和未发布的 native Query 辅助 record 保留增长报价，
+ready/publication 后改由真实记录承担；脱离已取消请求的恢复 Work 不再借用其额度。
+
+execution_checkpoint 与目录 alias 分离：Legacy 精确 Query 源保护到 accepted Begin，
+普通恢复源在最后一次 restore/MTP bridge 读取后解除执行保护；Layerwise 的实际
+Query owner 仍持有完整来源。PromptTail、InputFallback/InputReuse、coverage 和已经
+消费的 Query 快照仅用于未来复用，压力时可回收，不能因为位于 active window 就
+被当成永久必需资源。可选目录不阻塞 Waiting。已取消读操作完成并释放引用后，
+维护阶段报告容量变化，触发等待请求重新检查；不依赖另一个请求到来才恢复调度。
+
+准备阶段核算有界元数据、完整执行预留、恢复所需私有数据及临时复制峰值，
+在发布活动 window/ledger 之前回收可选保留内容并确认必要额度。容量不足沿
+materialization 的稳定 Aborted 路径报告为当前请求的资源错误，不得当成
+不变量损坏而使其他请求失败。真正的身份、原生状态或所有权不变量错误仍然
+保留原错误语义；通用 ResourceManager 的 native source/victim 保护不受影响。
+活动请求既有 storage-failure 边界只把 MemoryError::BudgetExceeded 转成标准
+Overloaded；其他存储、I/O 与逻辑异常保持原类型，不能泛化成容量错误。
+
+若只是可选恢复的复制峰值超额，且尚未提交 I/O、创建恢复 Work 或修改原生状态，
+可释放恢复分支并重新核算从零执行。该回退保留报价 frontier 用于 hidden replay，
+实际复用量为零，Layerwise 重新绑定根来源。含媒体的请求必须仍有覆盖全部原始
+Vision item 的计划和全部输入 payload；后缀规划已释放媒体时拒绝本次请求，不能
+进入该预算回退。此规则约束新增预算回退，不改变既有 I/O 异常回退路径。
+
+公共 content_cache.hpp 负责候选排序和保留计划。原生目录最多
+min(16, retained_sessions) 个槽，retained_sessions 同时限制内部资源组数量。
+物理目录额度沿用原配置，资源组按完整且已接受的 canonical input 精确前缀分类，
+不能用64-token模板尾提示合并不同短问题。发布时重新比较组内所有已完成输入，选择最深
+兼容组；从旧祖先并发准备的分叉在此分开，未知边界保守建立新组。
+组只用于容量公平性，组内多个版本同时存在，绝不因同组而替换。
+满槽优先淘汰多版本组的旧条目，新增组超额时按组 LRU 淘汰。只在 checkpoint
+origin 和原生 KV 分配引用均证明完整覆盖时压缩冗余组；COW 尾页保守保留。
+所有物理 allocation、未兑现预留及仍被引用的冷记录继续由既有资源账户计费。
+
+查找只读取RAM元数据；摘要和LCP只筛选候选，适配器仍验证 token、媒体、
+原始位置、accepted frontier、state image、统计与KV覆盖。工具续接必须
+通过原生续接证明，仍为append加resident-only Pressure，不获得旧Query冷召回。
+发布在封存完整附件之后执行；先准备元数据再提交。原生安全边界管理GPU对象。
+这不增加跨后端KV格式、跨进程持久化或通用GPU页池。

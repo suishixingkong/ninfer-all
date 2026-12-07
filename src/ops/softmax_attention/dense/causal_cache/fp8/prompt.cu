@@ -9,11 +9,15 @@
 #include "ops/kv_cache/plane_types.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_fast_merge.cuh"
 #include "ops/softmax_attention/dense/causal_cache/fp8/prompt.cuh"
+#include "ops/softmax_attention/dense/causal_cache/prompt_fp8_wide.cuh"
+#include "ops/softmax_attention/dense/causal_cache/prompt_page_lse_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/fp8/prompt_fast.cuh"
 #include "ops/softmax_attention/dense/causal_cache/int8/prompt_fast_plan.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -116,7 +120,7 @@ void causal_attention_prompt_fp8_attention_launch_for(const Tensor& q, const Ten
         kernel<<<grid, kCausalPromptFp8Threads, Shape::SmemBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(q.data), cache_k_ptr, cache_v_ptr, k_scale_ptr,
             v_scale_ptr, metadata, static_cast<const std::int32_t*>(positions.data), scale,
-            static_cast<__nv_bfloat16*>(out.data), tokens);
+            static_cast<__nv_bfloat16*>(out.data), tokens, {});
     });
     CUDA_CHECK(cudaGetLastError());
 }
@@ -129,7 +133,7 @@ void causal_attention_prompt_fp8_attention_dispatch(const Tensor& q, const Tenso
                                                     std::uint32_t max_visible_keys,
                                                     WorkspaceArena& workspace, Tensor& out,
                                                     bool fast, cudaStream_t stream) {
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_prompt_fp8_attention_launch_for<Geometry>(
             q, positions, scale, cache, metadata, valid, max_visible_keys, workspace, out, fast,
             stream);
@@ -176,4 +180,90 @@ void causal_attention_prompt_fp8_launch(const Tensor& q, const Tensor& k, const 
     }
 }
 
+namespace {
+// Logical [kv_head, token, dimension] view for this layer and call only.
+__global__ void widen_prompt_fp8_kv(const std::uint8_t* keys, const std::uint8_t* values,
+    const __half* key_scales, const __half* value_scales, const int* tables,
+    const int* table_row, int table_stride, const int* positions, int width, int stride,
+    __nv_bfloat16* wide_keys, __half* wide_values) {
+    constexpr int heads = 4, dim = 256;
+    constexpr int lanes = dim/8;
+    const int head = blockIdx.y;
+    const int token = blockIdx.x*(blockDim.x/lanes) + threadIdx.x/lanes;
+    const int d = (threadIdx.x%lanes)*8;
+    if (token >= stride) return;
+    const int visible = positions[0] + width;
+    const size_t destination = (size_t(head)*stride + token)*dim+d;
+    int4 key = make_int4(0,0,0,0), value = make_int4(0,0,0,0);
+    if (token < visible) {
+        const int physical = tables[size_t(*table_row)*table_stride + token/64];
+        const auto scale = kv_cache_fp8_scale_index(physical,head,token%64,heads);
+        const auto src = kv_cache_fp8_code_index(physical,head,d,token%64,heads);
+        key = kv_cache_fp8_dequant_bf16x8(keys+src,key_scales[scale]);
+        value = kv_cache_fp8_dequant_f16x8(values+src,value_scales[scale]);
+    }
+    store_vec(wide_keys+destination,key);
+    store_vec(wide_values+destination,value);
+}
+
+}
+
+std::size_t prompt_fp8_wide_workspace(int width, std::uint32_t max_visible) {
+    const char* setting = std::getenv("NINFER_PREFILL_FP8_WIDE_KV");
+    const char* feedback = std::getenv("NINFER_PREFILL_PAGE_LSE_REUSE");
+    if ((feedback && std::strcmp(feedback,"1")) || !setting || std::strcmp(setting,"1") || width < 128 || max_visible > 65536 ||
+        current_device_volta() ||
+        shape_max_shared_bytes_per_block(turing_shapes_here()) < kCausalPromptSmemBytes) return 0;
+    const std::size_t stride = (std::size_t(max_visible)+63)/64*64;
+    return stride * 4 * 256 * 2 * sizeof(__half);
+}
+
+bool try_prompt_fp8_page_lse(const Tensor& q, const Tensor& k, const Tensor& v,
+    const Tensor& positions, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
+    std::uint32_t max_visible, WorkspaceArena& workspace, Tensor& out, cudaStream_t stream, PromptPageLse& capture) {
+    // Volta owns a separate prompt implementation. Every other supported tier
+    // uses this FP8 kernel, with Turing's smaller shared-memory shape selected below.
+    if (current_device_volta()) return false;
+    PromptPageLseTile tile;
+    if (!prepare_prompt_page_lse_tile(q, cache, max_visible, capture, tile, stream)) return false;
+    using Metadata=PagedKVBatchMetadata<false>;
+    const Metadata meta{.tables=static_cast<const int*>(cache.block_tables.data),
+        .valid_columns=nullptr, .table_rows=static_cast<const int*>(table_rows.data),
+        .table_stride=cache.block_tables.ne[0]};
+    kv_cache_append_batch_launch(k,v,positions,Tensor{},table_rows,cache,stream);
+    if (const auto bytes = prompt_fp8_wide_workspace(q.ne[2],max_visible)) {
+        auto scope = workspace.scope();
+        auto buffer = workspace.alloc_bytes(bytes);
+        const int width = q.ne[2], stride = (max_visible+63)/64*64;
+        auto* wide_keys = static_cast<__nv_bfloat16*>(buffer.data);
+        auto* wide_values = reinterpret_cast<__half*>(wide_keys + size_t(stride)*4*256);
+        widen_prompt_fp8_kv<<<dim3((stride+7)/8,4),256,0,stream>>>(
+            static_cast<const std::uint8_t*>(cache.k_pages.data),static_cast<const std::uint8_t*>(cache.v_pages.data),
+            static_cast<const __half*>(cache.k_scale_pages.data),static_cast<const __half*>(cache.v_scale_pages.data),
+            meta.tables,meta.table_rows,meta.table_stride,static_cast<const int*>(positions.data),width,stride,wide_keys,wide_values);
+        constexpr int shared_bytes = kCausalPromptSmemBytes;
+        raise_dynamic_shared_memory(wide_prompt_fp8_page_attention, shared_bytes);
+        const dim3 grid(div_up(width, kCausalPromptBr), 24);
+        wide_prompt_fp8_page_attention<<<grid, kCausalPromptThreads, shared_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data), wide_keys, wide_values, stride,
+            static_cast<const int*>(positions.data), width, scale,
+            static_cast<__nv_bfloat16*>(out.data), tile);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    with_shape_set([&]<bool TuringShapes>() {
+        using Shape = CausalPromptFp8Shape<TuringShapes>;
+        const auto kernel = causal_attention_prompt_fp8_kernel<
+            CausalD256H24Kv4, Metadata, TuringShapes, PromptPageLseTile>;
+        raise_dynamic_shared_memory(kernel, Shape::SmemBytes);
+        const dim3 grid(unsigned(div_up(int(q.ne[2]), Shape::Br)), unsigned(q.ne[1]), 1);
+        kernel<<<grid, kCausalPromptFp8Threads, Shape::SmemBytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data), static_cast<const std::uint8_t*>(cache.k_pages.data),
+            static_cast<const std::uint8_t*>(cache.v_pages.data), static_cast<const __half*>(cache.k_scale_pages.data),
+            static_cast<const __half*>(cache.v_scale_pages.data), meta, static_cast<const int*>(positions.data), scale,
+            static_cast<__nv_bfloat16*>(out.data), int(q.ne[2]), tile);
+    });
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
 } // namespace ninfer::ops::detail

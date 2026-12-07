@@ -10,6 +10,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/k8v4/small_t_reduce.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/merge.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/prompt.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/prompt_page_lse_tile.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/int8/prompt_fast_merge.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/prompt.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/sm70/prompt.cu"
@@ -92,11 +93,15 @@ if(NINFER_ARCH_TURING OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL)
 else()
   set(_ninfer_small_t_post_volta OFF)
 endif()
-foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
+foreach(_ninfer_small_t_geometry IN ITEMS h24 h16 h8kv2 h16kv4)
   if(_ninfer_small_t_geometry STREQUAL h24)
     set(_ninfer_small_t_type CausalD256H24Kv4)
     set(_ninfer_small_t_group 6)
     set(_ninfer_small_t_widest 8)
+  elseif(_ninfer_small_t_geometry STREQUAL h8kv2)
+    set(_ninfer_small_t_type CausalD256H8Kv2)
+  elseif(_ninfer_small_t_geometry STREQUAL h16kv4)
+    set(_ninfer_small_t_type CausalD256H16Kv4)
   else()
     set(_ninfer_small_t_type CausalD256H16Kv2)
     set(_ninfer_small_t_group 8)
@@ -141,6 +146,10 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
       int8/prompt_launch.cuh launch_prompt_i8 "${_ninfer_prompt_arguments}, false"
       "const PromptLaunch&" "the standard INT8-family prompt kernel over INT8 values")
   endforeach()
+  # GQA4 only takes the prompt route, including single-token decoding.
+  if(_ninfer_small_t_geometry MATCHES "kv")
+    continue()
+  endif()
   foreach(_ninfer_small_t_input IN ITEMS append cached packed)
     if(_ninfer_small_t_input STREQUAL append)
       set(_ninfer_small_t_input_type CausalAppendInput)

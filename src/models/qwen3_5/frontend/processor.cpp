@@ -3,6 +3,7 @@
 #include "media/decode/decode.h"
 #include "models/qwen3_5/frontend/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "runtime/generated_history.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -1170,6 +1172,10 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
     const auto map_boundary = [&](std::size_t boundary, std::string_view kind) {
         return map_expanded_boundary(boundary, source.size(), expansions, kind);
     };
+    if (rendered.memory_query) {
+        rendered.memory_query->begin = map_boundary(rendered.memory_query->begin, "memory query");
+        rendered.memory_query->end = map_boundary(rendered.memory_query->end, "memory query");
+    }
     for (auto& span : rendered.literal_spans) {
         span.begin = map_boundary(span.begin, "literal span");
         span.end   = map_boundary(span.end, "literal span");
@@ -1573,6 +1579,89 @@ std::uint32_t gemma_budget_at_most(std::uint64_t bound) {
     return out;
 }
 
+static std::optional<BoundaryEncodedText> encode_generated_prefix(
+    const Tokenizer& tokenizer, const RenderedChat& rendered, const std::vector<std::size_t>& marks,
+    std::size_t maximum, const kvmem::GeneratedHistory::Prefix& prefix,
+    const std::vector<kvmem::GeneratedHistory::MediaSpan>& incoming_media) {
+    const auto& ids = prefix.ids;
+    const std::size_t seam = prefix.text.size();
+    // Frontend preparation supplies context capacity + 1; equality with this
+    // truncation sentinel must fall back so canonical encoding can still fit.
+    if (!kvmem::GeneratedHistory::verify_prefix_bytes(prefix, rendered.text, maximum)) { return {}; }
+    const auto media_match =
+        kvmem::GeneratedHistory::match_prefix_media(seam, prefix.media, incoming_media);
+    if (!media_match.ok) { return {}; }
+    const auto& stop_ids = tokenizer.default_stop_token_ids();
+    const auto is_stop = [&](int id) {
+        return tokenizer.is_special_token(id) &&
+            (std::find(stop_ids.begin(), stop_ids.end(), id) != stop_ids.end() ||
+             (!history::preparing->template_eos.empty() &&
+              tokenizer.decode_token_bytes(id) == history::preparing->template_eos));
+    };
+    // NInfer commits the sampled stop token. Other completions (e.g. an output
+    // limit) end immediately before the closure inserted by the next template.
+    const bool has_closure = is_stop(ids.back());
+    std::vector<text::ByteSpan> literal;
+    for (auto span : rendered.literal_spans) {
+        if (span.end > seam) {
+            literal.push_back({std::max(seam, span.begin) - seam, span.end - seam});
+        }
+    }
+    const std::string_view suffix = std::string_view(rendered.text).substr(seam);
+    std::vector<std::size_t> suffix_marks;
+    for (auto mark : marks) {
+        if (mark > seam) { suffix_marks.push_back(mark - seam); }
+    }
+    auto tail = tokenizer.encode_with_boundaries(suffix, suffix_marks,
+                                                 {.max_tokens = maximum - ids.size()}, literal);
+    if (tail.input_ids.empty() || tail.input_ids.size() >= maximum - ids.size()) { return {}; }
+    const int closure = has_closure ? ids.back() : tail.input_ids.front();
+    if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+        std::fprintf(stderr,"KVMEM_HISTORY seam_bytes=%zu prefix_rows=%zu closure=%d eog=%d prefix_media=%zu\n",
+                     seam, ids.size(), closure, int(is_stop(closure)), media_match.prefix_media_count);
+    }
+    if (!is_stop(closure)) { return {}; }
+    const auto piece = tokenizer.decode_token_bytes(closure);
+    if (piece.empty() || (has_closure && piece.size() > seam)) { return {}; }
+    const auto start = has_closure ? seam - piece.size() : seam;
+    if (text::overlaps(rendered.literal_spans, start, start + piece.size())) { return {}; }
+
+    // Decode the accepted prefix rows to map every native byte frontier, including
+    // Query, rewrite, message, media and cache boundaries. No prefix BPE is involved.
+    std::vector<std::size_t> ends;
+    if (!kvmem::GeneratedHistory::map_prefix_token_ends(
+            prefix, [&](int32_t id) { return tokenizer.decode_token_bytes(id); }, ends, true)) {
+        return {};
+    }
+    std::size_t offset = seam;
+    for (int id : tail.input_ids) {
+        const auto bytes = tokenizer.decode_token_bytes(id);
+        if (bytes.empty() || rendered.text.compare(offset, bytes.size(), bytes) != 0) { return {}; }
+        offset += bytes.size();
+    }
+    if (offset != rendered.text.size()) { return {}; }
+    BoundaryEncodedText out;
+    out.input_ids = ids;
+    out.input_ids.insert(out.input_ids.end(), tail.input_ids.begin(), tail.input_ids.end());
+    std::size_t next_suffix = 0;
+    for (auto mark : marks) {
+        TokenBoundaryResult boundary;
+        if (mark > seam) {
+            boundary = tail.boundaries.at(next_suffix++);
+            if (boundary.exact_frontier) { *boundary.exact_frontier += ids.size(); }
+            boundary.stable_frontier += ids.size();
+        } else {
+            auto pos = std::lower_bound(ends.begin(), ends.end(), mark);
+            if (pos != ends.end() && *pos == mark) { boundary.exact_frontier = pos - ends.begin(); }
+            // Only exact_frontier is consumed by encode_rendered_chat. Previously accepted
+            // rows before or at this marker already have fixed token boundaries.
+            boundary.stable_frontier = std::upper_bound(ends.begin(), ends.end(), mark) - ends.begin() - 1;
+        }
+        out.boundaries.push_back(boundary);
+    }
+    return out;
+}
+
 EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                                  std::size_t maximum_tokens, MediaPads pads) {
     if (!rendered.media_placeholders.empty()) {
@@ -1600,11 +1689,56 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
         byte_boundaries.push_back(run.bytes.end);
     }
 
-    BoundaryEncodedText tokenized = tokenizer.encode_with_boundaries(
-        rendered.text, byte_boundaries, EncodeOptions{.max_tokens = maximum_tokens},
-        rendered.literal_spans);
+    if (rendered.memory_query) {
+        byte_boundaries.push_back(rendered.memory_query->begin);
+        byte_boundaries.push_back(rendered.memory_query->end);
+    }
+    std::optional<BoundaryEncodedText> reused;
+    auto* work = history::preparing;
+    std::vector<kvmem::GeneratedHistory::MediaSpan> incoming_media;
+    bool media_identities_ok = true;
+    if (work && !rendered.media_token_runs.empty()) {
+        incoming_media.reserve(rendered.media_token_runs.size());
+        for (const MediaTokenRunByteSpec& run : rendered.media_token_runs) {
+            if (run.item_index >= work->media_identities.size() ||
+                work->media_identities[run.item_index].empty()) {
+                media_identities_ok = false;
+                incoming_media.clear();
+                break;
+            }
+            std::string id = work->media_identities[run.item_index];
+            id += "#f";
+            id += std::to_string(run.frame_index);
+            incoming_media.push_back(kvmem::GeneratedHistory::MediaSpan{
+                run.bytes.begin, run.bytes.end, 0, 0, std::move(id)});
+        }
+    } else if (work && !work->media_identities.empty()) {
+        media_identities_ok = false;
+    }
+    if (work && media_identities_ok) {
+        for (const auto& prefix : work->candidates) {
+            reused = encode_generated_prefix(tokenizer, rendered, byte_boundaries,
+                                             std::min(maximum_tokens, work->capacity_sentinel),
+                                             *prefix, incoming_media);
+            if (reused) {
+                work->reused = prefix->ids.size();
+                break;
+            }
+        }
+    }
+    BoundaryEncodedText tokenized = reused ? std::move(*reused) : tokenizer.encode_with_boundaries(
+        rendered.text, byte_boundaries, EncodeOptions{.max_tokens = maximum_tokens}, rendered.literal_spans);
     encoded.input_ids = std::move(tokenized.input_ids);
     if (encoded.input_ids.size() == maximum_tokens) { return encoded; }
+    if (rendered.memory_query) {
+        const auto& begin = tokenized.boundaries.at(tokenized.boundaries.size() - 2);
+        const auto& end = tokenized.boundaries.back();
+        if (begin.exact_frontier && end.exact_frontier &&
+            *begin.exact_frontier < *end.exact_frontier) {
+            encoded.memory_query = TokenSpan{*begin.exact_frontier,
+                                            *end.exact_frontier - *begin.exact_frontier};
+        }
+    }
     std::size_t boundary_index = 0;
     const auto to_frontier     = [](std::size_t frontier, std::string_view kind) {
         if (frontier > std::numeric_limits<std::uint32_t>::max()) {
@@ -1677,8 +1811,20 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
             .frame_index = run.frame_index,
         });
     }
+    if (rendered.memory_query) { boundary_index += 2; }
     if (boundary_index != tokenized.boundaries.size()) {
         throw std::logic_error("rendered token boundary result count changed during encoding");
+    }
+    if (work && media_identities_ok) {
+        work->prompt.text = rendered.text;
+        work->prompt.media.clear();
+        work->prompt.media.reserve(encoded.media_token_runs.size());
+        for (std::size_t i = 0; i < encoded.media_token_runs.size(); ++i) {
+            auto span = incoming_media[i];
+            span.token_begin = encoded.media_token_runs[i].tokens.begin;
+            span.token_end = span.token_begin + encoded.media_token_runs[i].tokens.count;
+            work->prompt.media.push_back(std::move(span));
+        }
     }
     return encoded;
 }
@@ -1977,6 +2123,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     output.input_ids                   = std::move(encoded.input_ids);
     output.rewrite_checkpoint          = encoded.rewrite_checkpoint;
     output.rewrite_execution_frontiers = std::move(encoded.rewrite_execution_frontiers);
+    output.memory_query                = encoded.memory_query;
     output.message_boundaries          = std::move(encoded.message_boundaries);
     output.cache_boundaries            = std::move(encoded.cache_boundaries);
     stats.prompt_tokens                = output.input_ids.size();

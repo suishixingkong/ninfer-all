@@ -1,3 +1,4 @@
+#include "serve/layerwise_request_json.h"
 #include "serve/text_completion.h"
 
 #include "serve/generation_service.h"
@@ -416,6 +417,7 @@ TextCompletionRequest parse_text_completion_request(const Json& body, const Requ
                                                     TextCompletionDialect dialect) {
     if (!body.is_object()) { bad_request("request body must be a JSON object"); }
     TextCompletionRequest output;
+    output.generation.layerwise_query=parse_layerwise_query_policy(body);
     output.response.dialect = dialect;
     // As on Chat Completions, an omitted, null or empty model names the default model.
     if (present(body, "model")) {

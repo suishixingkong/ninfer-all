@@ -4,8 +4,11 @@
 // non-owning views over such buffers. Arena workspace is core/arena.h.
 
 #include <cstddef>
+#include <memory>
 
 namespace ninfer {
+
+namespace core { class ResidentMemorySession; }
 
 class DeviceBuffer {
 public:
@@ -30,6 +33,7 @@ public:
 
 private:
     void require_range(std::size_t byte_offset, std::size_t count, const char* operation) const;
+    std::shared_ptr<core::ResidentMemorySession> resident_session_;
 };
 
 } // namespace ninfer

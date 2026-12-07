@@ -1,7 +1,13 @@
 #include "runtime/contract/lookup_draft.h"
 #include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/program/storage/layerwise_admission.h"
+#ifdef NINFER_KVMEM_QUERY_TEST_HOOKS
+#include "models/qwen3_5/program/query_test_support.h"
+#endif
+#include "kvmem/mean_key_retrieval.hpp"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
+#include "models/qwen3_5/program/native_mtp_boundary.h"
 #include "models/qwen3_5/execution/linear.h"
 #include "core/device.h"
 #include "ninfer/ops/gdn_replay.h"
@@ -9,6 +15,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scalar.h"
+#include "ninfer/ops/position.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/speculative_round.h"
 
@@ -26,12 +33,12 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
-DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
+DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state,bool independent_logical_ring=false) {
     if (!state.execution.io.dflash_decode) {
         throw std::logic_error("DFlash prefill controls are unavailable");
     }
     return dflash_feature_sink(
-        state, [&state](const Tensor& features, const Tensor& positions, bool rewrite_checkpoint) {
+        state, [&state,independent_logical_ring,next=state.text_kv_base](const Tensor& features, const Tensor& positions, bool rewrite_checkpoint) mutable {
             auto& frame  = *state.execution.io.dflash_decode;
             Tensor count = frame.append_counts.slice(0, 0, 1);
             Tensor lane  = frame.state_destination_slots.slice(0, 0, 1);
@@ -43,7 +50,14 @@ DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
             ops::set_i32_scalar(lane, state.state_destination_slot, state.execution.device.stream);
             ops::set_i32_scalar(row, state.dflash_kv_table_row, state.execution.device.stream);
             const auto exact = static_cast<std::uint32_t>(features.ne[1]);
-            dflash_append_context(state, features, positions, count, lane, row, {exact, exact});
+            Tensor native_positions=positions;
+            if (independent_logical_ring) {
+                // Layerwise target stripes have compact addresses; the draft
+                // ring owns the original logical clock independently.
+                ops::fill_i32_positions(native_positions,static_cast<std::int32_t>(next),state.execution.device.stream);
+                next+=exact;
+            }
+            dflash_append_context(state, features, native_positions, count, lane, row, {exact, exact});
             (void)rewrite_checkpoint;
         });
 }
@@ -54,6 +68,7 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          const ops::SamplingConfig* sampling,
                          const ops::SamplingConfig* draft_sampling, std::int32_t state_source_slot,
                          std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent) {
+    card.set_memory_statistics(execution.memory_statistics);
     card.set_sampling(sampling);
     card.set_proposal_sampling(draft_sampling);
     card.set_linear_state_slots(state_source_slot, state_destination_slot);
@@ -93,6 +108,12 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                                       std::uint32_t nominal_length,
                                       std::optional<std::uint32_t> split_frontier,
                                       bool finalize_at_end) {
+    return prefill_text_chunk(state,ids,nominal_length,split_frontier,finalize_at_end,nullptr);
+}
+PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const TokenId> ids,
+                                      std::uint32_t nominal_length,
+                                      std::optional<std::uint32_t> split_frontier,
+                                      bool finalize_at_end,const CurrentLayerQueryBoundary* boundary) {
     TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                      state.text_kv, state.execution.linear_attention, state.execution.io,
                      state.execution.prefill_hidden, state.execution.prefill_chunk,
@@ -100,6 +121,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                      state.drafter ? state.mtp_kv : qwen3_5::PagedKVCacheView{},
                      &state.text_cache, state.drafter ? state.mtp_cache : nullptr);
     card.set_stage_runtime(state.execution.stages);
+    card.set_current_layer_query_boundary(boundary);
     card.set_expert_runtime(state.execution.experts);
     card.set_steering(state.execution.steering);
     card.set_rope_yarn(state.execution.rope_yarn);
@@ -108,6 +130,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                         state.state_source_slot, state.state_destination_slot,
                         state.mtp_proposal_extent);
     card.set_readout(state.readout_count);
+    card.set_cache_position_shift(state.cache_position_shift);
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
@@ -117,18 +140,33 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     if (state.first_token) { card.set_first_token_hook(state.first_token); }
     const std::span<const int> prompt(ids.data(), ids.size());
     if (state.dflash != nullptr && state.drafter) {
-        DFlashFeatureSink sink = make_dflash_prefill_sink(state);
+        const bool independent=boundary && state.execution.parameters.model.config().draft &&
+            state.execution.parameters.model.config().draft->dflash2.has_value();
+        DFlashFeatureSink sink = make_dflash_prefill_sink(state,independent);
         return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
                                   sink);
     }
     return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end);
 }
 
+PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state,const PreparedPromptData& prompt,
+    VisionPrefillSession& vision,std::uint32_t count,std::optional<std::uint32_t> split,bool finalize) {
+    return prefill_multimodal_chunk(state,prompt,vision,count,split,finalize,nullptr);
+}
+
 PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
                                             VisionPrefillSession& vision,
                                             std::uint32_t nominal_length,
                                             std::optional<std::uint32_t> split_frontier,
-                                            bool finalize_at_end) {
+                                            bool finalize_at_end,const CurrentLayerQueryBoundary* boundary) {
+    return prefill_positioned_chunk(state,prompt,&vision,nominal_length,split_frontier,finalize_at_end,boundary);
+}
+
+PrefillChunkResult prefill_positioned_chunk(PrefillContext& state, const PreparedPromptData& prompt,
+                                            VisionPrefillSession* vision,
+                                            std::uint32_t nominal_length,
+                                            std::optional<std::uint32_t> split_frontier,
+                                            bool finalize_at_end,const CurrentLayerQueryBoundary* boundary) {
     TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                      state.text_kv, state.execution.linear_attention, state.execution.io,
                      state.execution.prefill_hidden, state.execution.prefill_chunk,
@@ -136,6 +174,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
                      state.drafter ? state.mtp_kv : qwen3_5::PagedKVCacheView{},
                      &state.text_cache, state.drafter ? state.mtp_cache : nullptr);
     card.set_stage_runtime(state.execution.stages);
+    card.set_current_layer_query_boundary(boundary);
     card.set_expert_runtime(state.execution.experts);
     card.set_steering(state.execution.steering);
     card.set_rope_yarn(state.execution.rope_yarn);
@@ -144,17 +183,37 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
                         state.state_source_slot, state.state_destination_slot,
                         state.mtp_proposal_extent);
     card.set_readout(state.readout_count);
+    card.set_cache_position_shift(state.cache_position_shift);
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
     if (state.dflash != nullptr && state.drafter) {
-        DFlashFeatureSink sink = make_dflash_prefill_sink(state);
-        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision,
+        const bool independent=boundary && state.execution.parameters.model.config().draft &&
+            state.execution.parameters.model.config().draft->dflash2.has_value();
+        DFlashFeatureSink sink = make_dflash_prefill_sink(state,independent);
+        return card.prefill_positioned_chunk(prompt, state.text_kv_base, nominal_length, vision,
                                   finalize_at_end, sink);
     }
-    return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision, finalize_at_end);
+    return card.prefill_positioned_chunk(prompt, state.text_kv_base, nominal_length, vision, finalize_at_end);
+}
+
+PrefillChunkResult prefill_composed_chunk(PrefillContext& state,std::span<const TokenId> ids,
+    std::uint32_t begin,const Tensor& embeddings,std::span<const std::int32_t> positions,
+    std::int32_t delta,const CurrentLayerQueryBoundary* boundary) {
+    if (state.drafter || state.sampling || state.rewrite_checkpoint_hidden || state.readout_count || state.first_token)
+        throw std::logic_error("private composed prefill cannot publish public/auxiliary outputs");
+    TextContext card(state.execution.device,state.execution.parameters,state.execution.work,
+        state.text_kv,state.execution.linear_attention,state.execution.io,state.execution.prefill_hidden,
+        state.execution.prefill_chunk,begin,{},&state.text_cache,nullptr);
+    card.set_stage_runtime(state.execution.stages);card.set_current_layer_query_boundary(boundary);
+    card.set_expert_runtime(state.execution.experts);card.set_rope_yarn(state.execution.rope_yarn);
+    configure_text_card(card, state.execution, nullptr, nullptr,
+                        state.state_source_slot, state.state_destination_slot, 0);
+    card.set_cache_position_shift(state.cache_position_shift);
+    if (state.take_layer_ready) card.set_layer_ready(state.take_layer_ready());
+    return card.prefill_composed_chunk(ids,begin,embeddings,positions,delta);
 }
 
 void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prompt,
@@ -740,8 +799,11 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                            prompt_tokens + (initial_mtp_extent == 0 ? 0U : initial_mtp_extent - 1U))
             : speculative_backend == SpeculativeBackend::DFlash ? prompt_tokens
                                                                 : 0U;
-        ensure_sequence_kv_mapped(sequence, prompt_tokens, backend_materialized);
-        request.grammar  = request_plan.grammar;
+        if (!kvmem_window_tokens) {
+            ensure_sequence_kv_mapped(sequence, prompt_tokens, backend_materialized);
+        }
+        request.grammar              = request_plan.grammar;
+        request.suppressed_tool_open = request_plan.suppressed_tool_open;
         request.logprobs = request_plan.logprobs;
         request.readout_tokens = request_plan.readout_tokens;
         request.branches       = request_plan.branches;
@@ -756,6 +818,9 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         request.pending              = {};
         request.publish_continuation = request_plan.summary.publish_continuation &&
                                        request_plan.drafting && !request_plan.branches;
+        request.allow_memory_reuse = request_plan.allow_memory_reuse;
+        request.memory_payload_reservation = request_plan.memory_payload_reservation;
+        request.memory_payload_envelope = request_plan.memory_payload_envelope;
         sequence.mtp_draft_count     = 0;
         sequence.mtp_drafts_pending  = false;
         sequence.tail_hidden_valid   = base == prompt_tokens && sequence.tail_hidden_valid;
@@ -765,6 +830,45 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         sequence.rebuild_work       = request_plan.root_rebuild_work;
         sequence.rebuild_tail_begin = request_plan.root_rebuild_tail_begin;
 
+        if (kvmem_window_tokens) {
+            const auto observed = request.allow_memory_reuse ? memory_observed_prefix(staged.prompt) : 0U;
+            if (staged.memory_restore_frontier != 0) {
+                if (!restore_memory_history(sequence, staged)) {
+                    // Admission still reports the quoted prefix; recompute it silently
+                    // under the already reserved full-prefill service/resource budget.
+                    staged.hidden_replay_tokens = staged.memory_restore_frontier;
+                }
+            }
+            sequence.window.reuse_anchor = request.allow_memory_reuse
+                ? memory_reuse_anchor(staged.prompt, staged.cursor, observed) : 0U;
+            if (sequence.window.reuse_anchor && sequence.window.reuse_anchor == staged.cursor)
+                capture_memory_anchor(sequence, 0);
+            sequence.window.publication_order = request_plan.publication_order;
+            sequence.window.update_session_index = staged.prompt.context_cache.update_session_index;
+            if (kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise)
+                sequence.window.media_pages.clear();
+            else sequence.window.media_pages = memory_image_pages(staged.prompt);
+            sequence.window.graph.reserve_extra(sequence.window.feedback.snapshot().bytes());
+            sequence.window.feedback.finish_output();
+            sequence.window.graph.include_feedback(sequence.window.feedback.snapshot().bytes());
+            sequence.window.output_begin=staged.prompt_tokens;
+            std::vector<kvmem::GraphMessageSpan> graph_messages;
+            for(const auto& span:staged.prompt.memory_messages)
+                graph_messages.push_back({span.begin,span.begin+span.count,true});
+            if(staged.prompt.memory_input_end)
+                graph_messages.push_back({staged.prompt.memory_input_end,capacity,false});
+            sequence.window.graph.set_messages(graph_messages);
+            const auto tail=staged.prompt.memory_messages.empty() ? 0 : staged.prompt.memory_messages.back().begin;
+            sequence.window.capture_plan=kvmem::CheckpointCapturePlan(staged.cursor,sequence.window.coverage.policy().interval,staged.prompt.memory_root_end,tail);
+            sequence.window.request_messages=sequence.window.graph.messages;
+            sequence.window.think_open=staged.prompt.memory_think_open;
+            sequence.window.think_close=staged.prompt.memory_think_close;
+            sequence.window.attention_scope={staged.prompt.starts_in_reasoning,0};
+            // Preparation admitted the complete detached restore and its peak
+            // before this function changed the native state/ledger. Publication
+            // cannot perform another capacity refusal after those mutations.
+            if(!sequence.window.statistics) ++memory_history_misses;
+        }
         if (staged.disk_restore_frontier != 0) {
             bool restored = false;
             try {
@@ -782,8 +886,12 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
             }
         }
 
+        const auto planned_reuse = staged.memory_restore_frontier ? staged.memory_restore_frontier
+                                 : staged.disk_restore_frontier ? staged.disk_restore_frontier : staged.base;
+        staged.actual_reused_prompt_tokens = planned_reuse - std::min(planned_reuse, staged.hidden_replay_tokens);
         staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
         request.lifecycle = Lifecycle::Prefilling;
+        activate_layerwise_request(sequence,request,request_plan.summary.effective_output_tokens);
     } catch (...) {
         try {
             device.synchronize();
@@ -976,6 +1084,105 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 
     try {
         timing.resume_submit();
+        // Verification owns these columns. Refresh them before either the
+        // temporary reconstruction commit or the final accepted-prefix commit.
+        read_memory_candidates();
+        // A renderer reconstruction boundary can fall inside a licensed speculative
+        // span. Materialize that exact state from the existing replay records once,
+        // then restore the base and perform the ordinary full accepted-prefix fold.
+        // No draft beyond the Frontend's licensed prefix enters this checkpoint.
+        if (kvmem_window_tokens && speculative_backend == SpeculativeBackend::Mtp) {
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                auto& sequence = active_sequence(lanes[row]);
+                auto& request = requests[lanes[row]];
+                const auto& pending = request.pending;
+                if (cancelled[row] || !request.allow_memory_reuse || sequence.state.fork_pending) continue;
+                const auto committed = accepted_tokens[row];
+                const auto target = prefix_execution_splits[row]
+                    ? pending.base_S + *prefix_execution_splits[row]
+                    : sequence.window.reconstruction_frontier;
+                if (!target || target <= pending.base_E || target > pending.base_E + committed) continue;
+                const auto columns = target - pending.base_E;
+                const auto selectors = state_selectors(sequence);
+                const auto bytes = state_images->host_layout().image_bytes;
+                std::shared_ptr<PinnedHostBuffer> original_state;
+                try {
+                    checkpoint_memory_room(sequence.window, bytes);
+                    original_state = memory_checkpoint_pool->acquire(bytes);
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "KVMEM_REWRITE capture skipped: %s\n", error.what());
+                    sequence.window.reconstruction_frontier = 0;
+                    continue;
+                }
+                std::array<std::byte*, 1> destination{static_cast<std::byte*>(original_state->data())};
+                state_images->copy_to_host_segments(selectors.source, destination, bytes, compute_streams);
+                device.synchronize();
+                auto original_identity = sequence.prefix_identity;
+                auto original_digests = sequence.prefix_digests;
+                const auto ledger_size = sequence.ledger.size();
+                const auto mean = sequence.window.statistics->mean_checkpoint(pending.base_E);
+                const auto original_stamp = sequence.window.stamp;
+                auto original_graph = sequence.window.graph;
+                auto original_feedback = sequence.window.feedback;
+                const auto original_attention_scope = sequence.window.attention_scope;
+                const auto restore_base = [&] {
+                    std::array<const std::byte*, 1> source{static_cast<const std::byte*>(original_state->data())};
+                    state_images->copy_from_host_segments(source, bytes, selectors.source, compute_streams);
+                    device.synchronize();
+                    sequence.ledger.resize(ledger_size);
+                    sequence.prefix_identity = original_identity;
+                    sequence.prefix_digests = original_digests;
+                    sequence.text_kv_valid = pending.base_E;
+                    sequence.mtp_kv_valid = pending.base_E;
+                    sequence.window.statistics->truncate_to(pending.base_E);
+                    sequence.window.statistics->restore_mean_checkpoint(pending.base_E, mean);
+                    sequence.window.selector->truncate_to(pending.base_E);
+                    sequence.window.statistics_frontier = pending.base_E;
+                    sequence.window.stamp = original_stamp;
+                    // The temporary prefix contributes attention just like a
+                    // final commit. Discard it before accepting the full span.
+                    sequence.window.graph = std::move(original_graph);
+                    sequence.window.feedback = std::move(original_feedback);
+                    sequence.window.attention_scope = original_attention_scope;
+                };
+                try {
+                    // Records use the original batch row index. Zero-column in-place
+                    // rows leave other lanes untouched while preserving that index.
+                    auto capture_rows = fold_rows;
+                    for (std::size_t other = 0; other < lanes.size(); ++other) {
+                        capture_rows[other].destination_state_slot = capture_rows[other].source_state_slot;
+                        capture_rows[other].commit_columns = 0;
+                    }
+                    capture_rows[row].commit_columns = static_cast<std::int32_t>(columns);
+                    const std::span<const ops::GdnReplayFoldRow> capture_span(capture_rows.data(), lanes.size());
+                    for (std::size_t shard = 0; shard < state_images->shard_count(); ++shard) {
+                        RankBinding bind(device, state_images->shard(shard).rank);
+                        auto& fold = shard == 0 ? *replay_fold : *extra_replay_fold[shard - 1];
+                        fold.execute(capture_span, static_cast<std::int32_t>(record_width),
+                                      compute_streams[state_images->shard(shard).rank]);
+                    }
+                    device.synchronize();
+                    const auto* tokens = mtp_host_egress->licensed_tokens.data() + row * record_width;
+                    sequence.ledger.insert(sequence.ledger.end(), tokens, tokens + committed);
+                    commit_generated_prefix_identity(sequence, pending.base_S,
+                        std::span<const TokenId>(tokens, committed), prefix_execution_splits[row]);
+                    commit_memory_candidates(sequence, pending.base_E, target,
+                        static_cast<std::uint32_t>(row) * record_width, record_width);
+                    sequence.text_kv_valid = target;
+                    sequence.mtp_kv_valid = target;
+                    const auto frame = io.mtp_decode->verification_view(verify_drafts);
+                    auto hidden = frame.target_hidden.slice(2, static_cast<std::int32_t>(row), 1)
+                        .slice(1, static_cast<std::int32_t>(columns) - 1, 1)
+                        .view({dimension(parameters.model.config().text.hidden_size), 1});
+                    copy_tail(sequence, hidden);
+                    capture_memory_rewrite(sequence, KvmemCheckpointKind::Reconstruction);
+                } catch (...) {
+                    restore_base();
+                    throw;
+                }
+                restore_base();
+            }
+        }
         if (hold_span != 0) {
             const std::span<const ops::GdnReplayFoldRow> span(hold_rows.data(), hold_span);
             {
@@ -1087,7 +1294,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             std::array<std::uint32_t, kMaximumConcurrency> append_counts{};
             std::size_t append_size = 0;
             for (std::size_t row = 0; row < lanes.size(); ++row) {
-                if (!cancelled[row] && terminal[row]) {
+                const bool paired_ring=speculative_backend==SpeculativeBackend::DFlash2 &&
+                    active_sequence(lanes[row]).window.layerwise_request;
+                if (!cancelled[row] && (terminal[row] || paired_ring)) {
                     append_lanes[append_size]  = lanes[row];
                     append_starts[append_size] = requests[lanes[row]].pending.base_E;
                     append_counts[append_size] = accepted_tokens[row];
@@ -1178,7 +1387,14 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence = active_sequence(lanes[row]);
             RequestControl& request = requests[lanes[row]];
+            if (sequence.window.layerwise_request && kvmem_options.verify_transfers && ngram_draft_window)
+                std::fprintf(stderr,"KVMEM_LAYERWISE_NGRAM_RESOLVE session=%llu h=%u physical_width=%u licensed=%u consumed=%u cancelled=%u terminal=%u\n",
+                    static_cast<unsigned long long>(sequence.window.stamp.session.id),request.pending.base_E,
+                    request.pending.record_width,request.pending.produced,cancelled[row]?0u:accepted_tokens[row],
+                    unsigned(cancelled[row]),unsigned(terminal[row]));
             if (cancelled[row]) {
+                if (sequence.window.layerwise_request) sequence.window.layerwise_request->discard_output();
+                retain_memory_history(sequence, request);
                 if (!clear_lane_strict(sequence, request)) {
                     throw std::logic_error("cancelled speculative lane is not strictly releasable");
                 }
@@ -1187,6 +1403,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 
             const PendingCandidate pending = request.pending;
             const std::uint32_t committed  = accepted_tokens[row];
+            commit_memory_candidates(sequence, pending.base_E, pending.base_E + committed,
+                                     static_cast<std::uint32_t>(row) * width, width);
             settle_state_fork(sequence);
             const TokenId* token_base =
                 speculative_backend == SpeculativeBackend::Mtp
@@ -1231,12 +1449,20 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                     }
                 }
             } else {
+                const bool paired_ring=speculative_backend==SpeculativeBackend::DFlash2 && sequence.window.layerwise_request;
                 sequence.dflash_context_frontier =
-                    terminal[row] ? sequence.execution_frontier : pending.base_E;
+                    (terminal[row] || paired_ring) ? sequence.execution_frontier : pending.base_E;
             }
 
             commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+            if (sequence.window.layerwise_request) {
+                if (speculative_backend==SpeculativeBackend::DFlash2)
+                    sequence.window.layerwise_request->accept_output_tokens(sequence.window.stamp,
+                        std::span<const TokenId>(sequence.ledger.data()+pending.base_E,committed));
+                else sequence.window.layerwise_request->accept_output(sequence.window.stamp,committed);
+            }
             trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+            capture_memory_reconstruction_if_ready(sequence);
             if (terminal[row]) {
                 request.lifecycle = Lifecycle::Finishable;
             } else {
@@ -1252,6 +1478,24 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     return timing.finish();
 }
 
+void RequestControl::snapshot_prefill_timings() noexcept {
+    if (!prefill) { return; }
+    const auto& staged = *prefill;
+    const double vision_seconds = staged.vision ? staged.vision->elapsed_seconds() : 0.0;
+    timings.vision_seconds  = vision_seconds;
+    timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_seconds);
+    if (staged.vision) {
+        const execution::VisionOverlayWindowStats overlay = staged.vision->overlay_stats();
+        timings.overlay_windows           = overlay.windows;
+        timings.overlay_exclusive_windows = overlay.exclusive_windows;
+        timings.overlay_window_seconds    = overlay.window_seconds;
+        timings.overlay_evict_seconds     = overlay.evict_seconds;
+        timings.overlay_restore_seconds   = overlay.restore_seconds;
+        timings.overlay_evicted_bytes     = overlay.evicted_bytes;
+        timings.overlay_staged_bytes      = overlay.staged_bytes;
+    }
+}
+
 runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                                         RequestControl& request,
                                                         runtime::ExecutionTiming* failed_timing,
@@ -1262,14 +1506,16 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     }
 
     RequestControl::Prefill& staged = *request.prefill;
+    staged.waiting_for_storage = false;
     if (staged.pending_capture_offer != 0) {
         throw std::logic_error("prefill cannot advance while a capture offer is pending");
     }
     const runtime::BeginSummary summary{
         .prompt_tokens        = staged.prompt_tokens,
-        .reused_prompt_tokens = staged.disk_restore_frontier != 0 ? staged.disk_restore_frontier
+        .reused_prompt_tokens = staged.memory_restore_frontier != 0 ? staged.memory_restore_frontier
+                              : staged.disk_restore_frontier != 0 ? staged.disk_restore_frontier
                                                                   : staged.base,
-        .prefix_reuse_path    = staged.reuse};
+        .prefix_reuse_path    = staged.reported_reuse_path};
     std::uint32_t processed_prompt_tokens = 0;
     // After a failed disk restore the admitted prefix is recomputed without being reported.
     const auto reported_tokens = [&staged, &processed_prompt_tokens] {
@@ -1279,6 +1525,11 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     };
     const auto started                    = Clock::now();
     try {
+        if (auto* owner=sequence.window.layerwise_request.get();owner && !owner->progress_pressure()) {
+            staged.waiting_for_storage=true;
+            staged.elapsed_seconds+=std::chrono::duration<double>(Clock::now()-started).count();
+            return runtime::PrefillStepResult{.summary=summary,.timing=timing.finish()};
+        }
         if (staged.batched) {
             // A batched pass has computed the rest of the prompt (advance_prefill_batch), or a
             // branched read's prompt part and next branches.
@@ -1334,6 +1585,53 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // Prefill attention addresses its KV through the shared step table-row scalars. Another
         // lane's staging or capture can rebind them between this lane's steps, so every step
         // binds its own rows before any Prefill or MTP-bridge work.
+        const auto query = memory_query_span(staged.prompt);
+        prepare_memory_statistics(sequence, static_cast<std::uint32_t>(query.begin),
+                                   static_cast<std::uint32_t>(query.begin + query.count),staged.prompt_tokens);
+        if(kvmem_window_tokens && kvmem_options.recall_strategy==kvmem::RecallStrategy::Legacy &&
+            kvmem_options.verify_transfers && staged.cursor==
+            std::max({staged.base,staged.memory_restore_frontier,staged.disk_restore_frontier})) {
+            const auto plan=kvmem::streaming_query_replay_plan({query.begin,query.begin+query.count},query.begin,
+                staged.prompt_tokens,kvmem_options.query_replay_max_tokens,64,
+                std::min<uint64_t>((query.begin+63)/64,kvmem_options.selected_tokens/64),
+                kvmem_window_tokens/64,backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0);
+            const auto workspace=backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0;
+            const bool resident=sequence.window.removed_tokens==0 &&
+                std::uint64_t(staged.prompt_tokens)+workspace<=kvmem_window_tokens;
+            const char* path=!query.count || sequence.window.query_replayed ? "append_pressure" :
+                resident ? "all_resident" : !plan.admitted ? "query_replay_skipped" : "query_probe";
+            std::fprintf(stderr,"KVMEM_PREFILL_PLAN path=%s reason=%s query_begin=%llu query_end=%llu planned_replay_rows=%llu replay_cap=%u capture_query=%u\n",
+                path,plan.reason,static_cast<unsigned long long>(query.begin),
+                static_cast<unsigned long long>(query.begin+query.count),
+                static_cast<unsigned long long>(memory_query_probe(sequence,staged.prompt_tokens) ? plan.end-plan.begin : 0),
+                kvmem_options.query_replay_max_tokens,sequence.window.query_capture ? 1U : 0U);
+            if (const auto input = request.allow_memory_reuse ? memory_input_reuse_frontier(staged.prompt) : 0U)
+                std::fprintf(stderr, "KVMEM_INPUT_REUSE_PLAN frontier=%u fallback=%u prompt=%u\n",
+                    input, staged.prompt.identity.rewrite_checkpoint->frontier, staged.prompt_tokens);
+        }
+        auto step_tokens = kvmem_window_tokens
+            ? prefill_chunk - staged.cursor % prefill_chunk : prefill_chunk;
+        if (kvmem_window_tokens && !sequence.window.layerwise_request) {
+            const auto lead = staged.prepare_mtp && staged.initial_mtp_extent
+                ? staged.initial_mtp_extent - 1U : 0U;
+            if (staged.prompt_tokens - staged.cursor <= step_tokens) {
+                step_tokens = std::min(step_tokens, kvmem_options.reserve_tokens - lead);
+            }
+            const auto chunk_end = std::min(staged.prompt_tokens, staged.cursor + step_tokens);
+            const auto mapped_end = std::min(capacity, chunk_end +
+                (chunk_end == staged.prompt_tokens ? lead : 0U));
+            if (!prepare_window(sequence, staged.cursor, mapped_end, false, true)) {
+                staged.waiting_for_storage = true;
+                staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
+                return runtime::PrefillStepResult{.summary = summary, .timing = timing.finish()};
+            }
+            if (memory_io && !kvmem_options.disk_bytes && chunk_end < staged.prompt_tokens) {
+                // Current records are ready. Overlap next-chunk first touch with this
+                // GPU forward; prepare_window joins and publishes before later use.
+                (void)prepare_memory_append(sequence, chunk_end,
+                    std::min(staged.prompt_tokens, chunk_end + prefill_chunk), true);
+            }
+        }
         bind_sequence_kv(sequence);
         StateImageSelectors selectors = state_selectors(sequence);
         // Hybrid prefix cache taps (docs/maintainer/hybrid-prefix-cache-spec.md §7.1): an exact tap
@@ -1392,6 +1690,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             schedule_state.draft_sampling = static_cast<const ops::SamplingConfig*>(
                 draft_sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1).data);
         }
+        schedule_state.cache_position_shift = sequence.window.removed_tokens;
+        set_device_i32(io.rope_delta, sequence.rope_delta +
+            checked_i32(sequence.window.removed_tokens, "prefill cache shift"));
+        schedule_state.execution.memory_statistics = memory_statistics ? &*memory_statistics : nullptr;
         // The first pass after a Host restore waits for each layer's copies (hybrid spec §6.5).
         // The chunk function takes the events itself: they are a view into the landing batch, and
         // the KV commits between chunks (the MTP bridge's among them) poll the cache, which frees
@@ -1407,7 +1709,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // prompt's end (its MTP pass or bridge and the initial proposals) finishes behind it, and
         // the initial drafts are taken when the lane's first round needs them. A Vision prompt's
         // media and pipeline stages wait for everything.
-        const bool early_token = !staged.vision && stage_runtime == nullptr;
+        // KVMem first-token overlap is deferred until its feedback/replay boundary is adapted.
+        const bool early_token = !kvmem_window_tokens && !staged.vision && stage_runtime == nullptr;
         bool token_left        = false;
         const auto send_first_token = [&] {
             copy_round_token();
@@ -1458,10 +1761,48 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             staged.mtp_bridge = MtpBridgeMode::None;
         }
 
-        if (staged.cursor < staged.prompt_tokens) {
-            std::uint32_t nominal = std::min(prefill_chunk, staged.prompt_tokens - staged.cursor);
-            // A cap only shortens the step: the chunk's workspace and reservation stay planned.
-            // A media item's span decides its own step.
+        bool layerwise_query_finalized=false;
+        if (sequence.window.layerwise_request &&
+            (staged.layerwise_query || sequence.window.layerwise_request->query_due())) {
+            auto& native=*sequence.window.layerwise_request;
+            const auto begin=staged.cursor;
+            if (!staged.layerwise_query && !native.query_refresh_required()) {
+                native.prepare_no_refresh_query();
+            } else {
+            if (!staged.layerwise_query) {
+                if (speculative_backend==SpeculativeBackend::Mtp &&
+                    kvmem_options.layerwise_mtp_history==kvmem::LayerwiseMtpHistory::UpstreamGlobal &&
+                    native.prepare_mtp_probe_window()) {
+                    auto accepted=capture_memory_checkpoint(sequence,NativeLayerwiseCheckpointRole::ProbeResident);
+                    memory_checkpoint_slot(sequence.window,KvmemCheckpointKind::PromptTail)=std::move(accepted);
+                    sequence.window.execution_checkpoint=memory_checkpoint_slot(sequence.window,KvmemCheckpointKind::PromptTail);
+                    bind_sequence_kv(sequence);schedule_state.text_kv=text_kv_view(sequence);
+                    schedule_state.mtp_kv=mtp_kv_view(sequence);
+                }
+                std::shared_ptr<KvmemPrefixCheckpoint> source;
+                for (const auto kind:checkpoint_kinds(sequence.window)) {
+                    const auto& candidate=memory_checkpoint_slot(sequence.window,kind);
+                    if (candidate && candidate->prefix.size()==begin && complete_memory_checkpoint(sequence,*candidate)) {source=candidate;break;}
+                }
+                auto resources=native.options().query;resources.envelope=native.plan().envelope();
+                begin_layerwise_query(sequence,request,schedule_state,
+                    sequence.window.layer_views.feedback->output->request,std::move(source),std::move(resources));
+            }
+            (void)staged.layerwise_query->advance(schedule_state);
+            if (!staged.layerwise_query->complete()) {
+                staged.elapsed_seconds+=std::chrono::duration<double>(Clock::now()-started).count();
+                return runtime::PrefillStepResult{.summary=summary,.timing=timing.finish()};
+            }
+            staged.layerwise_query->accept();staged.layerwise_query.reset();
+            processed_prompt_tokens=staged.cursor-begin;layerwise_query_finalized=true;
+            }
+        }
+        if (layerwise_query_finalized) {
+            // Native owner already copied the actual final normalized hidden
+            // and sampled once; common request completion below owns its token.
+        } else if (staged.cursor < staged.prompt_tokens) {
+            std::uint32_t nominal =
+                std::min(step_tokens, staged.prompt_tokens - staged.cursor);
             if (max_tokens != 0 && !staged.vision) { nominal = std::min(nominal, max_tokens); }
             mark_workspace_usage(staged.prepare_mtp ? workspace_plan.mtp_prefill
                                                     : workspace_plan.text_prefill);
@@ -1471,7 +1812,19 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             std::uint32_t remaining          = nominal;
             std::uint32_t final_chunk_tokens = 0;
             bool finalized                   = false;
+            bool first_pass_finalized        = false;
             while (remaining != 0) {
+                // An accepted ordinary tile can reach A inside this native
+                // step. Yield to the Query dispatcher at the next entry; its
+                // full atomic evaluation cannot use the remaining tile credit.
+                // A prepared no-refresh Query already owns its complete frame
+                // and must keep consuming that frame through this loop.
+                if (auto* native=sequence.window.layerwise_request.get();
+                    native && native->query_due() && !native->pending_native()) {
+                    staged.elapsed_seconds+=std::chrono::duration<double>(Clock::now()-started).count();
+                    return runtime::PrefillStepResult{.summary=summary,
+                        .processed_prompt_tokens=reported_tokens(),.timing=timing.finish()};
+                }
                 schedule_state.text_kv_base           = staged.cursor;
                 selectors                             = state_selectors(sequence);
                 schedule_state.state_source_slot      = selectors.source;
@@ -1491,7 +1844,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
 
                 // A branched read never samples its prompt: its branches run in shared passes.
                 const bool final_candidate = staged.cursor + remaining == staged.prompt_tokens &&
-                                             request.branches == nullptr;
+                                             request.branches == nullptr &&
+                                             !memory_query_probe(sequence, staged.prompt_tokens);
                 const std::optional<std::uint32_t> capture_frontier =
                     staged.next_capture < staged.capture_groups.size()
                         ? std::optional<std::uint32_t>(
@@ -1503,11 +1857,17 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // it keys resume points by content and splits only at its own exact taps, so
                 // each split would be a whole extra pass over the model for nothing.
                 const auto& rewrite_frontiers = staged.prompt.identity.rewrite_execution_frontiers;
-                const auto rewrite_split =
+                auto rewrite_split =
                     hybrid_lane != nullptr && hybrid_lane->active
                         ? rewrite_frontiers.end()
                         : std::upper_bound(rewrite_frontiers.begin(), rewrite_frontiers.end(),
                                            staged.cursor);
+                // These are optional native checkpoint cuts, not Query
+                // coordinates. The layerwise Window only seals intermediate
+                // accepted prefixes at native block boundaries. Its earlier
+                // qualified rewrite source is captured separately below.
+                if (sequence.window.layerwise_request)
+                    while (rewrite_split!=rewrite_frontiers.end() && *rewrite_split%64) ++rewrite_split;
                 if (rewrite_split != rewrite_frontiers.end() &&
                     (!split_frontier || *rewrite_split < *split_frontier)) {
                     split_frontier = *rewrite_split;
@@ -1586,24 +1946,65 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 }
                 schedule_state.drafter = drafter && !skip_expired_dflash;
                 execution::PrefillChunkResult result;
+                bool layerwise_auxiliary_scratch=false;
                 timing.pause();
                 try {
-                if (staged.vision) {
-                    if (!workspace_plan.vision) {
-                        throw std::logic_error("active Vision prefill lost its workspace plan");
+                    auto* layerwise=sequence.window.layerwise_request.get();
+                    auto length=remaining;
+                    if (layerwise) {
+                        const auto desired=split_frontier?std::min(length,*split_frontier-staged.cursor):length;
+                        length=layerwise->admit_prefill(desired);
+                        if (!length && layerwise->pressure_pending()) {
+                            release_in_pass();
+                            schedule_state.gdn_taps = {};
+                            const auto progressed=reported_tokens();
+                            // The engine carries this partial chunk's accepted
+                            // tokens without charging a full extra service unit.
+                            staged.waiting_for_storage=true;
+                            staged.elapsed_seconds+=std::chrono::duration<double>(Clock::now()-started).count();
+                            return runtime::PrefillStepResult{.summary=summary,
+                                .processed_prompt_tokens=progressed,.timing=timing.finish()};
+                        }
+                        if (!length) throw std::logic_error("native layerwise ordinary tile has no complete Window credit: H="+
+                            std::to_string(staged.cursor)+" desired="+std::to_string(desired)+
+                            " split="+std::to_string(split_frontier.value_or(0))+" T="+std::to_string(staged.prompt_tokens)+
+                            " input="+std::to_string(memory_input_frontier)+" rewrite="+std::to_string(memory_rewrite_frontier));
+                        const auto native_rows=staged.vision?
+                            staged.vision->planned_chunk_length(staged.cursor,std::min(length,prefill_chunk)):length;
+                        layerwise->prepare_prefill(staged.cursor,length,native_rows);
+                        length=native_rows;
+                        if (!prepare_window(sequence,staged.cursor,staged.cursor+length,false,false))
+                            throw std::logic_error("synchronous native layerwise append preparation did not complete");
+                        if (staged.prepare_mtp && staged.initial_mtp_extent && final_candidate &&
+                            staged.cursor+length==staged.prompt_tokens) {
+                            const auto local=compact_position(sequence,staged.prompt_tokens);
+                            const auto lead=staged.initial_mtp_extent-1U;
+                            if (!sequence.kv->backend || !backend_kv_cache() ||
+                                backend_kv_cache()->max_context()!=kvmem_window_tokens+64U ||
+                                std::uint64_t(local)+lead>backend_kv_cache()->max_context())
+                                throw std::length_error("native initial MTP proposal lacks its fixed auxiliary scratch");
+                            backend_kv_addresses->ensure_mapped_to_tokens(*sequence.kv->backend,
+                                local+lead,compute_streams);
+                            layerwise_auxiliary_scratch=lead!=0;
+                        }
+                        bind_sequence_kv(sequence);schedule_state.cache_position_shift=sequence.window.removed_tokens;
+                        set_device_i32(io.rope_delta,sequence.rope_delta+checked_i32(sequence.window.removed_tokens,"layerwise cache shift"));
                     }
-                    // An overlay window borrows its encode workspace outside this allocation.
-                    if (workspace_plan.vision_resident) {
-                        mark_workspace_usage(workspace_plan.vision->capacity_bytes);
-                    }
-                    result = execution::prefill_multimodal_chunk(schedule_state, staged.prompt,
-                                                                 *staged.vision, remaining,
-                                                                 split_frontier, final_candidate);
-                } else {
-                    result = execution::prefill_text_chunk(
-                        schedule_state, std::span<const TokenId>(staged.prompt.token_ids),
-                        remaining, split_frontier, final_candidate);
-                }
+                    if (staged.vision) {
+                        if (!workspace_plan.vision) throw std::logic_error("active Vision prefill lost its workspace plan");
+                        if (workspace_plan.vision_resident) mark_workspace_usage(workspace_plan.vision->capacity_bytes);
+                        result=execution::prefill_multimodal_chunk(schedule_state,staged.prompt,*staged.vision,
+                            length,split_frontier,
+                            final_candidate && (!layerwise || staged.cursor+length==staged.prompt_tokens),
+                            layerwise?&layerwise->boundary():nullptr);
+                    } else if (layerwise && staged.prompt.has_media()) {
+                        result=execution::prefill_positioned_chunk(schedule_state,staged.prompt,nullptr,
+                            length,split_frontier,final_candidate && staged.cursor+length==staged.prompt_tokens,
+                            &layerwise->boundary());
+                    } else result=execution::prefill_text_chunk(schedule_state,
+                        std::span<const TokenId>(staged.prompt.token_ids),length,split_frontier,
+                        final_candidate && (!layerwise || staged.cursor+length==staged.prompt_tokens),
+                        layerwise?&layerwise->boundary():nullptr);
                 } catch (...) {
                     release_in_pass();
                     throw;
@@ -1612,9 +2013,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 timing.include(result.timing);
                 timing.resume_post();
                 if (result.processed_tokens == 0 || result.processed_tokens > remaining) {
+                    release_in_pass();
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
-                if (staged.vision) { staged.vision->release_encoded_media_payloads(); }
+                if (staged.vision && !memory_query_probe(sequence, staged.prompt_tokens)) {
+                    staged.vision->release_encoded_media_payloads();
+                }
+                commit_memory_statistics(sequence, staged.cursor,
+                                         staged.cursor + result.processed_tokens);
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
@@ -1625,6 +2031,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     sequence.dflash_context_frontier = staged.cursor;
                 }
                 commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+                if (layerwise_auxiliary_scratch) {
+                    device.synchronize();
+                    backend_kv_addresses->destructive_truncate(*sequence.kv->backend,
+                        compact_position(sequence,sequence.mtp_kv_valid));
+                }
+                if (sequence.window.layerwise_request)
+                    sequence.window.layerwise_request->accept_prefill(staged.cursor-result.processed_tokens,staged.cursor);
 
                 // Prompt transitions are canonical immediately. If this was the first write after
                 // an immutable source, close the Fork before potentially freezing a new rewrite.
@@ -1637,6 +2050,29 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 } else {
                     release_in_pass();
                 }
+                if (memory_frontier && staged.cursor == memory_frontier &&
+                    (!sequence.window.checkpoints.slot(checkpoint_purpose).data ||
+                     sequence.window.checkpoints.slot(checkpoint_purpose).data->prefix.size() != memory_frontier)) {
+                    capture_memory_prefix(sequence, result.processed_tokens, query_checkpoint);
+                }
+                if (memory_rewrite_frontier && staged.cursor == memory_rewrite_frontier &&
+                    (!sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::InputFallback).data ||
+                     sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::InputFallback).data->prefix.size() != memory_rewrite_frontier) &&
+                    (!sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::QueryReplay).data ||
+                     sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::QueryReplay).data->prefix.size() != memory_rewrite_frontier) &&
+                    (!sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::PromptTail).data ||
+                     sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::PromptTail).data->prefix.size() != memory_rewrite_frontier)) {
+                    copy_tail(sequence, prefill_hidden.slice(1,
+                        static_cast<std::int32_t>(result.processed_tokens) - 1, 1));
+                    capture_memory_rewrite(sequence, KvmemCheckpointKind::InputFallback);
+                }
+                if (reuse_anchor && staged.cursor == reuse_anchor)
+                    capture_memory_anchor(sequence, result.processed_tokens);
+                if (kvmem_window_tokens && request.allow_memory_reuse && !result.finalized)
+                    capture_memory_coverage(sequence, result.processed_tokens);
+                if (memory_input_frontier && !input_source_ready && staged.cursor == memory_input_frontier)
+                    capture_memory_input_reuse(sequence, result.processed_tokens, memory_input_frontier,
+                        memory_rewrite_frontier, query_checkpoint || sequence.window.query_replay_active);
                 if (hybrid_lane != nullptr && !result.finalized) {
                     // A branched read's frontier is a tap position too (its branches follow it).
                     hybrid_after_prefill_chunk(sequence, staged.cursor,
@@ -1666,23 +2102,55 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             }
 
             if (!finalized) {
-                if (staged.cursor == staged.prompt_tokens && request.branches == nullptr) {
+                if (staged.cursor == staged.prompt_tokens &&
+                    memory_query_probe(sequence, staged.prompt_tokens)) {
+                    if (rewind_memory_query(sequence)) {
+                        const auto completed = reported_tokens();
+                        staged.cursor = sequence.window.query_begin;
+                        if (staged.vision) staged.vision->rewind(staged.cursor);
+                        staged.hidden_replay_tokens += staged.prompt_tokens - staged.cursor;
+                        staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
+                        return runtime::PrefillStepResult{.summary = summary,
+                            .processed_prompt_tokens = completed, .timing = timing.finish()};
+                    }
+                    // The first pass remains authoritative. Finish from its actual
+                    // hidden state, including the final MTP bridge, without replay.
+                    copy_tail(sequence,prefill_hidden.slice(1,int32_t(final_chunk_tokens)-1,1));
+                    execution::sample_from_hidden(schedule_state,sequence.tail_hidden,
+                        checked_i32(staged.prompt_tokens,"sample position"),ops::kSamplePurposePrefill);
+                    set_device_i32(io.rope_pos,checked_i32(staged.prompt_tokens,"rope position")+sequence.rope_delta);
+                    if(staged.prepare_mtp) {
+                        schedule_state.text_kv_base=staged.prompt_tokens;
+                        execution::mtp_bridge_and_propose(schedule_state,io.token,sequence.tail_hidden,
+                            checked_i32(staged.prompt_tokens-1,"MTP final bridge"),
+                            prompt_rope_position(staged.prompt,staged.prompt_tokens-1),staged.initial_mtp_extent!=0);
+                        sequence.mtp_kv_valid=staged.prompt_tokens;
+                        commit_sequence_kv(sequence,sequence.text_kv_valid,sequence.mtp_kv_valid);
+                    }
+                    finalized=true;
+                    first_pass_finalized=true;
+                }
+                if (!finalized && staged.cursor == staged.prompt_tokens && request.branches == nullptr) {
                     throw std::logic_error("staged prefill reached the prompt without sampling");
                 }
-                staged.elapsed_seconds +=
-                    std::chrono::duration<double>(Clock::now() - started).count();
-                return runtime::PrefillStepResult{
-                    .summary                 = summary,
-                    .processed_prompt_tokens = reported_tokens(),
-                    .timing                  = timing.finish(),
-                };
+                if (!finalized) {
+#ifdef NINFER_KVMEM_QUERY_TEST_HOOKS
+                    query_test_boundary(sequence.lane, sequence.window.query_tokens,
+                        sequence.window.query_end-sequence.window.query_begin,
+                        sequence.window.query_replayed);
+#endif
+                    staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
+                    return runtime::PrefillStepResult{.summary=summary,
+                        .processed_prompt_tokens=reported_tokens(),.timing=timing.finish()};
+                }
             }
             if (staged.cursor != staged.prompt_tokens) {
                 throw std::logic_error("staged prefill sampled before the prompt frontier");
             }
             timing.resume_submit();
-            copy_tail(sequence, prefill_hidden.slice(
-                                    1, static_cast<std::int32_t>(final_chunk_tokens) - 1, 1));
+            if (!first_pass_finalized)
+                copy_tail(sequence, prefill_hidden.slice(
+                    1, static_cast<std::int32_t>(final_chunk_tokens) - 1, 1));
         } else {
             mark_workspace_usage(workspace_plan.ordinary_round);
             if (!sequence.tail_hidden_valid) {
@@ -1701,7 +2169,12 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 mark_workspace_usage(workspace_plan.mtp_prefill);
                 const auto bridge_rope =
                     prompt_rope_position(staged.prompt, staged.prompt_tokens - 1);
-                execution::mtp_bridge_and_propose(
+                if (kvmem_options.recall_strategy==kvmem::RecallStrategy::Layerwise) {
+                    TokenId next;
+                    CUDA_CHECK(cudaMemcpyAsync(&next,io.token.data,sizeof(next),cudaMemcpyDeviceToHost,device.stream));
+                    device.synchronize();
+                    NativeLayerwiseMtpBoundary::rebuild(*this,sequence,schedule_state,next,bridge_rope,staged.initial_mtp_extent!=0);
+                } else execution::mtp_bridge_and_propose(
                     schedule_state, io.token, sequence.tail_hidden,
                     checked_i32(staged.prompt_tokens - 1, "MTP full-prefix bridge position"),
                     bridge_rope, staged.initial_mtp_extent != 0);
@@ -1709,6 +2182,30 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
                 staged.mtp_bridge = MtpBridgeMode::None;
             }
+        }
+
+
+        // Completed probe rows survive replay across prefill steps, even when
+        // query_capture is disabled. Tools/restored continuations have no new rows.
+        // Publish history once after accepted prefill, never during a probe.
+        if (kvmem_options.lrfu && sequence.window.selector &&
+            !sequence.window.selector->retrieval_checkpoint().committed && sequence.window.query_tokens &&
+            sequence.window.query_tokens==sequence.window.query_end-sequence.window.query_begin) {
+            auto& window=sequence.window;
+            score_memory_query(sequence,{},nullptr);
+            const bool committed=window.selector->commit_retrieval_round();
+            const auto history=window.selector->retrieval_checkpoint();
+            const auto input_end=staged.prompt.memory_input_end ? staged.prompt.memory_input_end : staged.prompt_tokens;
+            if(committed) {
+                // Prefixes containing the entire accepted user input may carry its
+                // logical history even if their native capture preceded prefill completion.
+                for(const auto kind:checkpoint_kinds(window)) {
+                    auto& checkpoint=memory_checkpoint_slot(window,kind);
+                    if(checkpoint && checkpoint->prefix.size()>=input_end) checkpoint->history=history;
+                }
+            }
+            if (kvmem_options.verify_transfers) std::fprintf(stderr,"KVMEM_LRFU round=%llu committed=%d blocks=%zu input_end=%u\n",
+                (unsigned long long)history.round,int(committed),history.scores->size(),input_end);
         }
 
         if (!token_left) {
@@ -1747,6 +2244,16 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         return complete_prefill_step(sequence, request, summary, reported_tokens(),
                                      std::span<const TokenId>(initial_drafts.data(), draft_count),
                                      drafts_pending, timing);
+    } catch (const kvmem::MemoryError&) {
+        // Storage failures are request-local and are settled by Engine using
+        // the still-valid sequence capability at a safe resource boundary.
+        throw;
+    } catch (const runtime::RequestResourceError&) {
+        // Keep ownership for Engine's ordered abort. A multi-image unit may already have
+        // processed an earlier item: never publish this request's mutable endpoint on failure.
+        request.publish_continuation = false;
+        if (hybrid_) { hybrid_lanes_[sequence.lane].publish = false; }
+        throw;
     } catch (...) {
         timing.begin_wait();
         try {
@@ -1764,8 +2271,9 @@ runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
     std::uint32_t processed_prompt_tokens, std::span<const TokenId> initial_drafts,
     bool drafts_pending, runtime::ExecutionTimingRecorder& timing) {
     RequestControl::Prefill& staged   = *request.prefill;
-    const double vision_seconds       = staged.vision ? staged.vision->elapsed_seconds() : 0.0;
     const std::uint32_t prompt_tokens = staged.prompt_tokens;
+    const auto actual_reuse = staged.actual_reused_prompt_tokens;
+    sequence.window.query_replay_active = false;
 
     if (!license_tokens(std::span<TokenId>(host_tokens, 1))) {
         throw runtime::NumericalFault("the model produced non-finite logits at the end of a prompt");
@@ -1790,18 +2298,12 @@ runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
         throw std::logic_error("staged DFlash prefill did not reach the prompt frontier");
     }
     sequence.tail_hidden_valid      = true;
-    request.timings.vision_seconds  = vision_seconds;
-    request.timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_seconds);
-    if (staged.vision) {
-        const execution::VisionOverlayWindowStats overlay = staged.vision->overlay_stats();
-        request.timings.overlay_windows           = overlay.windows;
-        request.timings.overlay_exclusive_windows = overlay.exclusive_windows;
-        request.timings.overlay_window_seconds    = overlay.window_seconds;
-        request.timings.overlay_evict_seconds     = overlay.evict_seconds;
-        request.timings.overlay_restore_seconds   = overlay.restore_seconds;
-        request.timings.overlay_evicted_bytes     = overlay.evicted_bytes;
-        request.timings.overlay_staged_bytes      = overlay.staged_bytes;
+    // Output keeps the same accepted reducer/request identity. Release every
+    // borrowed input reference before RequestControl releases PreparedPromptData.
+    if (sequence.window.layerwise_request) {
+        sequence.window.layerwise_request->detach_prefill();
     }
+    request.snapshot_prefill_timings();
     staged.prompt.release_all_media_payloads();
     if (staged.vision) { staged.vision->retire_handoff(); }
 
@@ -1826,11 +2328,13 @@ runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
         .processed_prompt_tokens = processed_prompt_tokens,
         .complete                = true,
         .timing                  = timing.finish(),
+        .actual_reused_prompt_tokens = actual_reuse,
     };
 }
 
 std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t lane) const {
-    if (lane >= max_concurrency || stage_runtime || prefill_hidden.data == nullptr ||
+    // Shared prefill passes do not yet carry KVMem query/pressure feedback.
+    if (kvmem_window_tokens || lane >= max_concurrency || stage_runtime || prefill_hidden.data == nullptr ||
         !round_host) {
         return std::nullopt;
     }

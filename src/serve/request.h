@@ -4,6 +4,7 @@
 
 #include "ninfer/base.h"
 #include "ninfer/request.h"
+#include "serve/layerwise_request_policy.h"
 
 // Internal, wire-format-independent representation of a generation request.
 //
@@ -58,6 +59,10 @@ struct RequestLimits {
     // An image detail other than auto, low or high is read as auto instead of failing
     // (--lenient-image-detail).
     bool lenient_image_detail = false;
+    // --default-tool-constraints: the constraint used when a request omits the tool_constraints
+    // field. Only requests that declare tools are upgraded; an explicit request field always
+    // wins. Nullopt keeps the native automatic default.
+    std::optional<ToolConstraintMode> default_tool_constraints;
 };
 
 enum class ContentKind {
@@ -89,7 +94,7 @@ struct ContentPart {
     ninfer::ImageDetail image_detail              = ninfer::ImageDetail::Auto;
     // A detail value outside auto, low and high, read as auto until settle_image_details accepts
     // or refuses it.
-    std::string unknown_image_detail;
+    std::optional<std::string> unknown_image_detail;
     std::optional<CacheBoundary> cache_boundary_after;
 };
 
@@ -117,7 +122,6 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     std::string input_schema_json;
-    // Arguments are generated under input_schema_json (needs --structured-output).
     bool strict = false;
     std::optional<std::string> input_examples_json;
     std::optional<CacheBoundary> cache_boundary_after;
@@ -129,13 +133,9 @@ struct ToolCall {
     std::string arguments_json;
 };
 
-enum class ToolChoiceMode {
-    Auto,
-    None,
-};
+using ToolChoiceMode = ninfer::ToolChoiceMode;
 
-struct ToolChoice {
-    ToolChoiceMode mode = ToolChoiceMode::Auto;
+struct ToolChoice : ninfer::ToolChoice {
     // Set when the caller selected one function: `tool_choice` naming it, or a forced choice over
     // exactly one callable tool. Empty leaves the choice to the model.
     std::string forced_name;
@@ -244,6 +244,7 @@ struct GenerationRequest {
     // llama.cpp's cache_prompt: false keeps the request out of the context cache, neither reusing
     // a cached prefix nor retaining its own.
     bool cache_prompt = true;
+    bool reset_generated_history = false;
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = kMaximumToolNameLength;
     ToolChoice tool_choice;
@@ -286,9 +287,6 @@ struct GenerationRequest {
     StructuredOutputOptions structured_output;
     // The request field that asked for structured_output, named by errors about it.
     std::string structured_output_param = "response_format";
-    // Chat Completions takes a tool's strict flag as a hint where it cannot be enforced (a server
-    // without --structured-output); the other protocols refuse it there.
-    bool strict_tools_advisory = false;
     // Each generated content token's log probability, with `top_logprobs` (0 to
     // kMaximumTokenLogprobs) of its most likely alternatives in the response.
     bool logprobs    = false;
@@ -305,6 +303,7 @@ struct GenerationRequest {
     // ninfer::ExecutionOptions::speculative_drafting: false keeps --spec's drafter off a one-token
     // read that no read continues (rerank, typed decisions with one-character labels).
     bool speculative_drafting = true;
+    std::optional<RequestedKvmemQueryPolicy> layerwise_query;
 
     // The alternatives each reported token carries, absent unless the request asked for logprobs.
     [[nodiscard]] std::optional<int> reported_top_logprobs() const noexcept {

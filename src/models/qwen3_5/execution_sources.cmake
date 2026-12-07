@@ -3,6 +3,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/expert_runtime.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/expert_read_ahead.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/attention.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/layerwise_graph_capture.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/ffn.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/gdn.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/mtp.cpp"

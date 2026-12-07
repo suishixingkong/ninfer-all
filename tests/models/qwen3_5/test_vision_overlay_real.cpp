@@ -13,7 +13,8 @@
 // Vision window, and one lane's item submitted ahead of its prefill unit can hold it when the other
 // lane encodes its own item synchronously: that encode finishes the submitted item first. Both
 // requests must complete, each reading its own image -- the first answer token (the color's name)
-// of each concurrent request agrees with the one its image gives alone -- under both context caches.
+// of each concurrent request agrees with the one its image gives alone. KVMem must use the
+// exclusive weight window even when there is room in the KV pool.
 namespace {
 
 // A disc or a square of one color on a gray ground: something a model can name.
@@ -95,21 +96,27 @@ bool agrees(const ninfer::GenerationResult& alone, const ninfer::GenerationResul
     return shared >= 6 && margin <= 0.25F;
 }
 
-int run_with(const char* artifact, ninfer::ContextCacheMode mode) {
+int run_with(const char* artifact, ninfer::ContextCacheMode mode, bool kvmem = false) {
     ninfer::EngineOptions options;
     options.artifact_path            = artifact;
     // Free KV beyond the two requests funds the window an item submitted ahead takes; the legacy
     // cache accepts at most max_context tokens per lane.
     options.max_context              = 8192;
     options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(16384);
-    options.prefill_chunk            = 512;
+    options.prefill_chunk            = 4096;
     options.enable_vision            = true;
     options.vision_residency         = ninfer::VisionResidency::Overlay;
     options.vision_max_merged_tokens = 256;
     options.max_concurrency          = 2;
     options.max_pending_requests     = 2;
-    options.concurrent_prefill       = true;
+    options.concurrent_prefill       = !kvmem;
     options.context_cache.mode       = mode;
+    if (kvmem) {
+        options.max_context = 16384;
+        options.context_cache.enabled = false;
+        options.kvmem = {.selected_tokens = 4096, .reserve_tokens = 4096,
+                         .host_bytes = 512ULL << 20};
+    }
     ninfer::Engine engine(std::move(options));
 
     const std::vector<std::vector<std::uint8_t>> images = {test_image(true, 230, 30, 30),
@@ -126,7 +133,7 @@ int run_with(const char* artifact, ninfer::ContextCacheMode mode) {
     std::vector<ninfer::GenerationResult> together;
     for (auto& handle : handles) { together.push_back(handle.wait()); }
 
-    const char* name = mode == ninfer::ContextCacheMode::Hybrid ? "hybrid" : "legacy";
+    const char* name = kvmem ? "kvmem" : mode == ninfer::ContextCacheMode::Hybrid ? "hybrid" : "legacy";
     int failures     = 0;
     if (alone[0].content_logprobs.empty() || alone[1].content_logprobs.empty() ||
         alone[0].content_logprobs.front().id == alone[1].content_logprobs.front().id) {
@@ -141,6 +148,14 @@ int run_with(const char* artifact, ninfer::ContextCacheMode mode) {
                       << ": the concurrent request did not read its own image\n";
             ++failures;
         }
+        if (kvmem) {
+            const auto& timing = together[i].timings;
+            if (timing.overlay_windows == 0 || timing.overlay_windows != timing.overlay_exclusive_windows ||
+                timing.overlay_evicted_bytes == 0) {
+                std::cerr << "kvmem image " << i << ": expected an exclusive weight window\n";
+                ++failures;
+            }
+        }
     }
     return failures;
 }
@@ -152,6 +167,7 @@ int run() {
     for (const auto mode : {ninfer::ContextCacheMode::Hybrid, ninfer::ContextCacheMode::Legacy}) {
         failures += run_with(artifact, mode);
     }
+    failures += run_with(artifact, ninfer::ContextCacheMode::Legacy, true);
     return failures == 0 ? 0 : 1;
 }
 
