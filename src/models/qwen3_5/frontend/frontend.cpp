@@ -2246,7 +2246,6 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
                          impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4,
                          suppressed_tool_open);
-                         impl_->inkling, std::move(filter), suppressed_tool_open);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

@@ -1204,7 +1204,7 @@ int main() {
     }
     const char* selected            = std::getenv("NINFER_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 19> kScenarios{"all",
+    constexpr std::array<std::string_view, 20> kScenarios{"all",
                                                           "stop-string",
                                                           "stop-string-mtp",
                                                           "restore-admission",

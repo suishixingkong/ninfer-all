@@ -231,7 +231,7 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
             std::vector<std::shared_ptr<RequestLifecycle>> lifecycles;
             for (std::size_t offset = 0; offset < batch.size(); ++offset) {
                 lifecycles.push_back(begin_request(make_request_log_context(
-                    ++request_seq_, protocol, requests[begin + offset], metadata, batch[offset])));
+                    ++request_seq_, protocol, requests[begin + offset], metadata, batch[offset]), batch[offset]));
             }
             for (std::size_t offset = 0; offset < batch.size(); ++offset) {
                 GenerationOutcome outcome;

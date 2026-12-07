@@ -77,7 +77,7 @@ public:
         const auto width=config.attention->num_key_value_heads*config.attention->head_dim;
         check(layers>=2 && width>0,"key oracle requires a real multi-attention-layer model");
         EngineOptions options;options.max_context=1024;options.prefill_chunk=128;options.max_concurrency=1;
-        options.kv_capacity=KvCapacityPolicy::explicit_capacity(C);options.use_cuda_graph=false;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(C);options.cuda_graph_mode=CudaGraphMode::Off;
         options.speculative={};options.speculative.backend=backend;
         options.speculative.draft_tokens=backend==SpeculativeBackend::None?0:D;
         options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;

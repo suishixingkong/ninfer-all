@@ -5629,7 +5629,8 @@ int test_qwen4_reasoning_close() {
     return failures;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    try {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
     int failures                  = 0;

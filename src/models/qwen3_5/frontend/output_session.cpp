@@ -1149,7 +1149,7 @@ OutputSession::OutputSession(
     std::shared_ptr<const frontend::DeepSeekMarkers> deepseek,
     std::shared_ptr<const frontend::InklingMarkers> inkling,
     std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close,
-    std::shared_ptr<const frontend::Hy4Markers> hy4)
+    std::shared_ptr<const frontend::Hy4Markers> hy4, std::optional<TokenId> suppressed_tool_open)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
@@ -1301,8 +1301,8 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             }
             if (!state.utf8_pending.empty()) {
                 state.utf8_pending.clear();
-                feed_decoded_text(state, kUtf8Replacement, impl_->policy, impl_->preview_output,
-                                  count, nullptr);
+                feed_decoded_text(state, kUtf8Replacement, impl_->policy, ToolCallGuard{},
+                                  impl_->preview_output, count, nullptr);
             }
             if (state.in_reasoning) {
                 const ReasoningCloseScan scan =

@@ -33,7 +33,7 @@ public:
         options.kv_cache=storage;
         if (pipeline) options.devices={0,multi_gpu?1:0};
         options.tensor_parallel=tensor;options.tensor_split=load.tensor_split;
-        options.kv_capacity=KvCapacityPolicy::explicit_capacity(768);options.use_cuda_graph=false;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(768);options.cuda_graph_mode=CudaGraphMode::Off;
         options.speculative.backend=SpeculativeBackend::DFlash2;options.speculative.draft_tokens=1;
         options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
         options.kvmem.selected_tokens=576;options.kvmem.reserve_tokens=192;

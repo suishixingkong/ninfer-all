@@ -1915,6 +1915,31 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     in_pass_count = 0;
                 };
                 const bool drafter = drafter_at(staged.cursor);
+                const bool query_checkpoint = memory_query_probe(sequence, staged.prompt_tokens);
+                const auto checkpoint_purpose = query_checkpoint ? kvmem::CheckpointPurpose::QueryReplay
+                                                                 : kvmem::CheckpointPurpose::PromptTail;
+                const auto memory_input_frontier = request.allow_memory_reuse
+                    ? memory_input_reuse_frontier(staged.prompt) : 0U;
+                auto memory_rewrite_frontier = kvmem_window_tokens && request.allow_memory_reuse &&
+                    staged.prompt.identity.rewrite_checkpoint
+                    ? staged.prompt.identity.rewrite_checkpoint->frontier : 0U;
+                if (sequence.window.layerwise_request) memory_rewrite_frontier=memory_rewrite_frontier/64*64;
+                const bool input_source_ready = memory_input_frontier &&
+                    reuse_memory_input_checkpoint(sequence, memory_input_frontier, memory_rewrite_frontier,
+                        query_checkpoint || sequence.window.query_replay_active);
+                if (memory_input_frontier > staged.cursor && !input_source_ready &&
+                    (!split_frontier || memory_input_frontier < *split_frontier))
+                    split_frontier = memory_input_frontier;
+                const auto memory_frontier = !query_checkpoint && (memory_input_frontier ||
+                    (request.allow_memory_reuse && skip_memory_tail_checkpoint(sequence, staged.prompt_tokens))) ? 0U :
+                    memory_checkpoint_frontier(sequence, staged.prompt_tokens, request.allow_memory_reuse);
+                if (memory_frontier > staged.cursor &&
+                    (!split_frontier || memory_frontier < *split_frontier)) {
+                    split_frontier = memory_frontier;
+                }
+                const auto reuse_anchor = sequence.window.reuse_anchor;
+                if (reuse_anchor > staged.cursor && (!split_frontier || reuse_anchor < *split_frontier))
+                    split_frontier = reuse_anchor;
                 // When every masked drafter layer uses a bounded sliding window and this entire
                 // chunk expires before the next checkpoint or prompt end, skip capturing and
                 // projecting its context K/V (the logical frontier still advances below).

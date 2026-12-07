@@ -17,6 +17,13 @@ namespace {
 
 using Json = nlohmann::json;
 
+constexpr char kReasoningSummaryPlaceholder[] = "Reasoning summary is not supported. (Ninfer: OpenAI Responses API)";
+
+Json reasoning_summary(const OpenAIResponsesCreateRequest& request) {
+    if (!request.prompt.reasoning_summary) { return Json::array(); }
+    return Json::array({Json{{"type", "summary_text"}, {"text", kReasoningSummaryPlaceholder}}});
+}
+
 std::string response_status(ninfer::FinishReason reason) {
     switch (reason) {
     case ninfer::FinishReason::OutputLimit:

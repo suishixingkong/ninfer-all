@@ -1212,7 +1212,7 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
                 .query_max_tokens = options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise ? 0U :
                     (options.kvmem.query_max_tokens ? options.kvmem.query_max_tokens : options.max_context),
                 .mean_query = options.kvmem.recall_strategy==kvmem::RecallStrategy::Legacy && options.kvmem.query_meanq_cosine,
-                .layerwise_graph_capture = options.use_cuda_graph && options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise,
+                .layerwise_graph_capture = options.cuda_graph_mode != CudaGraphMode::Off && options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise,
                 .mean_block_tokens = options.kvmem.mean_key_block_tokens()}};
         const bool auxiliary_scratch = options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise &&
             options.speculative.backend == SpeculativeBackend::Mtp;
@@ -1244,7 +1244,7 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
                 .max_concurrency = options.max_concurrency,
                 .query_max_tokens = 0U,
                 .mean_query = false,
-                .layerwise_graph_capture = options.use_cuda_graph && options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise,
+                .layerwise_graph_capture = options.cuda_graph_mode != CudaGraphMode::Off && options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise,
                 .mean_block_tokens = options.kvmem.mean_key_block_tokens()}};
         const bool auxiliary_scratch = options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise &&
             options.speculative.backend == SpeculativeBackend::Mtp;
@@ -1479,7 +1479,7 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
     // Calibrate dense single-device execution uniformly, including MTP and DFlash2.
     // Expert streaming, grafts and suspend need separate qualification of
     // temporary Program ownership. Do not reopen production disk stores in a probe.
-    const bool can_probe_graphs = options.use_cuda_graph && options.cuda_graph_allowance_bytes == 0 &&
+    const bool can_probe_graphs = options.cuda_graph_mode != CudaGraphMode::Off && options.cuda_graph_allowance_bytes == 0 &&
         device.size() == 1 && options.lora_adapters.empty() && options.control_vectors.empty() &&
         instance->model->expert_sources().layers.empty() && options.grafts.empty() &&
         !options.suspend.enabled && options.kvmem.disk_bytes == 0 &&
@@ -1806,6 +1806,7 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
         }
         if (attempt == 0) { planning->complete(); }
         StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+        const auto& curve = planner.capacity_curve();
         const auto retry_capacity = [&](const std::runtime_error& error) {
             device.synchronize();
             instance->program.reset();

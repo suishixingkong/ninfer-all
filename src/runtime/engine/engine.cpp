@@ -199,6 +199,7 @@ EngineOptions with_family_attention(EngineOptions options) {
             throw std::invalid_argument("--loop-cd-mode logits and adaptive take their weight "
                                         "from --loop-cd-omega");
         }
+    }
     if (options.kvmem.layerwise_compact_rope && own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument("--kvmem-re-rope applies to Qwen3.5-core text artifacts");
     }

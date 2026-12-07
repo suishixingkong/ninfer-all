@@ -2233,6 +2233,12 @@ void TextContext::attn_project(const BlockParameters& w, const Tensor& x,
     }
     // The layer's guessed experts are read beside the rest of the attention.
     if (read_ahead_ != nullptr) { read_ahead_->read(s); }
+    gate_branch.join(s);
+    // The query update's gate rows read the same u (the projection's gate rows joined above).
+    if (const LoopLora* q_update = input_updates[0]; q_update != nullptr && q_update->up_gate.data) {
+        loop_expand(loop_u, loop_offsets[0], *q_update, q_update->up_gate, gate_flat);
+    }
+
 
 }
 
@@ -2273,6 +2279,7 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
     const Tensor& cache_positions, const Tensor& kv_table_rows,
     ops::CausalAttentionExecutionEnvelope input_envelope, ops::PromptPageLse* capture,
     bool kv_only) {
+    const LoopLora* const output_update = loop_update(LoopLoraRole::AttentionOutput);
     const auto& p = std::get<AttentionParameters>(w.mixer);
     const auto s = ctx_.stream;
     const auto T = x.ne[1];
@@ -2301,13 +2308,6 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
     };
 
     const bool rotated_output = rotated(p.output.hadamard_signs);
-    gate_branch.join(s);
-    // The query update's gate rows read the same u (the projection's gate rows joined above).
-    if (const LoopLora* q_update = input_updates[0]; q_update != nullptr && q_update->up_gate.data) {
-        loop_expand(loop_u, loop_offsets[0], *q_update, q_update->up_gate, gate_flat);
-    }
-    const Tensor& kv_table_rows =
-        active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
     if (kv_only) {
         // The rows the attention call would append, through the same launch on its prompt route;
         // a call on a small-T route appends inside its kernels, so it runs whole below and its

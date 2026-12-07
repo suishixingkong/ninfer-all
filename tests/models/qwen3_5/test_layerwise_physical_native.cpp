@@ -39,7 +39,7 @@ public:
         const execution::Parameters parameters(*model);
         check(model->config().text.full_attention_layers>=2,"physical proof requires an actual multi-attention-layer model");
         EngineOptions options;options.max_context=1024;options.prefill_chunk=64;options.max_concurrency=1;
-        options.kv_capacity=KvCapacityPolicy::explicit_capacity(C);options.use_cuda_graph=false;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(C);options.cuda_graph_mode=CudaGraphMode::Off;
         options.speculative.backend=backend;options.speculative.draft_tokens=D;
         options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;options.kvmem.layerwise_mtp_history=policy;
         options.kvmem.selected_tokens=K;options.kvmem.reserve_tokens=G;

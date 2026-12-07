@@ -1,6 +1,7 @@
 // Public Engine entry regression. This uses only the shipped public API;
 // native Program/FP64/state-byte oracles live in the separate ownership fixture.
 #include "ninfer/engine.h"
+#include "ninfer/model_enums.h"
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -29,7 +30,7 @@ int main(int argc,char** argv) {
         options.tensor_parallel=pass && tensor;
         options.kv_capacity=ninfer::KvCapacityPolicy::explicit_capacity(768);
         options.max_concurrency=1;options.max_pending_requests=1;options.prefill_chunk=128;
-        options.use_cuda_graph=false;options.context_cache.enabled=false;options.device_profile="off";
+        options.cuda_graph_mode=ninfer::CudaGraphMode::Off;options.context_cache.enabled=false;options.device_profile="off";
         options.speculative.backend=ordinary?ninfer::SpeculativeBackend::None:
             (dflash2?ninfer::SpeculativeBackend::DFlash2:ninfer::SpeculativeBackend::Mtp);
         options.speculative.draft_tokens=ordinary?0:1;

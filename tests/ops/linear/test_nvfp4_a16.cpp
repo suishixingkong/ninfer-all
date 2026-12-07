@@ -1,5 +1,6 @@
 #include "core/qtype.h"
 #include "ops/linear/linear_test_common.h"
+#include "ops/op_tester.h"
 
 #include <exception>
 #include <iostream>

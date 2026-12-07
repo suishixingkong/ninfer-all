@@ -1,4 +1,5 @@
 #include "ninfer/ops/linear.h"
+#include "core/qtype.h"
 #include "core/tensor_split.h"
 
 #include <array>

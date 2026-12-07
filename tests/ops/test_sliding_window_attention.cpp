@@ -29,6 +29,9 @@ int g_query_heads = 32;
 int g_kv_heads    = 8;
 
 ops::AttentionHeadGeometry geometry() { return {kD, g_query_heads, g_kv_heads}; }
+constexpr int kQHeads  = 32;
+constexpr int kKVHeads = 8;
+constexpr ops::AttentionHeadGeometry kGeometry{kD, kQHeads, kKVHeads};
 
 constexpr ReductionCriterion kSlidingWindowBf16Criterion{
     .relative_l2                     = 3.95e-3,
@@ -207,7 +210,6 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     Tensor lane_tensor(d_lane.p, DType::I32, {1});
     Tensor out_tensor(d_out.data(), DType::BF16, {kD, g_query_heads, tokens, 1});
     Tensor floor_tensor = floor >= 0 ? Tensor(d_floor.p, DType::I32, {1}) : Tensor{};
-    Tensor out_tensor(d_out.data(), DType::BF16, {kD, kQHeads, tokens, 1});
     CyclicKVCacheLayerView context = make_context_view(kWindow, d_context_k, d_context_v);
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
         0, static_cast<std::uint32_t>(envelope_max)};
@@ -217,7 +219,6 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     DeviceArena workspace(std::max<std::size_t>(workspace_bytes, 1));
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lane_tensor, geometry(), kWindow, p.mask, kScale,
                                   valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow, p.mask, kScale,
                                   context, envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
@@ -343,7 +344,6 @@ int run_batch_case(Profile p, bool with_floors = false) {
     Tensor lanes_tensor(d_lanes.p, DType::I32, {batch});
     Tensor out_tensor(d_out.data(), DType::BF16, {kD, g_query_heads, tokens, batch});
     Tensor floors_tensor = with_floors ? Tensor(d_floors.p, DType::I32, {batch}) : Tensor{};
-    Tensor out_tensor(d_out.data(), DType::BF16, {kD, kQHeads, tokens, batch});
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
         0, static_cast<std::uint32_t>(kWindow)};
     DeviceArena workspace(
@@ -381,7 +381,6 @@ int run_batch_case(Profile p, bool with_floors = false) {
     }
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lanes_tensor, geometry(), kWindow, p.mask, kScale,
                                   valid_tensor, lanes_tensor, floors_tensor, kGeometry, kWindow, p.mask, kScale,
                                   context, envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();

@@ -191,7 +191,6 @@ struct PreparedPromptData {
     bool starts_in_reasoning   = false;
     bool model_opens_reasoning = false;
     std::string assistant_continuation;
-    bool starts_in_reasoning = false;
     std::int32_t memory_think_open = -1, memory_think_close = -1;
     std::vector<TokenSpan> memory_messages;
     PrepareStats prepare;

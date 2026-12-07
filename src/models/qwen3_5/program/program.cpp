@@ -882,7 +882,7 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
 
 std::optional<std::size_t> measure_cuda_graph_bytes(
     const execution::Parameters& parameters, DeviceContext& device, const EngineOptions& options) {
-    if (!options.use_cuda_graph) { return std::nullopt; }
+    if (options.cuda_graph_mode == CudaGraphMode::Off) { return std::nullopt; }
     auto probe_options = options;
     probe_options.cuda_graph_allowance_bytes = 0;
     try {

@@ -118,7 +118,7 @@ public:
         // eight physical groups; this fixture executes only lane0 and retains
         // the canonical aligned source independently of its private destination.
         options.max_concurrency=2;
-        options.kv_capacity=KvCapacityPolicy::explicit_capacity(512);options.use_cuda_graph=false;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(512);options.cuda_graph_mode=CudaGraphMode::Off;
         options.kvmem.selected_tokens=192;options.kvmem.reserve_tokens=192;options.kvmem.graph_alpha=0;
         options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
         options.kvmem.layerwise_sink_tokens=64;options.kvmem.layerwise_recent_tokens=64;
@@ -397,7 +397,7 @@ public:
         const execution::Parameters parameters(*model);
         constexpr std::uint32_t capacity=384,budget=192,reserve=192;
         EngineOptions options;options.max_context=1024;options.prefill_chunk=128;options.max_concurrency=1;
-        options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.use_cuda_graph=false;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.cuda_graph_mode=CudaGraphMode::Off;
         options.kvmem.selected_tokens=budget;options.kvmem.reserve_tokens=reserve;
         options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
         options.kvmem.layerwise_sample_thinking=sample_thinking;
@@ -556,7 +556,7 @@ public:
         const std::uint32_t prefix=minimal_budget?128:320,query_rows=minimal_budget?80:144,end=prefix+query_rows;
         const std::uint32_t capacity=minimal_budget?320:448;
         EngineOptions options;options.max_context=512;options.prefill_chunk=128;options.max_concurrency=1;
-        options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.use_cuda_graph=false;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.cuda_graph_mode=CudaGraphMode::Off;
         options.kvmem.selected_tokens=minimal_budget?128:192;options.kvmem.reserve_tokens=minimal_budget?192:256;
         options.kvmem.layerwise_score_tokens=score_tokens;
         options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;
@@ -855,7 +855,7 @@ public:
             options.kv_cache=storage;
             if (pipeline) options.devices=devices;
             options.tensor_parallel=tensor;options.tensor_split=load.tensor_split;
-            options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.use_cuda_graph=false;
+            options.kv_capacity=KvCapacityPolicy::explicit_capacity(capacity);options.cuda_graph_mode=CudaGraphMode::Off;
             options.speculative.backend=SpeculativeBackend::Mtp;options.speculative.draft_tokens=1;
             options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;options.kvmem.layerwise_mtp_history=strategy;
             options.kvmem.selected_tokens=capacity-generation;options.kvmem.reserve_tokens=generation;
@@ -1307,7 +1307,7 @@ public:
             auto model=qwen::materialize_model(qwen::plan_load(reader,load,{},qwen::rank_tiers(device)),device);
             const execution::Parameters parameters(*model);
             EngineOptions options;options.max_context=2048;options.prefill_chunk=128;options.max_concurrency=1;
-            options.kv_capacity=KvCapacityPolicy::explicit_capacity(768);options.use_cuda_graph=false;
+            options.kv_capacity=KvCapacityPolicy::explicit_capacity(768);options.cuda_graph_mode=CudaGraphMode::Off;
             options.speculative.backend=SpeculativeBackend::Mtp;options.speculative.draft_tokens=1;
             options.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;options.kvmem.layerwise_mtp_history=policy;
             options.kvmem.selected_tokens=576;options.kvmem.reserve_tokens=192;
@@ -1431,7 +1431,7 @@ public:
             auto model=qwen::materialize_model(qwen::plan_load(reader,{}, {},qwen::rank_tiers(device)),device);
             const execution::Parameters parameters(*model);
             EngineOptions options;options.max_context=384;options.prefill_chunk=128;options.max_concurrency=2;
-            options.kv_capacity=KvCapacityPolicy::explicit_capacity(512);options.use_cuda_graph=false;
+            options.kv_capacity=KvCapacityPolicy::explicit_capacity(512);options.cuda_graph_mode=CudaGraphMode::Off;
             options.kvmem.selected_tokens=192;options.kvmem.reserve_tokens=192;options.kvmem.graph_alpha=0;
             options.kvmem.host_bytes=16u<<20;options.kvmem.disk_bytes=16u<<20;options.kvmem.disk_path=artifact.file.directory;
             options.context_cache.device_state_slots=1;options.context_cache.host_state_slots=0;options.context_cache.host_kv_capacity_bytes=0;
@@ -1581,7 +1581,7 @@ public:
         auto model=qwen::materialize_model(qwen::plan_load(reader,{}, {},qwen::rank_tiers(device)),device);
         const execution::Parameters parameters(*model);
         EngineOptions options;options.max_context=512;options.prefill_chunk=128;options.max_concurrency=2;
-        options.kv_capacity=KvCapacityPolicy::explicit_capacity(512);options.use_cuda_graph=false;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(512);options.cuda_graph_mode=CudaGraphMode::Off;
         options.kvmem.selected_tokens=192;options.kvmem.reserve_tokens=192;options.kvmem.graph_alpha=0;
         options.kvmem.host_bytes=16u<<20;options.kvmem.disk_bytes=16u<<20;options.kvmem.disk_path=artifact.file.directory;
         options.context_cache.device_state_slots=1;options.context_cache.host_state_slots=0;options.context_cache.host_kv_capacity_bytes=0;

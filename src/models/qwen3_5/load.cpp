@@ -685,7 +685,7 @@ bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& opt
            *available - bytes >= artifact::kPinnedHeadroomBytes;
 }
 
-std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOptions options,
+static std::vector<double> default_tensor_split_impl(const artifact::Reader& reader, LoadOptions options,
                                          const StageSizing& sizing,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed, bool auxiliary_scratch) {
