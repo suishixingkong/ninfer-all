@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -136,19 +137,40 @@ TallSplit choose_tall_split(int, int tokens) {
     return {tokens / 128, (tokens % 128 + 63) / 64};
 }
 
-void launch_tall_gemm(const QuantizedX& q, const Weight& w, int tokens,
-                      const t5_a8::Outputs& outputs, bool accumulate, cudaStream_t stream) {
+// The prefill GEMM has two forms of the same product: the emulated m16n8k32 (shape the fragments,
+// then 32 shuffles and 32 dp4a per warp) and the direct one that reads the operands where they
+// sit. A Volta card takes the second, because it has no s8 tensor core: its `mma_s8` *is* the
+// emulation, and its shuffles issue at a quarter rate, which is what the direct form removes.
+// Every architecture from sm_75 on issues one mma.s8 for the same product and keeps the emulation.
+// NINFER_T5_DP4A picks either form by hand for an A/B ("direct" / "emulated").
+bool t5_direct_dp4a() {
+    if (const char* form = std::getenv("NINFER_T5_DP4A")) { return form[0] == 'd'; }
+    return current_device_volta();
+}
+
+template <bool Direct>
+void launch_tall_gemm_form(const QuantizedX& q, const Weight& w, int tokens,
+                           const t5_a8::Outputs& outputs, bool accumulate, cudaStream_t stream) {
     constexpr std::size_t kSmem = t5_a8::gemm_tall_shared_bytes();
-    raise_dynamic_shared_memory(t5_a8::gemm_tall_kernel, static_cast<int>(kSmem));
+    raise_dynamic_shared_memory(t5_a8::gemm_tall_kernel<Direct>, static_cast<int>(kSmem));
     const int row_blocks  = w.n / t5_a8::kTallRows;
     const TallSplit split = choose_tall_split(row_blocks, tokens);
     const unsigned grid   = static_cast<unsigned>(row_blocks * (split.wide + split.narrow));
-    t5_a8::gemm_tall_kernel<<<grid, t5_a8::kTallThreads, kSmem, stream>>>(
+    t5_a8::gemm_tall_kernel<Direct><<<grid, t5_a8::kTallThreads, kSmem, stream>>>(
         static_cast<const std::uint8_t*>(q.q.data), static_cast<const float*>(q.scale.data),
         static_cast<const int*>(q.group_sum.data), static_cast<const std::uint8_t*>(w.qdata),
         static_cast<const __half*>(w.scales), w.scale_nb[1] / 2, w.k, tokens, split.wide,
         split.narrow, outputs, accumulate);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_tall_gemm(const QuantizedX& q, const Weight& w, int tokens,
+                      const t5_a8::Outputs& outputs, bool accumulate, cudaStream_t stream) {
+    if (t5_direct_dp4a()) {
+        launch_tall_gemm_form<true>(q, w, tokens, outputs, accumulate, stream);
+        return;
+    }
+    launch_tall_gemm_form<false>(q, w, tokens, outputs, accumulate, stream);
 }
 
 void require_input(const Tensor& x, const Weight& w, const char* what) {

@@ -32,6 +32,7 @@ ninfer_add_op_bench(ninfer_hyper_connection_bench SOURCES "${CMAKE_CURRENT_LIST_
 ninfer_add_op_bench(ninfer_qsa_indexer_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/qsa_indexer_bench.cu")
 ninfer_add_op_bench(ninfer_causal_conv1d_silu_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/causal_conv1d_silu_bench.cu")
 ninfer_add_op_bench(ninfer_linear_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_bench.cu")
+ninfer_add_op_bench(ninfer_t5_project_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/t5_project_bench.cu")
 ninfer_add_op_bench(ninfer_linear_schedule_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_schedule_bench.cu")
 ninfer_add_op_bench(ninfer_tp_share_linear_bench

@@ -77,7 +77,18 @@ inline const DeviceSpecs& device_specs() {
             2.0 * static_cast<double>(clock_khz) * 1.0e3 * (static_cast<double>(bus_bits) / 8.0) /
             1.0e9;
         const int arch = major * 10 + minor;
-        if (arch == 86) {
+        if (arch == 70) {
+            // Tesla V100-SXM2-16GB, 80 SM, 1530 MHz boost. int8_tops is what `mma_s8` can actually
+            // reach here: sm_70 has no s8 tensor core, so the shape is emulated with dp4a, whose
+            // register-resident issue rate measures 58.6 TOP/s (s7-work/mma_s8_probe.cu) -- below
+            // the emulation's 27.3 because the 32 shuffles it spends are quarter-rate.
+            out.reference          = "V100_SXM2_16GB";
+            out.sustained_read_gbs = 893.0;
+            out.bf16_f32acc_tflops = 125.0;
+            out.int8_tops          = 58.6;
+            out.fp8_f16acc_tflops  = std::numeric_limits<double>::quiet_NaN();
+            out.fp8_f32acc_tflops  = std::numeric_limits<double>::quiet_NaN();
+        } else if (arch == 86) {
             out.reference          = "RTX_3090";
             out.sustained_read_gbs = 894.5;
             out.bf16_f32acc_tflops = 70.7;

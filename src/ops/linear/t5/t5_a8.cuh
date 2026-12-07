@@ -388,6 +388,46 @@ constexpr int kGemmTokens  = 64;
 constexpr int kGemmThreads = 128;
 
 __device__ __forceinline__ int gemm_word(int row, int word) { return row * 32 + (word ^ ((row & 7) << 2)); }
+// The m16n8k32 product with its operands read from shared memory instead of assembled by shuffles.
+//
+// Lane (g, t) owns C[g][2t], C[g][2t+1], C[g+8][2t] and C[g+8][2t+1], so it needs all 32 columns
+// of A rows g and g+8 and of B columns 2t and 2t+1: eight 16-byte loads and 32 dp4a. The
+// emulation (`sm70::mma_m16n8k32_s8`) instead loads the shaped fragments and spends 32
+// `__shfl_sync` to rearrange them into that form, and a shuffle is a quarter-rate instruction on
+// Volta -- measured at 0.9 warp-instructions per cycle per SM against dp4a's 2. So this trades the
+// shuffles for shared-memory traffic the sub-partition's load pipe can hide. Both forms accumulate
+// the same int32 sum, and integer addition is associative here (every partial is far inside the
+// range), so the outputs are bit-identical.
+struct FourWords {
+    std::uint32_t w[4];
+};
+
+__device__ __forceinline__ FourWords read_four_words(const std::uint32_t* __restrict__ p) {
+    const uint4 v = *reinterpret_cast<const uint4*>(p);
+    return FourWords{{v.x, v.y, v.z, v.w}};
+}
+
+// a0/a1: rows g and g+8, columns 8 ks .. 8 ks + 31 as two 16-byte halves each.
+// b0/b1: tokens 2t and 2t+1, the same 32 columns of the activation stage.
+__device__ __forceinline__ void dp4a_m16n8k32(int& c0, int& c1, int& c2, int& c3,
+                                              const FourWords (&ag)[2], const FourWords (&ag8)[2],
+                                              const FourWords (&b0)[2], const FourWords (&b1)[2]) {
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const std::uint32_t* a  = ag[half].w;
+        const std::uint32_t* a8 = ag8[half].w;
+        const std::uint32_t* n0 = b0[half].w;
+        const std::uint32_t* n1 = b1[half].w;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c0 = __dp4a(static_cast<int>(a[i]), static_cast<int>(n0[i]), c0);
+            c1 = __dp4a(static_cast<int>(a[i]), static_cast<int>(n1[i]), c1);
+            c2 = __dp4a(static_cast<int>(a8[i]), static_cast<int>(n0[i]), c2);
+            c3 = __dp4a(static_cast<int>(a8[i]), static_cast<int>(n1[i]), c3);
+        }
+    }
+}
+
 
 template <int Tokens>
 struct GemmStage {
@@ -798,7 +838,7 @@ __device__ __forceinline__ void store_tall_tile(const Outputs& outputs,
 // apply the previous step's update and decode, then multiply, carrying their int32 sums and the
 // step's scales across the barrier. A sub-partition's tensor pipe then runs one warp's MMAs while
 // the other warp does its integer and FP32 work, instead of both doing the same phase at once.
-template <int Tokens>
+template <int Tokens, bool Direct>
 __device__ __forceinline__ void gemm_tall_tile(const std::uint8_t* __restrict__ qx,
                                                const float* __restrict__ group_scale,
                                                const int* __restrict__ group_sum,
@@ -848,6 +888,46 @@ __device__ __forceinline__ void gemm_tall_tile(const std::uint8_t* __restrict__ 
     const FragOffsets f = frag_offsets(wm * Tile::kWarpRows + (lane & 7) + ((lane >> 3) & 1) * 8,
                                        wn * 32 + (lane >> 4) * 8 + (lane & 7), lane);
     const auto multiply = [&](const XStage& s, const CodeStage& c, int (&g)[MTiles][4][4]) {
+        if constexpr (Direct) {
+            // The 32 columns of A rows g / g+8 and of tokens 2t / 2t+1, read where they sit. The
+            // A halves are drawn once per mt and shared by all four nt, and the B halves once per
+            // nt and shared by all mt, which is the reuse the shaped fragments had.
+            const std::uint8_t* __restrict__ x = s.x;
+            const std::uint32_t* __restrict__ w = c.words;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+#pragma unroll
+                for (int mt = 0; mt < MTiles; ++mt) {
+                    const int row = wm * Tile::kWarpRows + mt * 16 + gid;
+                    const FourWords ag[2] = {
+                        read_four_words(w + gemm_word(row, 8 * ks)),
+                        read_four_words(w + gemm_word(row, 8 * ks + 4))};
+                    const FourWords ag8[2] = {
+                        read_four_words(w + gemm_word(row + 8, 8 * ks)),
+                        read_four_words(w + gemm_word(row + 8, 8 * ks + 4))};
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int token = wn * 32 + nt * 8 + 2 * lid;
+                        const auto act = [&](int n, int chunk) {
+                            return read_four_words(reinterpret_cast<const std::uint32_t*>(
+                                x + n * kStageK + ((chunk ^ (n & 7)) << 4)));
+                        };
+                        const FourWords b0[2] = {act(token, 2 * ks), act(token, 2 * ks + 1)};
+                        const FourWords b1[2] = {act(token + 1, 2 * ks),
+                                                 act(token + 1, 2 * ks + 1)};
+                        int* d = g[mt][nt];
+                        if (ks == 0) {
+                            d[0] = kFloatMagic;
+                            d[1] = kFloatMagic;
+                            d[2] = kFloatMagic;
+                            d[3] = kFloatMagic;
+                        }
+                        dp4a_m16n8k32(d[0], d[1], d[2], d[3], ag, ag8, b0, b1);
+                    }
+                }
+            }
+            return;
+        }
         const unsigned x_base = smem_addr(s.x);
         const unsigned c_base = smem_addr(c.words);
 #pragma unroll
@@ -954,6 +1034,7 @@ __device__ __forceinline__ void gemm_tall_tile(const std::uint8_t* __restrict__ 
 // A row block's tokens are covered by `wide` 128-token tiles, then `narrow` 64-token tiles. The
 // grid holds every row block's wide tiles first, then every row block's narrow tiles, token
 // tiles fastest within each part, so the cheaper narrow CTAs fill the last resident wave.
+template <bool Direct>
 __global__ void __launch_bounds__(kTallThreads, 1)
     gemm_tall_kernel(const std::uint8_t* __restrict__ qx, const float* __restrict__ group_scale,
                      const int* __restrict__ group_sum, const std::uint8_t* __restrict__ codes,
@@ -963,12 +1044,12 @@ __global__ void __launch_bounds__(kTallThreads, 1)
     const int row_blocks = static_cast<int>(gridDim.x) / (wide + narrow);
     const int tile       = static_cast<int>(blockIdx.x);
     if (tile < row_blocks * wide) {
-        gemm_tall_tile<128>(qx, group_scale, group_sum, codes, scales, scale_row_halves, k, tokens,
+        gemm_tall_tile<128, Direct>(qx, group_scale, group_sum, codes, scales, scale_row_halves, k, tokens,
                             tile / wide * kTallRows, tile % wide * 128, outputs, accumulate,
                             gemm_smem);
     } else {
         const int rest = tile - row_blocks * wide;
-        gemm_tall_tile<64>(qx, group_scale, group_sum, codes, scales, scale_row_halves, k, tokens,
+        gemm_tall_tile<64, Direct>(qx, group_scale, group_sum, codes, scales, scale_row_halves, k, tokens,
                            rest / narrow * kTallRows, wide * 128 + rest % narrow * 64, outputs,
                            accumulate, gemm_smem);
     }
