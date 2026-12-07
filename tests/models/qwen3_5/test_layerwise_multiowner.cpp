@@ -24,9 +24,11 @@ void entitlements_and_snapshots(bool lift=false) {
     const auto plan=plan_native_feedback_workspace(envelope,2048,8,2,64,pf,1024);
     check(plan.workspace_bytes && plan.snapshot_bytes && plan.query_extra_bytes,"full-envelope entitlement was empty");
     const auto control_bytes=native_output_fixed_metadata_bytes;
-    auto parent=std::make_shared<NativeSourceVersionAccount>(8*plan.workspace_bytes+plan.query_extra_bytes+control_bytes);
+    // Speculative-round row entitlements, not decode concurrency (kMaximumSpeculativeRows).
+    auto parent=std::make_shared<NativeSourceVersionAccount>(
+        std::size_t(kMaximumSpeculativeRows)*plan.workspace_bytes+plan.query_extra_bytes+control_bytes);
     auto query_pool=parent->reserve(plan.query_extra_bytes+control_bytes);
-    std::array<std::shared_ptr<NativeSourceVersionAccount>,kMaximumConcurrency> active;
+    std::array<std::shared_ptr<NativeSourceVersionAccount>,kMaximumSpeculativeRows> active;
     for (auto& account:active) account=reserve_native_feedback_workspace(parent,plan.workspace_bytes,
         plan.workspace_bytes+plan.query_extra_bytes);
     check(parent->charged_bytes()==parent->limit(),"active entitlements did not protect the fixed shared quota");

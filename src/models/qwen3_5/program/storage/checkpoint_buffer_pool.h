@@ -1,5 +1,6 @@
 #pragma once
 #include "core/arena.h"
+#include "core/pinned_memory.h"
 #include "models/qwen3_5/program/storage/layerwise_source.h"
 #include <memory>
 #include <mutex>

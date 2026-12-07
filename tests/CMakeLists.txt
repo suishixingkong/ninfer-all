@@ -16,6 +16,7 @@ include(models/hy4_flash/tests.cmake)
 include(models/dspine/tests.cmake)
 include(models/dflash/tests.cmake)
 include(ops/tests.cmake)
+include(cmake/KvmemTests.cmake)
 
 ninfer_finalize_bundle(ninfer_tests)
 

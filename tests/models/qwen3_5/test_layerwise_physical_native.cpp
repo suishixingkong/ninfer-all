@@ -350,7 +350,7 @@ public:
         const std::array<std::uint32_t,1> accepted{test=="cancel"?0u:licensed};
         const std::array<std::uint8_t,1> terminal{1},cancel{std::uint8_t(test=="cancel")};
         const std::array<std::optional<std::uint32_t>,1> splits{};
-        (void)program.resolve_pending_raw(lanes,accepted,terminal,cancel,splits,nullptr);
+        (void)program.resolve_pending_raw(lanes,accepted,terminal,cancel,splits,{},nullptr);
         immutable(base);
         if (test=="cancel") {
             check(!sequence.kv && !sequence.window.layerwise_request,"keep0 cancellation retained a native owner");
@@ -465,7 +465,7 @@ int main(int argc,char** argv) {
             }
             const auto options=[] {
                 ninfer::EngineOptions o;o.artifact_path="cpu-options-only.ninfer";
-                o.max_context=1024;o.max_concurrency=1;o.use_cuda_graph=false;
+                o.max_context=1024;o.max_concurrency=1;o.cuda_graph_mode=ninfer::CudaGraphMode::Off;
                 o.kv_capacity=ninfer::KvCapacityPolicy::explicit_capacity(256);
                 o.context_cache.enabled=false;o.speculative={};
                 o.kvmem.recall_strategy=kvmem::RecallStrategy::Layerwise;

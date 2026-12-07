@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         require(options.max_concurrency == 1 || options.max_concurrency == 2, "invalid concurrency");
         options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(512 * options.max_concurrency);
         options.kv_cache = ninfer::test::kvmem_test_storage(argv[3]);
-        options.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[4]) ? CudaGraphMode::On : CudaGraphMode::Off;
+        options.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[4]) ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
         options.context_cache.enabled = false;
         options.kvmem = {.selected_tokens = 384, .reserve_tokens = 128,
             .host_bytes = 1ULL << 30, .retained_sessions = 1, .verify_transfers = true};

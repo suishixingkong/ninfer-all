@@ -191,7 +191,7 @@ public:
         check(std::all_of(expected.seen.begin(),expected.seen.end(),[](bool seen){return seen;}),"normalized K producer missed an attention layer");
         const std::array<std::uint32_t,1> accepted{1};const std::array<std::uint8_t,1> terminal{1},cancel{0};
         const std::array<std::optional<std::uint32_t>,1> splits{};
-        (void)p.resolve_pending_raw(lanes,accepted,terminal,cancel,splits,nullptr);
+        (void)p.resolve_pending_raw(lanes,accepted,terminal,cancel,splits,{},nullptr);
         std::vector<float> actual(width);std::uint64_t mismatches=0,producer_nonzero=0,actual_nonzero=0;float max_error=0;
         for (std::uint32_t layer=0;layer<layers;++layer) {
             check(sequence.window.statistics->mean_k_tokens(E/64,layer)==1,"accepted Output changed the MeanK count domain");

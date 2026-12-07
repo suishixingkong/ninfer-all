@@ -9,7 +9,7 @@ ninfer::EngineOptions options(const char* artifact) {
     ninfer::EngineOptions out;
     out.artifact_path=artifact;out.device_profile="off";out.max_context=1024;
     out.kv_capacity=ninfer::KvCapacityPolicy::explicit_capacity(1024);out.prefill_chunk=128;
-    out.use_cuda_graph=false;out.speculative.backend=ninfer::SpeculativeBackend::None;
+    out.cuda_graph_mode = (false) ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;out.speculative.backend=ninfer::SpeculativeBackend::None;
     out.speculative.ngram_draft_tokens=0;out.max_concurrency=1;
     out.context_cache.device_state_slots=1;out.context_cache.host_state_slots=0;
     out.context_cache.host_kv_capacity_bytes=0;out.context_cache.max_private_continuations=1;
