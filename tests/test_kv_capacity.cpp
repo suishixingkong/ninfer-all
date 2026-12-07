@@ -344,7 +344,7 @@ int main() {
         (void)ninfer::runtime::resolve_mixed_kv_capacity(
             ninfer::KvCapacityPolicy::automatic(0), split, 129, 2, 999999);
     }), "mixed accepted a multi-device capacity plan");
-    for (const auto concurrency : {0U, 9U}) {
+    for (const auto concurrency : {0U, ninfer::kMaximumConcurrency + 1}) {
         failures += check(invalid([&] {
             (void)ninfer::runtime::resolve_mixed_kv_capacity(
                 ninfer::KvCapacityPolicy::automatic(0), curve, 129, concurrency, 999999);

@@ -1705,8 +1705,10 @@ public:
         // old output is not the sole correctness oracle.
         context.execution.prefill_chunk=program.prefill_chunk;append(Old,1);
         const auto resumed_hidden=ninfer::test::from_device_bf16(sequence.tail_hidden.data,fixture::H);
-        check(resumed_hidden==control_hidden && serialized()==control_raw,
-            "restored old branch's next native hidden/index differs from its exact accepted continuation");
+        check(resumed_hidden==control_hidden,
+            "restored old branch's next native hidden differs from its exact accepted continuation");
+        check(serialized()==control_raw,
+            "restored old branch's native index/bytes differ from its exact accepted continuation");
         request.retire();check(program.text_kv_addresses->release_after_deactivate(*address),"branch fixture leaked native address");sequence.kv.reset();
         check(program.state_store->release(*state),"branch fixture leaked native StateImage");sequence.state={};
         std::cout<<"PASS true new Query branch: GDN+2 attention layers, old partial327 upper-K overwritten after source320/(oldtail7+freshQuery3), SSD old native K/V+complete Raw snapshot+State/lineage restored, next hidden exact\n";

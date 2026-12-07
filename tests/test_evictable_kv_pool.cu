@@ -9,6 +9,7 @@
 #include "core/kv_loan.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "core/vmm.h"
 #include "cuda_availability.h"
 
 #include <cuda_runtime.h>
@@ -369,7 +370,10 @@ int main() {
         // A KV host tier: granules 2 and 3 of the prefix are pinned host memory that the device
         // writes and reads at their home addresses. They are never lent or released, stay host
         // memory across a suspend, and add nothing to the device's use.
-        {
+        // The host tier maps pinned host memory into the device address range. Some drivers
+        // report a granularity for it and still refuse the allocation (Windows WDDM does), so
+        // these checks run only where the tier can actually be backed.
+        if (ninfer::vmm::host_granularity(device.device) != 0) {
             std::size_t free_before = 0;
             std::size_t total       = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
@@ -428,6 +432,10 @@ int main() {
                                                           });
             } catch (const std::invalid_argument&) { unordered_refused = true; }
             failures += expect(unordered_refused, "unordered host granules were accepted");
+        } else {
+            std::cout << "SKIP: this driver refuses host VMM allocations; the KV host tier is "
+
+                         "unavailable here\n";
         }
 
         if (failures != 0) {

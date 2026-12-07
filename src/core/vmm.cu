@@ -90,6 +90,13 @@ std::size_t host_granularity(int device) {
         CUDA_SUCCESS) {
         return 0;
     }
+    // A driver can report a granularity for pinned host memory and still refuse the
+    // allocation: Windows WDDM answers CUDA_ERROR_INVALID_VALUE to CU_MEM_LOCATION_TYPE_HOST,
+    // and higher layers would only find out after reserving the device address range. Ask for
+    // one granule and hand it back, so the tier is present exactly where it can be backed.
+    CUmemGenericAllocationHandle probe{};
+    if (cuMemCreate(&probe, value, &prop, 0) != CUDA_SUCCESS) { return 0; }
+    (void)cuMemRelease(probe);
     return value;
 }
 
