@@ -75,4 +75,5 @@ void canonical_owner(bool cold) {
 int main() {
     try {canonical_owner(false);canonical_owner(true);std::cout<<"PASS immutable canonical and legacy owners; fork isolation, provenance, exact index and cold accounting\n";}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+  return 0;
 }
