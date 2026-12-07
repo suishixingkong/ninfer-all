@@ -53,6 +53,8 @@ endforeach()
 
 ninfer_add_op_test(ninfer_q8_1_value_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_int4_value_exact_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_int4_value_exact.cu"
   LIBRARIES ninfer_ops)
