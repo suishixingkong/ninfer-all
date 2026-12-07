@@ -202,4 +202,18 @@ struct LoadOptions {
             .loop_depth = options.loop_depth};
 }
 
+// The loader keeps a non-Host embedding table on the device, and the Engine resolves Auto before
+// it loads; both sides of a component match then need the same normalization.
+[[nodiscard]] inline LoadOptions resolved_load_options(LoadOptions options) noexcept {
+    if (options.embedding_residency == EmbeddingResidency::Auto) {
+        options.embedding_residency = EmbeddingResidency::Device;
+    }
+    return options;
+}
+
+[[nodiscard]] inline bool same_loaded_components(const LoadOptions& loaded,
+                                                 const LoadOptions& requested) noexcept {
+    return resolved_load_options(loaded) == resolved_load_options(requested);
+}
+
 } // namespace ninfer::models

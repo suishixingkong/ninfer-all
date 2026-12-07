@@ -416,7 +416,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             try { device.synchronize(); } catch (...) {}
         }
     } startup_sync{device};
-    if (&parameters != plan.parameters || parameters.model.options() != plan.features) {
+    if (&parameters != plan.parameters ||
+        !models::same_loaded_components(parameters.model.options(), plan.features)) {
         throw std::invalid_argument("Program parameters do not match the frozen sequence plan");
     }
     // Hand `work` the extra ranks' storage. From here one arena serves every device: the layer loop

@@ -819,7 +819,7 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
                                    const EngineOptions& options) {
     const models::LoadOptions features = models::load_options(options);
     if (!features.overlay_vision()) { return 0; }
-    if (parameters.model.options() != features) {
+    if (!models::same_loaded_components(parameters.model.options(), features)) {
         throw std::invalid_argument("loaded components do not match the requested execution options");
     }
     EvictableWeightPool* const pool = parameters.model.weight_pool();

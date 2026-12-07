@@ -1670,7 +1670,7 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             throw std::invalid_argument("--kvmem-re-rope requires the unscaled Qwen rotary geometry (64D, theta 1e7)");
         }
     }
-    if (parameters.model.options() != models::load_options(options)) {
+    if (!models::same_loaded_components(parameters.model.options(), models::load_options(options))) {
         throw std::invalid_argument(
             "loaded components do not match the requested execution options");
     }
