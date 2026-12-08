@@ -76,6 +76,11 @@ constexpr std::uint64_t kGrowthMargin = 384ULL << 20;
 // piece computes, so a chunk computes what chunks of 1024 do.
 constexpr std::uint32_t kTensorPrefillChunk = 2048;
 
+// One device without --prefill-chunk: prompt chunks of this many tokens where the device has the
+// room. A chunk's own buffers grow with it, so this is the same trade the tensor-parallel width
+// makes, at the widest chunk the executor accepts.
+constexpr std::uint32_t kDevicePrefillChunk = 4096;
+
 std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
@@ -474,6 +479,30 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         if (room) {
             instance->executor.reset();
             executor.prefill_chunk = chunk_of(kTensorPrefillChunk);
+            instance->executor =
+                std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+        }
+    }
+    // One device takes chunks of kDevicePrefillChunk when it keeps room for them, on the same
+    // arithmetic the tensor-parallel block above uses: 1,024-token chunks leave a V100-16GB's
+    // prefill 18-25% slower than this width, because every chunk pays the pass's setup and the
+    // narrower expert calls amortize a layer's weights over fewer rows (measured on
+    // Qwen4-35B-A3B UD-IQ1_S and Qwen3.8-27B IQ3_S, 4K/32K/85K prompts, decode unchanged).
+    if (!options.tensor_parallel && options.prefill_chunk == 0 &&
+        executor.prefill_chunk < chunk_of(kDevicePrefillChunk)) {
+        const models::qwen4_exp::ExecutorMemory memory = instance->executor->memory();
+        const std::vector<std::uint64_t> free          = rank_free_bytes(device);
+        bool room                                      = free.size() == 1;
+        for (std::size_t r = 0; r < free.size(); ++r) {
+            // The wider chunk's own buffers add to what the narrow one already holds; a quarter of
+            // it is the measured growth (0.75 GiB beside a 2.71 GiB workspace at 85,004 positions),
+            // and the margin covers the request states allocated after this.
+            room = room &&
+                   free[r] >= memory.ranks.at(r).workspace_bytes / 3 + kGrowthMargin;
+        }
+        if (room) {
+            instance->executor.reset();
+            executor.prefill_chunk = chunk_of(kDevicePrefillChunk);
             instance->executor =
                 std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
         }

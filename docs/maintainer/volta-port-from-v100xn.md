@@ -986,6 +986,45 @@ GDN 的 124.88 MiB 流量只跑到 59.8 GB/s。剩下 60% 没拆开，**下一�
 decode 侧：CUDA Graph 是命脉（`--no-cuda-graph` 时 100.3 → 55.3 tok/s）；开了图之后
 10 ms/token 里有多少是 40 层的小 kernel 延迟、多少是 GDN 的 14.3 µs 状态更新，同样要那支探针。
 
+#### 拆那 60%：探针结果与本轮的第二个改动
+
+`ncu` 在本机被 `ERR_NVGPUCTRPERM` 挡住（Windows 的 GPU 计数器要管理员在 NVIDIA 控制面板放行），
+退路是一支 **env 门控的 cudaEvent 探针**：在 `run_segment` 的层循环里给 prep / ple / attn_hc /
+mixer / mlp_hc / moe / head 各打一对事件，区间归给"发起它的那个桶"，跨段的间隔单独记
+`between`。探针只用于测量，未进树。
+
+4K prompt（UD-IQ1_S，device 专家，`--no-cuda-graph`，1024 chunk）逐趟读数：
+
+| 趟 | mixer | moe | attn_hc | mlp_hc | ple | prep | between |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 第 1 趟（1024 token） | 131.9 (42%) | 127.8 (41%) | 4.0 | 3.7 | 30.6 (10%) | 10.4 | 3.3 |
+| 第 2 趟（1024 token） | 167.6 (33%) | 130.4 (26%) | 122.8 (24%) | 82.8 (16%) | 1.6 | 0.1 | 1.5 |
+| 单 token（decode） | 5.8 (30%) | 8.7 (44%) | 1.8 | 2.0 | 0.2 | 0.1 | 0.7 |
+
+两点结论：
+
+1. **层循环内的 GPU 工作只占 prefill 墙钟的一半左右**（4K：两趟 312 + 507 ms 对 1.8 s；
+   32K：只标到两趟 819 ms 对 14.2 s）。剩下的一半在层循环之外 —— 每趟/每块的准备
+   （`stage_rows` 的 n-gram 行上载、路由 settle、页表与 KV append），探针没覆盖到那一段。
+   这就是 prefill 与 T 线性、而 tok/s 只有 2.3k 的真实原因：**不是 kernel 慢，是每块都有一次
+   与 token 数不成比例的固定开销**。
+2. 层循环内 steady state 的排序是 **mixer（attention + GDN）> MoE > hyper-connection**，
+   第 2 趟起 attn_hc + mlp_hc 合计反而超过 10%（超连接读写在 inp/out 之间反复读写 stack +
+   workspace，是下一个值得看的算子）。
+
+由此得到本轮第二个改动：**单卡的 Qwen4 / Flash-Next core 在显存允许时自动把
+`--prefill-chunk` 从 1024 抬到 4096**（`qwen4_exp_core.cpp`，判据与已有的 tensor-parallel 抬宽一致：
+`free >= workspace/3 + 384 MiB`，不够就保持 1024）。85K、128 新 token、两轮：
+
+| chunk | prefill | decode | workspace | free after startup |
+|---|---:|---:|---:|---:|
+| 1024 | 2.25k / 2.25k | 94.6 / 94.7 | 2.71 GiB | 2.40 GiB |
+| 4096 | 2.79k / 2.78k | 92.8 / 93.4 | 3.55 GiB | 1.63 GiB |
+
+4K：2.30k → 2.89k（+26%），32K：2.29k → 2.87k（+25%），85K：2.25k → 2.78k（+24%）；decode
+在 4K/32K 持平，85K 掉 1.8%（页表与 append 的粒度变了，未深究）。显式给 `--prefill-chunk 4096`
+在 27B 上也 +14%（891 → 1.02k），但那条路走的是 Qwen3.5 core，本轮的自动抬宽**没有覆盖它**。
+
 ---
 
 ## 6. 度量口径
