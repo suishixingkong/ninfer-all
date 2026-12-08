@@ -1214,6 +1214,11 @@ public:
            runtime::ExecutionTiming* failed_timing = nullptr);
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&& pending) noexcept;
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept;
+    // Runs retention deferred by finish() (kvmem capture + retain + lane clear).
+    // Must execute on the engine thread after the caller was woken and before
+    // new work binds the still-busy program lane.
+    void drain_pending_finishes() noexcept;
+    [[nodiscard]] bool has_pending_finishes() const noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     // The Device KV lease of an active sequence is extended on demand at a decode-round boundary.
     // When the pool can no longer extend it, the sequence finishes at the frontier its lease

@@ -943,7 +943,19 @@ private:
         }
         // Sample Program-owned host gauges at the existing execution boundary.
         // HTTP pollers read only this published snapshot and never query CUDA.
-        if (kvmem_enabled_) snapshot.kvmem = instance_.program->memory_summary().kvmem;
+        // KVMem's summary walks every checkpoint record (hash-set dedup + per-snapshot account);
+        // that scan measured ~90 ms and used to sit on every request's last-token→done path.
+        // Refresh it on a TTL instead: request completion publishes the cached gauge, and the
+        // periodic stats reporter or a later completion picks up a fresh scan.
+        if (kvmem_enabled_) {
+            const Clock::time_point now = Clock::now();
+            if (kvmem_summary_at_.time_since_epoch().count() == 0 ||
+                now - kvmem_summary_at_ >= std::chrono::milliseconds(2000)) {
+                kvmem_summary_cache_ = instance_.program->memory_summary().kvmem;
+                kvmem_summary_at_    = now;
+            }
+            snapshot.kvmem = kvmem_summary_cache_;
+        }
         {
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
@@ -1716,6 +1728,12 @@ private:
         return cancelled;
     }
 
+    void drain_deferred_finishes() {
+        if constexpr (requires { instance_.program->drain_pending_finishes(); }) {
+            instance_.program->drain_pending_finishes();
+        }
+    }
+
     bool settle_terminal_requests(HostPhaseMeasurement& boundary) {
         const bool manager_transaction = resources_.context_transaction_kind().has_value();
         const bool program_transaction = instance_.program->has_context_transaction();
@@ -1723,6 +1741,7 @@ private:
             throw std::logic_error("Engine and Program disagree before terminal settlement");
         }
         if (program_transaction) { return false; }
+        drain_deferred_finishes();
 
         bool changed = false;
         for (;;) {
@@ -1783,11 +1802,17 @@ private:
             // runtime_stats() read after generate() returns reflects the released lane.
             remove_completed_slot(lane);
             if (request->requeue && request->requeue->target) {
+                // A requeue re-binds program state; retention deferred by this
+                // request's finish must settle first.
+                drain_deferred_finishes();
                 requeue_request(request);
                 publish_runtime_stats();
             } else {
                 publish_runtime_stats();
                 complete_success(request, reason);
+                // The caller is awake: pay deferred kvmem retention now, off the
+                // [DONE] path, and before the engine thread binds any new lane.
+                drain_deferred_finishes();
             }
             boundary = begin_host_phase();
             changed  = true;
@@ -3763,6 +3788,8 @@ private:
                     bool active = materializing_.has_value();
                     if constexpr (requires { instance_.program->memory_maintenance_pending(); })
                         active = active || instance_.program->memory_maintenance_pending();
+                    if constexpr (requires { instance_.program->has_pending_finishes(); })
+                        active = active || instance_.program->has_pending_finishes();
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                         active = active || slots_[lane] != nullptr;
                     }
@@ -3815,6 +3842,7 @@ private:
                 }
                 set_host_work_class(HostWorkClass::Control);
                 HostPhaseMeasurement boundary = begin_host_phase();
+                drain_deferred_finishes();
                 if constexpr (requires { instance_.program->progress_memory_storage(); }) {
                     if (instance_.program->progress_memory_storage()) {
                         request_admission_check();
@@ -4088,6 +4116,9 @@ private:
     const bool structured_output_;
     const std::uint32_t max_concurrency_;
     const bool kvmem_enabled_;
+    // TTL cache for the expensive KVMem MemorySummary scan (see publish_runtime_stats).
+    KvmemMemorySummary kvmem_summary_cache_{};
+    Clock::time_point kvmem_summary_at_{};
     const bool thorough_admission_search_;
     const bool branch_anchors_;
     const bool endpoint_anchors_;

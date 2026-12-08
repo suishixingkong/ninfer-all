@@ -193,6 +193,7 @@ public:
         ServeOptions options, StartupObserver startup_observer = {},
         DiagnosticObserver diagnostic_observer                                   = {},
         std::function<void(const ninfer::SlotAutoSaveEvent&)> auto_save_listener = {});
+    ~GenerationService();
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 

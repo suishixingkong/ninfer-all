@@ -745,6 +745,27 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
         return out;
     }
     if (!request.publish_continuation) {
+        // Kvmem retention can copy a full state image (capture_memory_checkpoint
+        // does memset + D2H + synchronize). Defer that tail off the terminal
+        // path: finish() returns Consume immediately and the engine drains the
+        // queue after waking the caller, before binding any new work to the
+        // still-busy program lane. Only the retention-eligible case defers;
+        // everything else keeps the synchronous path and its abort semantics.
+        bool deferred = false;
+        if (kvmem_window_tokens && request.allow_memory_reuse && state.window.statistics &&
+            request.lifecycle == Lifecycle::Finishable) {
+            try {
+                deferred = can_clear_lane_strict(state);
+            } catch (...) { deferred = false; }
+        }
+        if (deferred) {
+            pending_finish_lanes_.push_back(lane);
+            out.disposition = runtime::FinishDisposition::Released;
+            out.timings     = request.timings;
+            out.speculative = std::move(request.speculative_stats);
+            out.status      = runtime::ConsumeStatus::Consumed;
+            return out;
+        }
         capture_memory_endpoint(state, request);
         retain_memory_history(state, request, true);
         if (!clear_lane_strict(state, request)) { return out; }
@@ -782,6 +803,37 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
     out.disposition = runtime::FinishDisposition::Catalogued;
     out.status      = runtime::ConsumeStatus::Consumed;
     return out;
+}
+
+void ProgramImpl::drain_pending_finishes() noexcept {
+    if (pending_finish_lanes_.empty()) { return; }
+    // Same precondition as finish(): never settle retention under an open
+    // context transaction. Skip and retry at the next drain point.
+    if (has_context_transaction() || pending_transaction_) { return; }
+    const auto lanes      = std::move(pending_finish_lanes_);
+    pending_finish_lanes_ = {};
+    for (const std::uint32_t lane : lanes) {
+        // Index directly: this noexcept drain must never throw where
+        // active_sequence would.
+        const std::uint32_t index = lane < max_concurrency ? active_continuations[lane]
+                                                           : continuation_capacity;
+        if (index >= continuation_capacity ||
+            continuation_slots[index].role != ContinuationSlotRole::Active) {
+            invalidate_lane(lane);
+            advance_resource_revision();
+            continue;
+        }
+        SequenceState& state    = continuation_states[index];
+        RequestControl& request = requests[lane];
+        capture_memory_endpoint(state, request);
+        retain_memory_history(state, request, true);
+        // can_clear_lane_strict passed when the finish was deferred and the
+        // engine thread never touched the lane in between, so this succeeds.
+        // The fallback only keeps the lane reusable if an invariant broke.
+        if (!clear_lane_strict(state, request)) { clear_lane_best_effort(state, request); }
+        invalidate_lane(lane);
+        advance_resource_revision();
+    }
 }
 
 bool ProgramImpl::publish_active_continuation(SequenceState& state, RequestControl& request,

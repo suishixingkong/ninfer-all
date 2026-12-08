@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <mutex>
 #include <stdexcept>
@@ -24,6 +25,7 @@
 #include <string_view>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 
 namespace ninfer::serve {
 
@@ -35,6 +37,33 @@ struct RequestCapacity {
     std::size_t peak   = 0;
     const std::size_t maximum;
     kvmem::GeneratedHistory history;
+
+    // History publish runs after the response is on the wire (GenerationService::run only
+    // enqueues), so the client's last-token→[DONE] window no longer carries it. The queue is
+    // drained before the next history lookup and at service teardown, which keeps publish
+    // happens-before the next prepare_history without holding the response path.
+    std::mutex publish_mutex;
+    std::vector<std::function<void()>> pending_publishes;
+
+    void enqueue_publish(std::function<void()> job) {
+        if (!job) { return; }
+        std::lock_guard lock(publish_mutex);
+        pending_publishes.push_back(std::move(job));
+    }
+    void drain_publishes() {
+        std::vector<std::function<void()>> jobs;
+        {
+            std::lock_guard lock(publish_mutex);
+            jobs.swap(pending_publishes);
+        }
+        for (auto& job : jobs) {
+            try {
+                job();
+            } catch (...) {
+                // A failed publish must not block later lookups or later publishes.
+            }
+        }
+    }
 };
 
 struct RequestLifetime {
@@ -167,38 +196,50 @@ static bool uses_history(const GenerationRequest& req, const PromptInput& input)
            !(req.layerwise_query && req.layerwise_query->begin);
 }
 
-static void publish_history(RequestLifetime& lifetime, const GenerationOutcome& outcome, Engine& engine,
-                            bool discarded_calls) {
+// Builds the deferred body of publish_history. Returns an empty function when there is nothing
+// to publish. The job captures what it needs by value and holds RequestCapacity (and thus
+// GeneratedHistory) alive; Engine outlives every job because ~GenerationService drains first.
+static std::function<void()> make_history_publish_job(RequestLifetime& lifetime,
+                                                      const GenerationOutcome& outcome,
+                                                      Engine& engine, bool discarded_calls) {
     auto prefix = std::move(lifetime.history_prompt);
     if (prefix.ids.empty() || outcome.tokens.empty() || !outcome.branches.empty() ||
-        outcome.finish_reason == FinishReason::Cancelled || outcome.finish_reason == FinishReason::None) { return; }
-    ChatTurn reply;
-    reply.role = ChatRole::Assistant;
-    reply.reasoning_content = outcome.reasoning;
-    if (!outcome.text.empty()) { reply.content.push_back(ContentPart{.text = outcome.text}); }
-    for (const auto& call : outcome.tool_calls) {
-        reply.tool_calls.push_back({{}, call.name, call.arguments_json});
+        outcome.finish_reason == FinishReason::Cancelled || outcome.finish_reason == FinishReason::None) {
+        return {};
     }
     auto key = std::move(lifetime.history_key);
-    if (key.empty()) { return; }
-    CallNumbers unused;
-    std::size_t index = 0;
-    if (!history_turn(key, reply, nullptr, unused, index, nullptr)) { return; }
-    auto& history = lifetime.capacity->history;
-    if (discarded_calls || outcome.finish_reason == FinishReason::StopString || outcome.matched_stop_string) {
-        history.mark_ambiguous(std::move(key));
-        return;
-    }
-    for (auto token : outcome.tokens) {
-        const auto bytes = engine.token_bytes(token);
-        if (bytes.empty()) { history.mark_ambiguous(std::move(key)); return; }
-        prefix.text += bytes;
-        prefix.ids.push_back(token);
-    }
-    if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
-        std::fprintf(stderr,"KVMEM_HISTORY publish_key_bytes=%zu prefix_rows=%zu\n",key.size(),prefix.ids.size());
-    }
-    history.publish(std::move(key), std::move(prefix));
+    if (key.empty()) { return {}; }
+    auto capacity = lifetime.capacity;
+    return [capacity, engine = &engine, discarded_calls, prefix = std::move(prefix),
+            key = std::move(key), reasoning = outcome.reasoning, text = outcome.text,
+            tool_calls = outcome.tool_calls, finish_reason = outcome.finish_reason,
+            matched_stop_string = outcome.matched_stop_string, tokens = outcome.tokens]() mutable {
+        ChatTurn reply;
+        reply.role = ChatRole::Assistant;
+        reply.reasoning_content = std::move(reasoning);
+        if (!text.empty()) { reply.content.push_back(ContentPart{.text = std::move(text)}); }
+        for (const auto& call : tool_calls) {
+            reply.tool_calls.push_back({{}, call.name, call.arguments_json});
+        }
+        CallNumbers unused;
+        std::size_t index = 0;
+        if (!history_turn(key, reply, nullptr, unused, index, nullptr)) { return; }
+        auto& history = capacity->history;
+        if (discarded_calls || finish_reason == FinishReason::StopString || matched_stop_string) {
+            history.mark_ambiguous(std::move(key));
+            return;
+        }
+        for (auto token : tokens) {
+            const auto bytes = engine->token_bytes(token);
+            if (bytes.empty()) { history.mark_ambiguous(std::move(key)); return; }
+            prefix.text += bytes;
+            prefix.ids.push_back(token);
+        }
+        if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+            std::fprintf(stderr,"KVMEM_HISTORY publish_key_bytes=%zu prefix_rows=%zu\n",key.size(),prefix.ids.size());
+        }
+        history.publish(std::move(key), std::move(prefix));
+    };
 }
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
@@ -534,6 +575,12 @@ GenerationService::GenerationService(
     count_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
     branch_memo_ = std::make_shared<BranchMemo>(kBranchMemoRecords);
+}
+
+GenerationService::~GenerationService() {
+    // Deferred history publishes must land before Engine/RequestCapacity go away.
+    if (request_capacity_) { request_capacity_->drain_publishes(); }
+    if (count_capacity_) { count_capacity_->drain_publishes(); }
 }
 
 void GenerationService::refuse_family_options() const {
@@ -901,6 +948,8 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             std::optional<history::Preparation> history_work;
             if (options_.kvmem.selected_tokens && cache_participation == CacheParticipation::ReadWrite &&
                 uses_history(request,input)) {
+                // Publish of a previous request must land before this lookup reads the directory.
+                request_capacity_->drain_publishes();
                 history_work = prepare_history(request_capacity_->history,prepared.lifetime->history_key,request,input);
             }
             const history::Scope history_scope(history_work ? &*history_work : nullptr);
@@ -993,6 +1042,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
         };
         std::optional<history::Preparation> history_work;
         if (options_.kvmem.selected_tokens && options_.allow_prefix_reuse && uses_history(request, input)) {
+            request_capacity_->drain_publishes();
             history_work = prepare_history(request_capacity_->history,lifetime->history_key,request,input);
             history_work->capacity_sentinel = static_cast<std::size_t>(options_.max_context) + 1;
         }
@@ -1165,7 +1215,10 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         outcome.tool_calls.resize(1);
     }
     if (prepared.lifetime && !prepared.lifetime->history_prompt.ids.empty() && !cancellation.requested()) {
-        publish_history(*prepared.lifetime, outcome, *engine_, discarded_calls);
+        // Deferred: the response path must not carry history publish (measured 100-190 ms on
+        // short/long outputs). The queue is drained before the next history lookup.
+        prepared.lifetime->capacity->enqueue_publish(
+            make_history_publish_job(*prepared.lifetime, outcome, *engine_, discarded_calls));
     }
     return outcome;
 }

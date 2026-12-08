@@ -641,6 +641,10 @@ DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
 
 FinishResult Program::finish(SequenceHandle sequence) noexcept { return impl_->finish(sequence); }
 
+void Program::drain_pending_finishes() noexcept { impl_->drain_pending_finishes(); }
+
+bool Program::has_pending_finishes() const noexcept { return impl_->has_pending_finishes(); }
+
 AbortResult Program::abort(SequenceHandle sequence) noexcept { return impl_->abort(sequence); }
 
 std::optional<std::uint32_t>

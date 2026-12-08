@@ -1152,6 +1152,8 @@ public:
                                       runtime::ExecutionTiming* failed_timing);
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&& pending) noexcept;
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept;
+    void drain_pending_finishes() noexcept;
+    [[nodiscard]] bool has_pending_finishes() const noexcept { return !pending_finish_lanes_.empty(); }
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     [[nodiscard]] ReleaseResult release_continuation(ContinuationHandle&& continuation) noexcept;
 
@@ -1273,6 +1275,10 @@ public:
     std::unique_ptr<KvmemIdleTransfer> memory_idle_transfer;
     std::vector<std::weak_ptr<KvmemHistoryPreparation::Work>> memory_history_work;
     bool memory_idle_requested = false;
+    // Lanes whose terminal finish deferred kvmem retention (capture + retain +
+    // clear). Drained by the engine after the caller is woken, before any new
+    // work binds the still-busy program lane.
+    std::vector<std::uint32_t> pending_finish_lanes_;
     std::unique_ptr<kvmem::StorageIoQueue> memory_io;
     std::uint64_t memory_retained_budget = 0; // logical payload; physical H/D remain separate
     const std::uint32_t max_concurrency;
