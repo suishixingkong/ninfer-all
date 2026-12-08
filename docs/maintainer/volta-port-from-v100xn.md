@@ -1025,6 +1025,23 @@ mixer / mlp_hc / moe / head 各打一对事件，区间归给"发起它的那个
 在 4K/32K 持平，85K 掉 1.8%（页表与 append 的粒度变了，未深究）。显式给 `--prefill-chunk 4096`
 在 27B 上也 +14%（891 → 1.02k），但那条路走的是 Qwen3.5 core，本轮的自动抬宽**没有覆盖它**。
 
+**Qwen3.5 core（27B）为什么还没自动抬宽**：它的 `--prefill-chunk` 默认在
+`model_instance.cpp:1130` 就定了（device 专家 1024、host/disk 4096），那时权重还没载入，
+拿不到"能不能装下更宽 chunk 的 workspace"这个判据；而 qwen4 的抬宽是在 executor 建好之后
+用 `memory() + rank_free_bytes()` 量一次再重建，qwen3_5 这边对应的是 Program 的布局，
+没有同样廉价的二次报价。显式给 `--prefill-chunk 4096` 在本机是安全的，也可以更快：
+
+| 27B IQ3_S | prefill | decode | workspace peak | free after startup |
+|---|---:|---:|---:|---:|
+| 85K，chunk 1024 | 614 | 37.7 | 288 MiB | 1.89 GiB |
+| 85K，chunk 4096 | 659 | 37.8 | 816 MiB | 1.35 GiB |
+| 4K，chunk 1024 | 891 | 42.7 | 288 MiB | — |
+| 4K，chunk 4096 | 1.02k | 42.7 | 816 MiB | — |
+
+注意 85K 上只 +7%（4K 上 +14%）：chunk 抬宽摊薄的是每块的固定开销，而 85K 时每块的注意力
+本身已经很重。要把它做成默认，需要在 Qwen3.5 的 layout 报价上再加一次"宽 chunk 能不能装下"
+的探测，而不是改 `model_instance.cpp` 那个全局默认——那会让内存更紧的卡片在载入时硬失败。
+
 ---
 
 ## 6. 度量口径
