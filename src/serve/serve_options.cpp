@@ -2506,7 +2506,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
              std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens) +
                  options.speculative.draft_tokens <= options.kvmem.reserve_tokens);
         const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2) && memory_ngram_supported &&
-            options.speculative.mtp_attention_window == 0;
+            options.speculative.mtp_attention_window.value_or(0) == 0;
 
         if (legacy_cache_flag || hybrid_option_flag || original_cache_selected ||
             options.context_cache.mode != ContextCacheMode::Legacy ||
@@ -2641,6 +2641,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.kvmem                    = options.kvmem;
     engine_options.max_concurrency          = options.max_concurrency;
+    engine_options.max_concurrency_auto     = options.max_concurrency_auto;
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;

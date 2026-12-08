@@ -521,7 +521,8 @@ static int kvmem_option_tests() {
         failures += check(rejected != memory_enabled, "KVMem SSD enablement validation mismatch");
     }
     for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--kv-capacity", "1024"}, {"--max-concurrency", "9"},
+             {"--kv-capacity", "1024"},
+             {"--max-concurrency", std::to_string(ninfer::kMaximumConcurrency + 1)},
              {"--kvmem-budget", "127"}, {"--kvmem-host-mib", "0"},
              {"--prefill-chunk", "127"}, {"--kvmem-host-mib", "18446744073709551615"}}) {
         auto args = memory_args; args.insert(args.end(), extra.begin(), extra.end());
@@ -774,7 +775,8 @@ static int kvmem_option_tests() {
                 "KVMem NVFP4/K8V4 resident-image settings were not preserved");
         }
         for (const auto& extra : std::vector<std::vector<std::string>>{
-                 {"--max-concurrency", "9"}, {"--vision", "--max-concurrency", "9"},
+                 {"--max-concurrency", std::to_string(ninfer::kMaximumConcurrency + 1)},
+                 {"--vision", "--max-concurrency", std::to_string(ninfer::kMaximumConcurrency + 1)},
                  {"--spec", "mtp", "--draft-tokens", "16"},
                  {"--spec", "mtp", "--draft-tokens", "4", "--adaptive-mtp", "--max-concurrency", "2", "--ngram-draft-tokens", "64"},
                  {"--spec", "mtp", "--draft-tokens", "3", "--lookup-ngram", "1"},
