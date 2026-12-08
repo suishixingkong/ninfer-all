@@ -521,7 +521,18 @@ struct NgramTableOptions {
     // A table artifact to read the rows from; empty takes the model artifact's own.
     std::filesystem::path path;
     NgramResidency residency = NgramResidency::Disk;
-    NgramIo io               = NgramIo::Buffered;
+    // How the rows are read. Linux's positioned reads answer a page-cache hit inside the kernel
+    // without a queue round trip (File::read_resident), so they stay the default there. Windows has
+    // no such probe: a buffered row enters the kernel and the IOCP queue for every address, and a
+    // 32,768-token prompt on a Tesla V100 spent 1.4-5.4 s of its prefill waiting for rows that a
+    // mapping copies out of the same page cache in 13-38 ms (--ngram-io mmap, measured). The
+    // mapping is therefore the default where the probe does not exist, and `buffered` stays
+    // available for a table whose file does not fit the address range or is being rewritten.
+#ifdef _WIN32
+    NgramIo io = NgramIo::Mapped;
+#else
+    NgramIo io = NgramIo::Buffered;
+#endif
     // Disk, RamHot: cached/resident rows and their index take at most this RAM. Empty takes
     // zero for Disk and 4 GiB for RamHot. Ram always loads the whole table.
     std::optional<std::uint64_t> ram_budget_bytes;

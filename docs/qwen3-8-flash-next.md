@@ -294,7 +294,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | `--expert-direct auto\|on\|off` | disk experts on Linux: the NVMe drive writes the experts straight into device memory through NInfer's kernel modules; `auto` (default) when they are loaded and a self-test read passes, `on` fails startup otherwise ([disk expert reads](expert-disk-reads.md)) |
 | `--ngram-table PATH` | the table artifact to read the n-gram rows from; required for a model stored without its table. Any table of the model's hash constants, row count and row width, in any row format ([another table of the same shape](#another-table-of-the-same-shape)) |
 | `--ngram-residency disk\|ram\|ram-hot` | where the n-gram rows come from: the table's file, 16 rows a token (default); the whole 28.8 GB table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file ([the n-gram rows](#the-n-gram-rows)) |
-| `--ngram-io buffered\|direct\|mmap` | how rows are read from the file: positioned reads through the OS page cache (default), reads past it (`O_DIRECT`, `FILE_FLAG_NO_BUFFERING`), or copies out of a mapping |
+| `--ngram-io buffered\|direct\|mmap` | how rows are read from the file: positioned reads through the OS page cache (default on Linux), reads past it (`O_DIRECT`, `FILE_FLAG_NO_BUFFERING`), or copies out of a mapping (default on Windows, which has no resident-read probe and pays a kernel and IOCP round trip per buffered row) |
 | `--ngram-io-depth N` | row reads in flight (1 to 1024, default 64) |
 | `--ngram-dedupe on\|off` | read a row that a pass addresses several times (a repeated n-gram) once and copy it to its other places (default `on`); the rows are the same either way |
 | `--ngram-hot-profile PATH` | `ram-hot`: override the selected table's embedded profile with a `ninfer-ngram-profile` file |
@@ -491,7 +491,7 @@ A pass reads the 16 rows each of its tokens addresses (1,440 bytes a token in IQ
 has hashed them, `--ngram-io-depth` reads at once, and uploads them just before the PLE layer
 (block 1): the GPU embeds the tokens and runs block 0 while the rows are read, and waits only if
 the read takes longer. A prompt span reads the rows of all its chunks in one batch the same way,
-while every chunk passes block 0. `--ngram-io` chooses how the file is read. `buffered` (the default) goes
+while every chunk passes block 0. `--ngram-io` chooses how the file is read. `buffered` (the default on Linux) goes
 through the OS page cache, which then keeps a 4 KiB page for each row it read; `direct` bypasses the
 OS page cache, so every row-cache miss reads from the drive; `mmap` copies the rows out
 of a read-only mapping of the file. A row the pass addresses several times (a repeated n-gram) is

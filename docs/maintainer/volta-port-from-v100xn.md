@@ -880,6 +880,111 @@ fast 单独的 A/B。所以把那个 `bool` 搬过来只会得到一个永远为
 **结论：不做。** 要拿这块的速度，前置是四件整活——QUASAR NVFP4 产物（S6 已判"无产物受益"）、
 long attention 的 kernel、qwen3_6 的 target 层、以及多卡 MTP 执行器的三个 API——不是这个开关。
 
+### S10 16 GB V100 上的 Qwen4-35B-A3B：专家/ KV 分层与 prefill 成本结构（2026-12-08）
+
+目标：在一块 16 GB 的 V100-SXM2 上把 35B-A3B 建起来（Q4 级别权重装不进显存），并回答
+"活跃专家进显存、其余留内存；KV 历史一部分留内存" 这条路在 ninfer-all 上是否已经存在、
+代价多少。结论先说：**两条分层都已经在树里，代价可测；本轮只改了一个默认值。**
+
+本机：Tesla V100-SXM2-16GB（16,384 MiB，900 GB/s HBM2），驱动 572.83，Windows/WDDM，
+硬件加速 GPU 调度开。产物 `Qwen4-35B-A3B-UD-IQ1_S-ninfer-v3.ninfer` +
+`Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer`（表中 "Q4" 指 n-gram 表是 IQ4_NL，
+文本权重是 UD-IQ1_S：文件 10.85 GB，**载入 8.65 GiB**）。
+
+#### 显存预算（引擎自报，rk8v4 KV）
+
+| 项 | 4K | 32K | 85K |
+|---|---:|---:|---:|
+| weights | 8.65 GiB | 8.65 GiB | 8.65 GiB |
+| workspace peak | 1.80 GiB | 2.71 GiB | 2.71 GiB |
+| state | 99 MiB | 357 MiB | 827 MiB |
+| KV payload | 31.9 MiB | 255.0 MiB | 661.9 MiB |
+| free after startup | 4.06 GiB | 2.89 GiB | 2.40 GiB |
+
+KV 是 **7.6 KiB/token**（rk8v4，2 个 KV head ×256，只有 8 个 full-attention 层）。即便 85K 也只要
+0.65 GiB —— 在这套产物上**不需要把 KV 放到内存**，`--kv-resident all` 就够。真正装不下的是权重：
+Q4 级别（IQ4_NL 全量约 18–19 GiB）单卡 16 GB 必然要分层。
+
+#### 专家分层：`--expert-residency host` 已经在树里
+
+同一产物 4K、128 新 token、仅换专家驻留与设备缓存（其余全同）：
+
+| 专家 | 设备专家缓存 | prefill | decode | expert hits |
+|---|---:|---:|---:|---:|
+| device | — | 2.29k tok/s | 100.3 tok/s | — |
+| host | 1920 MiB | 2.19k tok/s | 48.8 tok/s | 3.3% |
+| host | 4096 MiB | 2.19k tok/s | 54.5 tok/s | 4.1% |
+| host | 6144 MiB | 2.17k tok/s | 68.5 tok/s | 4.7% |
+
+三点要记住：
+
+1. **prefill 几乎不掉**（2.29k → 2.17k，−5%）：超过 8 token 的调用把 miss 拷进设备 staging、
+   由 GPU 算（`--expert-misses staged`、`--expert-prefill-buffers 2`），拷贝与计算重叠。
+2. **decode 掉一半**，而且是 PCIe 带宽账：8 专家 × 40 层 × 0.7 MiB ≈ 230 MB/token，PCIe 3.0 x16
+   的 ~12 GB/s 就是 19 ms/token（实测 48.8 tok/s）。命中率只有 3–5%，所以缓存越大越接近可用。
+3. 命中率低不是因为缓存小（6144 MiB = 8720 槽，全库 10,240 个专家），而是 1-token 粒度的路由
+   随机性强。**这是下一步最值钱的一块**：profile 引导填充（`--expert-profile`）、
+   `--expert-cache-adaptive`、以及跨层共享的替换策略都还没在本机量过。
+
+Windows 上的一个坑：默认 `--expert-host-mib` 受 **GPU 共享内存段 − 4 GiB** 限制（WDDM 把
+pinned host 算进那段），所以 18 GiB 的 Q4 权重里大约只有 12 GiB 能 pin，其余按 disk 专家从文件
+读（`--expert-mirror` 双盘、`--expert-direct` 都不适用于 Windows）。这条要在真 Q4 产物上再量。
+
+#### KV 分层：`--kv-resident` 可用，`--kv-host-mib` 不行
+
+- `--kv-resident N|all|auto`（Flash-Next / Qwen4）：每个 sparse-attention 层留在设备上的位置数，
+  更长的上下文把 KV 留 pinned RAM、GPU 只留它读的块 —— 这条路与平台无关，本机可用。
+- `--kv-host-mib`（VMM 的 host tier，把 pinned host 映射进设备地址空间）在帮助里就写明
+  **Qwen3.5 family、单卡、Linux**；本机还多一层：WDDM 对
+  `CU_MEM_LOCATION_TYPE_HOST` 先报粒度再对 `cuMemCreate` 回 `CUDA_ERROR_INVALID_VALUE`
+  （`src/core/vmm.cu` 的 `host_granularity()` 探针就是为此加的），所以这条**在 Windows 上必然缺席**。
+
+#### 本轮的改动：n-gram 行读取的平台默认
+
+`--ngram-io` 在 Windows 上默认从 `buffered` 改成 `mmap`（`NgramTableOptions::io`）。
+理由是有据可查的平台差异：`File::read_resident`（page-cache 命中直接拷贝、不进内核队列）
+只有 Linux 实现，Windows 上每个 buffered 行都要过内核 + IOCP 队列。32K prompt、同产物、
+两轮（第二轮 page cache 已热）：
+
+| `--ngram-io` | prefill | model elapsed | ngram stalls |
+|---|---:|---:|---:|
+| buffered（冷） | 1.67k | 20.8s | 5,393 ms |
+| buffered（热） | 2.07k / 2.09k | 17.0s / 16.9s | 1,597 ms / 1,448 ms |
+| mmap（热） | 2.29k / 2.29k | 15.5s / 15.5s | 37.6 ms / 13.1 ms |
+
+4K 上 buffered 冷启也有 941 ms 停顿。85K 上 mmap 仍有 3.1 s（1.9 GB 行随机读，page cache 装不住
+11.5 GB 的表），所以长上下文还有 `--ngram-residency ram-hot` 的空间，但它需要 profile
+（`ninfer-ngram-profile`），本轮没做。
+
+#### prefill / decode 的成本结构（prefill 与 T 线性，decode 与上下文无关）
+
+同一产物、device 专家、mmap、`--spec none`：
+
+| 深度 | prompt | prefill（扣掉 ngram 停顿） | decode |
+|---|---:|---:|---:|
+| 4K | 4,044 | 2.35k tok/s | 100.3 |
+| 32K | 32,508 | 2.30k tok/s | 97.4 |
+| 85K | 85,000 | 2.27k tok/s | 95.3 |
+
+prefill 的 tok/s 在 4K→85K 几乎不动，**说明长上下文的瓶颈不是 attention 的 O(T²)**（sparse
+attention 每 query 只取 2048 个 key，indexer 在压缩 4× 的 key 上打分）；decode 在 4K 与 85K 也
+几乎一样，**说明也不是 KV 带宽**。成本全在每 token 的稠密工作量上，两块已量：
+
+| 组件 | 实测（每 1024-token chunk） | 折算 85K prefill | 占总 prefill |
+|---|---:|---:|---:|
+| MoE（`ninfer_gguf_moe_matrix_bench`，IQ1_S 1924.1+741.4 µs/层） | 107 ms | 9.0 s | ~24% |
+| GDN（`ninfer_gated_delta_net_bench` 2189 µs/层 × 32 层） | 70 ms | 6.0 s | ~15% |
+| n-gram 行（mmap） | ~0 | ~0 | 0（buffered 时 8–28%） |
+| attention / indexer / shared expert / norms / hyper-connection | 未单独量 | ~22 s | ~60% |
+
+两块已量的都跑在峰值的 5–15%：MoE 矩阵核在 Volta 上走的是 m8n8k4 FP16（`ggml_bridge_sm70.cuh`），
+GDN 的 124.88 MiB 流量只跑到 59.8 GB/s。剩下 60% 没拆开，**下一轮第一件事就是拆它**
+（ncu 在本机被 `ERR_NVGPUCTRPERM` 挡住，需要管理员权限给 GPU 计数器；替代方案是在
+`src/models/qwen4_exp/executor.cpp` 加一个 env 门控的 cudaEvent 计时探针，不入树）。
+
+decode 侧：CUDA Graph 是命脉（`--no-cuda-graph` 时 100.3 → 55.3 tok/s）；开了图之后
+10 ms/token 里有多少是 40 层的小 kernel 延迟、多少是 GDN 的 14.3 µs 状态更新，同样要那支探针。
+
 ---
 
 ## 6. 度量口径
