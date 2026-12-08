@@ -901,7 +901,8 @@ long attention 的 kernel、qwen3_6 的 target 层、以及多卡 MTP 执行器�
 | KV payload | 31.9 MiB | 255.0 MiB | 661.9 MiB |
 | free after startup | 4.06 GiB | 2.89 GiB | 2.40 GiB |
 
-KV 是 **7.6 KiB/token**（rk8v4，2 个 KV head ×256，只有 8 个 full-attention 层）。即便 85K 也只要
+KV 是 **7.97 KiB/token**（rk8v4，2 个 KV head × 256 个值；40 层里 `layer_types` 每 4 层一个
+full attention，共 10 个 QSA 层，其余 30 层是 Gated DeltaNet）。即便 85K 也只要
 0.65 GiB —— 在这套产物上**不需要把 KV 放到内存**，`--kv-resident all` 就够。真正装不下的是权重：
 Q4 级别（IQ4_NL 全量约 18–19 GiB）单卡 16 GB 必然要分层。
 
@@ -973,7 +974,7 @@ attention 每 query 只取 2048 个 key，indexer 在压缩 4× 的 key 上打�
 | 组件 | 实测（每 1024-token chunk） | 折算 85K prefill | 占总 prefill |
 |---|---:|---:|---:|
 | MoE（`ninfer_gguf_moe_matrix_bench`，IQ1_S 1924.1+741.4 µs/层） | 107 ms | 9.0 s | ~24% |
-| GDN（`ninfer_gated_delta_net_bench` 2189 µs/层 × 32 层） | 70 ms | 6.0 s | ~15% |
+| GDN（`ninfer_gated_delta_net_bench` 2189 µs/层 × 30 层） | 66 ms | 5.6 s | ~15% |
 | n-gram 行（mmap） | ~0 | ~0 | 0（buffered 时 8–28%） |
 | attention / indexer / shared expert / norms / hyper-connection | 未单独量 | ~22 s | ~60% |
 
