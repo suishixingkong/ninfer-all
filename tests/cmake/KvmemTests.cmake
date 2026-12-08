@@ -61,19 +61,23 @@ target_include_directories(ninfer_kvmem_snapshot_test PRIVATE ${NINFER_KVMEM_SOU
 target_compile_features(ninfer_kvmem_snapshot_test PRIVATE cxx_std_17)
 
 # --- engine-level scenario probes (long prompt / recall / window / spill) ------
+# Each takes an artifact, a draft count and a KV type on its command line (`ninfer_tests <name>`
+# prints the usage), so none of them is a test: registered bare they would run the usage path and
+# report a failure that says nothing about the engine. They are built for a hand run.
 foreach(probe memory_sessions memory_ram_budget memory_concurrency memory_vision
                memory_disk memory_ngram active_kv_ssd ssd_failure migration_concurrency)
-  ninfer_add_test(ninfer_${probe}
+  ninfer_add_test(ninfer_${probe} MANUAL
     SOURCES experimental/${probe}.cpp LIBRARIES ninfer::engine)
 endforeach()
 # ssd_failure additionally links the spill contract.
 target_link_libraries(ninfer_ssd_failure PRIVATE kvmem)
 
-ninfer_add_test(ninfer_p4_retrieval
+# The p4 drivers take an artifact, a KV type and an output path on their command line as well.
+ninfer_add_test(ninfer_p4_retrieval MANUAL
   SOURCES experimental/p4_retrieval.cpp LIBRARIES ninfer::engine)
-ninfer_add_test(ninfer_p4_history
+ninfer_add_test(ninfer_p4_history MANUAL
   SOURCES experimental/p4_history.cpp LIBRARIES ninfer::engine)
-ninfer_add_test(ninfer_memory_formats
+ninfer_add_test(ninfer_memory_formats MANUAL
   SOURCES experimental/p4_history.cpp LIBRARIES ninfer::engine)
-ninfer_add_test(ninfer_p4_quality
+ninfer_add_test(ninfer_p4_quality MANUAL
   SOURCES experimental/p4_quality.cpp LIBRARIES ninfer::engine)

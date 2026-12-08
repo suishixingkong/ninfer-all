@@ -14,7 +14,7 @@ function(ninfer_test_includes target)
 endfunction()
 
 function(ninfer_add_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "NEEDS_SOURCE_DIR;STANDALONE" ""
+  cmake_parse_arguments(PARSE_ARGV 1 arg "NEEDS_SOURCE_DIR;STANDALONE;MANUAL" ""
     "SOURCES;LIBRARIES;TEST_ARGS")
   if(arg_STANDALONE)
     add_executable(${name} ${arg_SOURCES})
@@ -35,6 +35,14 @@ function(ninfer_add_test name)
   # real-model tests is a maximum layout that no single 24 GB card can hold -- so the test fails
   # permanently and stops being read. The executable still accepts any other configuration when run
   # by hand.
+  #
+  # MANUAL builds the program and registers no test, for a driver that cannot run without an
+  # artifact and a configuration of the caller's choosing. Such a driver prints its usage and exits
+  # non-zero on a bare command line, so registering it would add a test that is red by construction.
+  if(arg_MANUAL)
+    message(STATUS "manual driver (not a test): ${name}")
+    return()
+  endif()
   add_test(NAME ${name} COMMAND ${command} ${arg_TEST_ARGS})
 endfunction()
 
