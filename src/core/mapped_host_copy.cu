@@ -212,6 +212,20 @@ void MappedHostBuffer::copy_to_device(void* destination, std::size_t bytes,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void MappedHostBuffer::copy_from_device(const void* source, std::size_t bytes,
+                                        cudaStream_t stream) {
+    if (bytes > size_) { throw std::out_of_range("mapped host copy exceeds its buffer"); }
+    if (bytes == 0) { return; }
+    if (source == nullptr) { throw std::invalid_argument("mapped host copy has no source"); }
+    void* target = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&target, data_, 0));
+    const auto blocks =
+        static_cast<unsigned>(std::min((bytes - 1) / kThreads + 1, kMaximumBlocks));
+    copy_mapped_bytes<<<blocks, kThreads, 0, stream>>>(
+        static_cast<unsigned char*>(target), static_cast<const unsigned char*>(source), bytes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 bool copy_kernel_default(bool device_waits) {
     const char* value = std::getenv("NINFER_MISS_COPY_KERNEL");
     if (value != nullptr && (value[0] == '0' || value[0] == '1') && value[1] == '\0') {

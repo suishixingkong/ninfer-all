@@ -33,6 +33,10 @@ public:
     // Copies the first `bytes` to `destination`, memory of the current device, with a kernel on
     // `stream`. The kernel reads the host bytes when it runs, as a queued cudaMemcpyAsync does.
     void copy_to_device(void* destination, std::size_t bytes, cudaStream_t stream) const;
+    // The other direction: `bytes` of device memory into this buffer, with a kernel on `stream`,
+    // so the readback leaves the copy queue alone. The kernel's writes are visible to the host
+    // once it completes, as a queued copy's are once it lands.
+    void copy_from_device(const void* source, std::size_t bytes, cudaStream_t stream);
 
 private:
     void* data_       = nullptr;
