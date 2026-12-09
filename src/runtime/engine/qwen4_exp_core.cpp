@@ -474,20 +474,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Host and disk experts trade device KV for expert slots by default; device experts stream it
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
-    // KVMem on this executor is a windowed history: `--kvmem-budget` B positions stay on the
-    // device and the rest of `--max-context` streams from pinned host memory (ops/kv_stream.h),
-    // with the history's kept prefix pinned in the pool. Recall scoring, the host archive and the
-    // disk tier are not implemented for this executor yet, so a window is all `--kvmem` asks for.
+    // KVMem on this executor is a windowed history: `--kvmem-budget` positions are the storage a
+    // sequence keeps (core/kv_window.h), so its KV cost is the same at any position and nothing is
+    // archived beside it. Recall scoring, the host archive and the disk tier have no
+    // implementation here, so a window is all `--kvmem` asks for.
     const std::uint32_t window = options.kvmem.selected_tokens;
-    executor.kv_resident = window != 0
-                               ? window
-                               : options.kv_resident_positions.value_or(
-                                     options.expert_residency == ExpertResidency::Device
-                                         ? 0
-                                         : kDefaultKvResidentPositions);
+    // The window is the history's storage, not a cache of a larger one: every page the sequence
+    // keeps stays in device memory, and the pages beyond it never exist (core/kv_window.h). Only a
+    // window that does not fit streams (--kv-resident, or the automatic shortfall below).
+    executor.kv_window_positions      = window;
+    executor.kv_window_sink_positions = window != 0 ? kvmem_pin_positions(options.kvmem) : 0;
+    executor.kv_resident = options.kv_resident_positions.value_or(0);
     executor.kv_resident_when_short =
-        window == 0 && !options.kv_resident_positions &&
-        options.expert_residency == ExpertResidency::Device;
+        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.kv_pin_positions = window != 0 ? kvmem_pin_positions(options.kvmem) : 0;
     executor.kv_verify_transfers = options.kvmem.verify_transfers;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
@@ -674,6 +673,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                family.c_str(), kv.kv_resident, kv.kv_pin_positions,
                                options.max_context);
         }
+    }
+    // A window the device holds whole: the storage is the window, so the history costs the same at
+    // any position and nothing is archived beside it.
+    if (const auto memory = instance->executor->memory(); memory.kv_window_positions != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: KVMem window of %u positions (%u kept), the storage of the whole "
+                           "history: %.0f MiB on the device",
+                           family.c_str(), memory.kv_window_positions,
+                           memory.kv_window_sink_positions,
+                           double(memory.kv_bytes) / 1048576.0);
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =

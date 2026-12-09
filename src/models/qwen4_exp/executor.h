@@ -99,6 +99,16 @@ struct ExecutorOptions {
     // Rounded up to the stream's 4-position blocks and reserved beside one call's blocks, so it
     // costs that many pool slots. Zero pins nothing; resident layers ignore it.
     std::uint32_t kv_pin_positions = 0;
+    // Position of a sequence's history the executor keeps: 0 keeps every position up to
+    // max_context. A window makes the physical storage a ring of that many positions (whole
+    // 64-token pages, core/kv_window.h) whose first kv_window_sink_positions survive every wrap,
+    // and the indexer selects only among the pages the ring still holds. A prompt that fits in the
+    // window is bitwise identical to an unwindowed run; one that does not forgets its oldest
+    // tokens (the storage is the window, not a cache of it).
+    std::uint32_t kv_window_positions = 0;
+    // The window's kept prefix (KVMem's sink), whole pages: absolute pages [0, sink) never leave
+    // the ring. Only read with kv_window_positions, and never the whole window.
+    std::uint32_t kv_window_sink_positions = 0;
     // Report each streamed layer's resolve counters (calls, lookups, copies, overflow of the pool)
     // when the executor is destroyed: a diagnostic run's arithmetic, off by default because every
     // readback waits for the device.
@@ -180,6 +190,10 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes      = 0;
     std::uint64_t host_kv_bytes = 0;
     bool streamed_kv            = false;
+    // The window a sequence keeps (options.kv_window_positions): positions of its history the
+    // storage holds, and the kept prefix within it. Both zero when it keeps the history whole.
+    std::uint32_t kv_window_positions      = 0;
+    std::uint32_t kv_window_sink_positions = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;

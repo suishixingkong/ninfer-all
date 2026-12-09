@@ -43,6 +43,15 @@ P2 的结论要在设计里保留：**驻留策略不是杠杆**。11K prompt �
 空闲槽；1,600 token（indexer 选满整个上下文）时 `placed` 停在 427（= 上下文块数）后不再增长，此后命中率
 100%。漏只有"冷启首填"和"新被选中的块"两类，都不可消除。所以 P3 不要再去调淘汰，直接改语义。
 
+### 0.3 实现进度
+
+| 阶段 | 状态 | 实测 |
+|---|---|---|
+| P3a 存储几何 | **已实现** | 窗口 4096：`gpu sequence used` 155.2 MiB、`kv cache payload` 88.0 MiB，在 `--max-context` 8K / 32K / 128K **三次完全相同**（改前 64K 是 503.3 MiB / host 1408 MiB） |
+| P3a 位一致 | 通过 | 1,600 token prompt，`--max-context 8192 --kvmem-budget 4096` 与不窗口化的 48 个 greedy token `cmp` 相同 |
+| P3a 回退 | 通过 | 不带 `--kvmem` 的 `--kv-resident 16384` 路径与 `7d0d09bd5` 的产物逐位一致 |
+| P3b 选择域 | 待做 | 之前，`position` 越过窗口会以明确错误停下（`qwen4_exp: --kvmem-budget N positions cannot hold position M yet`），不会静默读错页 |
+
 ---
 
 ## 1. 目标与非目标
@@ -209,25 +218,30 @@ A 与 5.3 是同一套几何的两个档位（`B' = window` 时退化为 A），
 
 ## 6. 方案 A 的改动清单
 
-### 6.1 新文件：`src/core/kv_window.h`
+### 6.1 `src/core/kv_window.h`（P3a 已实现）
 
-一个纯算术映射，host 与 device 共用，单测覆盖：
+一个纯算术映射，host 与 device 共用，`tests/test_kv_window.cpp` 覆盖：
 
 ```cpp
-// 页粒度：绝对页 -> 物理页。sink 页固定，其余在 [sink, capacity) 里回卷。
-__host__ __device__ inline std::int32_t kv_window_page(std::int32_t page, std::int32_t sink_pages,
-                                                      std::int32_t capacity);
-// block 粒度（4 位置）：同一个公式。
-__host__ __device__ inline std::int32_t kv_window_block(std::int32_t block, std::int32_t sink_blocks,
-                                                        std::int32_t capacity_blocks);
-// p 位置下的可见区间：{sink_blocks, first_recent_block}。
-__host__ __device__ inline std::int32_t kv_window_first_recent(std::int32_t position,
-                                                              std::int32_t ring_blocks);
+struct KvWindow {
+    std::int32_t sink_pages;      // 保留前缀：绝对页 [0, sink) 永在
+    std::int32_t capacity_pages;  // 物理页数（含环）
+
+    bool enabled() const;         // capacity_pages > 0
+    std::int32_t ring_pages() const;                        // capacity - sink
+    std::int32_t page(std::int32_t absolute) const;          // 绝对页 -> 物理页
+    std::int32_t block(std::int32_t absolute, std::int32_t blocks_per_page) const;
+    std::int32_t first_recent_page(std::int32_t used) const; // max(sink, used - ring)
+    std::int32_t first_recent_block(std::int32_t used_pages, std::int32_t blocks_per_page) const;
+};
 ```
 
-不变量：`kv_window_page` 在 `capacity` 上是对合且满射（每页恰有一个绝对页映射到它），这保证写入
-与读取永远看同一页。单测断言 `p ∈ [0, capacity)` 时双射，且 `p >= sink` 后的回卷周期为
-`capacity - sink`。
+`page()` 只对窗口仍持有的页有意义（`< sink` 或 `>= first_recent_page(used)`）；更老的页映射到已被更新的
+页占用的物理页，不得读取。未溢出前（`used <= capacity_pages`）映射是恒等 —— 这正是"prompt 短于窗口
+就逐位一致"的原因。
+
+单测断言：未溢出恒等；溢出后可见页到物理页是双射；保留前缀永不重用；环周期 `ring_pages`；
+`first_recent_page` 单调且跨度不超过 ring；block 映射 = 页映射 + 页内偏移。
 
 ### 6.2 `src/models/qwen4_exp/executor.h/.cpp`
 

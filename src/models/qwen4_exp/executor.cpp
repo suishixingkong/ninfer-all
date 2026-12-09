@@ -7,6 +7,7 @@
 #include "core/device_wait.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_worker_pool.h"
+#include "core/kv_window.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_view.h"
@@ -1216,7 +1217,17 @@ struct Executor::Impl {
     // The CUDA Graphs of one sequence's DFlash2 calls (dflash2_replay): a proposal per block
     // width, a context call per run length.
     std::array<PassGraphs, 17> dflash2_proposals, dflash2_contexts;
-    std::uint32_t pages          = 0; // KV pages per sequence and attention layer
+    // KV pages the executor allocates per sequence and attention layer: ceil(max_context/64), or
+    // the window's pages when one is set. The paged KV, its indexer's pooled keys and a prompt
+    // chunk's staging copy all size themselves by it, so a windowed history costs the same at any
+    // position.
+    std::uint32_t pages          = 0;
+    // Pages a position can land in, ceil(max_context/64): the block table is indexed by absolute
+    // page, so it covers these however few pages the window holds.
+    std::uint32_t reachable_pages = 0;
+    // Where an absolute page lands in the window's storage (core/kv_window.h); disabled when
+    // options.kv_window_positions is 0, and then the block table is the identity.
+    KvWindow kv_window;
     PagedKVStorageLayout kv_layout;   // the planes of every sparse-attention layer's KV
     std::uint32_t pooled_slots   = 0; // indexer blocks per sequence and attention layer
     // Streamed sparse-attention layers (options.kv_resident): each sequence's layer keeps
@@ -1489,8 +1500,26 @@ struct Executor::Impl {
             max_logit_rows = std::max(max_logit_rows, verify_width * speculative_rows());
             domain         = static_cast<std::int32_t>(model.resources().public_token_count);
         }
-        pages          = (options.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        pooled_slots   = options.max_context / config.indexer_compress_ratio + 1;
+        reachable_pages = (options.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        pages           = reachable_pages;
+        pooled_slots    = options.max_context / config.indexer_compress_ratio + 1;
+        if (options.kv_window_positions != 0) {
+            const std::uint32_t window = options.kv_window_positions;
+            if (window % kPagedKVPageSize != 0 || window > options.max_context) {
+                throw std::invalid_argument(
+                    "qwen4_exp: --kvmem-budget must be whole 64-token pages of at most "
+                    "--max-context");
+            }
+            const std::uint32_t window_pages = window / kPagedKVPageSize;
+            // The kept prefix never takes the whole window: the rest is what a call reads.
+            const std::uint32_t sink = std::min<std::uint32_t>(
+                options.kv_window_sink_positions / kPagedKVPageSize, window_pages / 2);
+            kv_window = KvWindow{static_cast<std::int32_t>(sink),
+                                 static_cast<std::int32_t>(window_pages)};
+            pages      = window_pages;
+            pooled_slots =
+                window_pages * (kPagedKVPageSize / config.indexer_compress_ratio) + 1;
+        }
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
         if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
@@ -1609,6 +1638,12 @@ struct Executor::Impl {
         allocate_cache();
         require_wide_route();
         memory.streamed_kv = stream_slots != 0;
+        if (kv_window.enabled()) {
+            memory.kv_window_positions = static_cast<std::uint32_t>(kv_window.capacity_pages) *
+                                         kPagedKVPageSize;
+            memory.kv_window_sink_positions = static_cast<std::uint32_t>(kv_window.sink_pages) *
+                                              kPagedKVPageSize;
+        }
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
             memory.workspace_bytes += rank.workspace_bytes;
@@ -2738,10 +2773,18 @@ struct Executor::Impl {
             if (r == 0 && rank.workspace->capacity() > round_up(workspace_bytes(r, false))) {
                 workspace_lend_from = round_up(workspace_bytes(r, false));
             }
+            // The block table is indexed by absolute page and holds its physical page: the
+            // identity, or the window's ring (core/kv_window.h). Its length follows what a position
+            // can reach, not what the window stores.
+            std::vector<std::int32_t> table(reachable_pages);
+            for (std::uint32_t p = 0; p < reachable_pages; ++p) {
+                table[p] = kv_window.enabled() ? kv_window.page(static_cast<std::int32_t>(p))
+                                               : static_cast<std::int32_t>(p);
+            }
+            rank.block_table = DeviceBuffer(std::size_t(reachable_pages) * 4);
+            rank.block_table.copy_from_host(table.data(), std::size_t(reachable_pages) * 4);
             std::vector<std::int32_t> identity(std::max<std::uint32_t>(pages, options.sequences));
             std::iota(identity.begin(), identity.end(), 0);
-            rank.block_table = DeviceBuffer(std::size_t(pages) * 4);
-            rank.block_table.copy_from_host(identity.data(), std::size_t(pages) * 4);
             rank.slot_ids = DeviceBuffer(std::size_t(options.sequences) * 4);
             rank.slot_ids.copy_from_host(identity.data(), std::size_t(options.sequences) * 4);
             rank.route_done = DeviceBuffer(4);
@@ -3156,16 +3199,36 @@ struct Executor::Impl {
 
     // Before a prompt chunk of a streamed layer: the rank's staging copy holds the layer's
     // positions before `first`, copied from its host copy unless the copy is still there from the
-    // layer's previous chunk.
+    // layer's previous chunk. A windowed history copies the two spans it still holds -- the kept
+    // prefix and the recent ring -- and leaves the gap between them stale, because nothing reads
+    // it. Pages keep their physical index, so each span is one contiguous copy.
     void stage(const LayerState& state, RankState& rank, std::uint32_t first) {
         if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        for (std::size_t i = 0; i < state.kv.size(); ++i) {
-            const KvPlane& plane = state.kv[i];
-            if (plane.p == nullptr || used == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p, plane.bytes / pages * used,
-                                       cudaMemcpyDefault, rank.stream));
-        }
+        if (used == 0) { return; }
+        const std::uint64_t sink = kv_window.enabled()
+                                       ? static_cast<std::uint64_t>(kv_window.sink_pages)
+                                       : 0;
+        const std::uint64_t recent =
+            kv_window.enabled()
+                ? static_cast<std::uint64_t>(kv_window.first_recent_page(
+                      static_cast<std::int32_t>(used)))
+                : 0;
+        const auto copy = [&](std::uint64_t from, std::uint64_t to) {
+            if (to <= from || from >= pages) { return; }
+            to = std::min<std::uint64_t>(to, pages);
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                const KvPlane& plane = state.kv[i];
+                if (plane.p == nullptr) { continue; }
+                const std::uint64_t per_page = plane.bytes / pages;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(rank.kv_staging[i].p) + from * per_page,
+                    static_cast<const std::byte*>(plane.p) + from * per_page, (to - from) * per_page,
+                    cudaMemcpyDefault, rank.stream));
+            }
+        };
+        copy(0, std::min(sink, used));
+        copy(recent, used);
         rank.kv_staged = &state;
     }
 
@@ -5084,14 +5147,28 @@ struct Executor::Impl {
         // call's blocks resident there; a wider call (a prompt chunk) reads the rank's staging
         // copy, into which it appends as well, and then drops the blocks it wrote from the pool.
         const auto paged_count = static_cast<std::int32_t>(pages);
+        const auto table_entries = static_cast<std::int32_t>(reachable_pages);
         const PagedKVLayerView cache =
             kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize, paged_count,
-                    rank.block_table.p, paged_count, nk);
+                    rank.block_table.p, table_entries, nk);
         const bool streamed = state.map.table != nullptr;
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
+        // A windowed history stores only its pages: a position past them has no home until the
+        // selection learns to leave the window (docs/maintainer/qwen4-kvmem.md §10, P3b).
+        if (kv_window.enabled() &&
+            std::uint64_t(in.first) + std::uint64_t(n) >
+                std::uint64_t(pages) * kPagedKVPageSize) {
+            throw std::invalid_argument(
+                "qwen4_exp: --kvmem-budget " + std::to_string(std::uint64_t(pages) *
+                                                             kPagedKVPageSize) +
+                " positions cannot hold position " +
+                std::to_string(std::uint64_t(in.first) + n) +
+                " yet: the window's storage is in place, the selection that stays inside it is "
+                "not");
+        }
         ops::kv_cache_append(ko, v3, positions, cache, s);
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
@@ -5111,7 +5188,7 @@ struct Executor::Impl {
                 } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
                     const PagedKVLayerView staged =
                         kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
-                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count);
+                                kPagedKVPageSize, paged_count, rank.block_table.p, table_entries);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
@@ -5130,7 +5207,7 @@ struct Executor::Impl {
         } else if (streamed) {
             stage(state, rank, in.first);
             read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
-                           paged_count, rank.block_table.p, paged_count);
+                           paged_count, rank.block_table.p, table_entries);
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }

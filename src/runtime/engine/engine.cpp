@@ -801,18 +801,24 @@ public:
         }
         if (runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Qwen3.8-Flash-Next", kMaximumConcurrency);
-            // `--kvmem` on this executor windows the history: `--kvmem-budget` positions keep
-            // their KV on the device and the rest of the context streams from pinned host memory
-            // (ops/kv_stream.h). Recall scoring, the host archive and the disk tier have no
-            // implementation here yet, so ask for them only through the flags that exist.
+            // `--kvmem` on this executor windows the history: `--kvmem-budget` positions are the
+            // storage the sequence keeps (core/kv_window.h), and the pages beyond them are never
+            // written. Recall scoring, the host archive and the disk tier have no implementation
+            // here yet, so ask for them only through the flags that exist.
             if (options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise) {
                 throw std::invalid_argument(
                     "layerwise recall is not implemented for the separate Qwen3.8-Flash-Next "
                     "executor; --kvmem windows its history on the device instead");
             }
-            if (options.kvmem.selected_tokens != 0 &&
-                (options.tensor_parallel || options.devices.size() > 1)) {
-                throw std::invalid_argument("--kvmem requires a single device for qwen4_exp");
+            if (options.kvmem.selected_tokens != 0) {
+                const std::uint64_t window = options.kvmem.selected_tokens;
+                if (window % 64 != 0 || window > options.max_context) {
+                    throw std::invalid_argument(
+                        "--kvmem-budget must be whole 64-token pages of at most --max-context");
+                }
+                if (options.tensor_parallel || options.devices.size() > 1) {
+                    throw std::invalid_argument("--kvmem requires a single device for qwen4_exp");
+                }
             }
             if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
                 throw std::invalid_argument("mixed/strict CUDA memory is not supported for qwen4_exp");
