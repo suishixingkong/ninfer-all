@@ -87,6 +87,9 @@ void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int3
 
 struct KvStreamCounters {
     std::uint64_t calls = 0, lookups = 0, copies = 0;
+    // Of the copies: blocks the sweep gave a slot (a miss) and blocks this call rewrote, which
+    // must be reloaded because the host copy is newer.
+    std::uint64_t placed = 0, refreshed = 0;
     bool overflow = false; // a call needed more slots than the pool has (never with the minimum)
 };
 // Waits for `stream`.

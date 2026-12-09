@@ -3069,6 +3069,44 @@ struct Executor::Impl {
         memory.kv_bytes += device_kv;
     }
 
+    // Every streamed pool's resolve arithmetic, summed over the sequences and their layers
+    // (kv_stream.h). Each readback waits for rank 0's stream, so only a diagnostic asks.
+    ops::KvStreamCounters stream_counters() {
+        ops::KvStreamCounters total;
+        const cudaStream_t s = device.rank(0).stream;
+        const auto add       = [&](LayerState& layer) {
+            if (layer.map.table == nullptr) { return; }
+            const auto one = ops::kv_stream_counters(layer.map, s);
+            total.calls += one.calls;
+            total.lookups += one.lookups;
+            total.copies += one.copies;
+            total.placed += one.placed;
+            total.refreshed += one.refreshed;
+            total.overflow = total.overflow || one.overflow;
+        };
+        for (auto& sequence : sequences) {
+            for (auto& layer : sequence.layers) { add(layer); }
+            add(sequence.mtp);
+        }
+        return total;
+    }
+
+    // --kvmem-verify-transfers: one line of the window's residency arithmetic per executor.
+    void report_stream_counters() {
+        const auto one = stream_counters();
+        if (one.calls == 0) { return; }
+        std::fprintf(stderr,
+                     "KVMEM_STREAM slots=%u pinned_blocks=%u calls=%llu lookups=%llu copies=%llu "
+                     "placed=%llu refreshed=%llu copies_per_call=%.1f overflow=%d\n",
+                     unsigned(stream_slots), unsigned(stream_pin_blocks),
+                     static_cast<unsigned long long>(one.calls),
+                     static_cast<unsigned long long>(one.lookups),
+                     static_cast<unsigned long long>(one.copies),
+                     static_cast<unsigned long long>(one.placed),
+                     static_cast<unsigned long long>(one.refreshed),
+                     double(one.copies) / double(one.calls), one.overflow ? 1 : 0);
+    }
+
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
     void allocate_staging() {
         if (stream_slots == 0) { return; }
@@ -9328,7 +9366,14 @@ struct Executor::Impl {
 Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions options)
     : impl_(std::make_unique<Impl>(model, device, std::move(options))) {}
 
-Executor::~Executor() = default;
+Executor::~Executor() {
+    if (!impl_ || !impl_->options.kv_verify_transfers) { return; }
+    try {
+        impl_->report_stream_counters();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "KVMEM_STREAM counters unavailable: %s\n", error.what());
+    }
+}
 
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 

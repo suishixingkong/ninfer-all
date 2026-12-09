@@ -99,6 +99,10 @@ struct ExecutorOptions {
     // Rounded up to the stream's 4-position blocks and reserved beside one call's blocks, so it
     // costs that many pool slots. Zero pins nothing; resident layers ignore it.
     std::uint32_t kv_pin_positions = 0;
+    // Report each streamed layer's resolve counters (calls, lookups, copies, overflow of the pool)
+    // when the executor is destroyed: a diagnostic run's arithmetic, off by default because every
+    // readback waits for the device.
+    bool kv_verify_transfers = false;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;

@@ -31,7 +31,7 @@ constexpr int kCopyThreads   = 256;
 constexpr int kCopyBlocks    = 64;
 
 // control words: [0] epoch, [1] hand, [2] copies of the last call, [3] overflow, then u64 calls,
-// lookups and copies.
+// lookups, copies, placed (blocks given a slot) and refreshed (blocks this call rewrote).
 constexpr int kControlWords = 16;
 
 static_assert(kHostPage % kKvStreamPageTokens == 0);
@@ -158,7 +158,9 @@ __global__ void __launch_bounds__(kResolveThreads)
     //    per thread (a pool smaller than the CTA must not show a slot to two threads). A slot this
     //    call uses (stamped with this epoch) is never taken; a referenced one loses its bit as the
     //    hand passes and is taken on the next pass. A slot holding a pinned block (below
-    //    pin_blocks, the window's kept prefix) is never taken at all.
+    //    pin_blocks, the window's kept prefix) is never taken at all. A counting sweep (a reuse
+    //    count instead of one bit) measured the same copy rate on a 11K-token history at windows
+    //    of 16K and 32K positions, so the bit stays: see kv_verify_transfers.
     const int need = s_misses, n = m.slots;
     const int window = n < kResolveThreads ? n : kResolveThreads;
     const bool sweeps = static_cast<int>(threadIdx.x) < window;
@@ -218,6 +220,8 @@ __global__ void __launch_bounds__(kResolveThreads)
         c[0] += 1ull;
         c[1] += static_cast<unsigned long long>(s_lookups);
         c[2] += static_cast<unsigned long long>(copies);
+        c[3] += static_cast<unsigned long long>(placed);
+        c[4] += static_cast<unsigned long long>(s_refreshes);
     }
 }
 
@@ -407,7 +411,8 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& map, cudaStream_t stream)
         return static_cast<std::uint64_t>(static_cast<std::uint32_t>(control[at])) |
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(control[at + 1])) << 32;
     };
-    return {.calls = u64(4), .lookups = u64(6), .copies = u64(8), .overflow = control[3] != 0};
+    return {.calls = u64(4), .lookups = u64(6), .copies = u64(8), .placed = u64(10),
+            .refreshed = u64(12), .overflow = control[3] != 0};
 }
 
 } // namespace ninfer::ops

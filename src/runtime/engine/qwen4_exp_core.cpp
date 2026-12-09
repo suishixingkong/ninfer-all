@@ -489,6 +489,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         window == 0 && !options.kv_resident_positions &&
         options.expert_residency == ExpertResidency::Device;
     executor.kv_pin_positions = window != 0 ? kvmem_pin_positions(options.kvmem) : 0;
+    executor.kv_verify_transfers = options.kvmem.verify_transfers;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
