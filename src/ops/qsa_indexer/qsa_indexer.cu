@@ -36,6 +36,9 @@ constexpr int kHeadDim     = 128;
 constexpr int kHeads       = 4;
 constexpr int kRotaryPairs = 32;
 constexpr int kBlock       = 4;
+// The paged KV's page, and how many indexer blocks it holds: a windowed history pools by page.
+constexpr int kPageTokens  = 64;
+constexpr int kPageBlocks  = kPageTokens / kBlock;
 constexpr int kTopBlocks   = 512;
 constexpr int kProjection  = kHeads * kHeadDim + kHeadDim;
 constexpr int kThreads     = 512;
@@ -123,12 +126,15 @@ __global__ void __launch_bounds__(kHeadDim)
     qsa_pool_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
                     int tokens, DirectWeight key_norm, float eps, bool unit_offset,
                     const float* __restrict__ tail, int capacity, float* __restrict__ pooled,
-                    const QsaRope rope) {
+                    const QsaRope rope, KvWindow window) {
     __shared__ float row[kHeadDim];
     __shared__ float reduce[4];
     const int first_position = *first;
     const int block          = first_position / kBlock + static_cast<int>(blockIdx.x);
-    if (block >= (first_position + tokens) / kBlock || block >= capacity) { return; }
+    if (block >= (first_position + tokens) / kBlock) { return; }
+    // A windowed history pools by ring row: the page the block lands in, at its own offset. The row
+    // is always inside the pool, so no bound of the history applies here.
+    const int slot = window.enabled() ? window.block(block, kPageBlocks) : block;
     const int d     = threadIdx.x;
     float sum       = 0.0f;
 #pragma unroll
@@ -143,7 +149,7 @@ __global__ void __launch_bounds__(kHeadDim)
     row[d] = sum * 0.25f;
     __syncthreads();
     norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
-    pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = row[d];
+    pooled[static_cast<std::int64_t>(slot) * kHeadDim + d] = row[d];
 }
 
 // The raw keys of the incomplete block after the call, at slot position mod 4. Positions of that
@@ -167,6 +173,10 @@ __device__ __forceinline__ unsigned order_key(float value) {
     const unsigned bits = __float_as_uint(value);
     return bits & 0x80000000u ? ~bits : bits | 0x80000000u;
 }
+
+// A row a windowed query may not read (core/kv_window.h readable()): a key below every real score,
+// which is order_key of a non-negative one, so the row is never among a query's best.
+constexpr unsigned kUnreadable = 0x7fffffffu;
 
 // One query preparation per token, shared by every block tile. Keep the original FP32
 // normalization/reduction and angle boundaries; only its materialization location changes.
@@ -484,12 +494,17 @@ __global__ void __launch_bounds__(kTileThreads, 1)
 
 // The scores of blocks [64 x, 64 x + 64) for query y (the 1/sqrt(128) scale does not change the
 // order), as orderable keys. A query that sees at most 512 blocks needs none.
+//
+// With a window the pool is a ring (see qsa_pool_kernel) and a query only reads the rows holding a
+// block behind its own position: its chunk appended the whole chunk before this call, so the rows
+// the chunk filled ahead of it are hidden with a key below every real score.
 template <bool Yarn>
 __global__ void __launch_bounds__(kThreads)
     qsa_score_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
                      DirectWeight query_norm, float eps, bool unit_offset,
                      const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                     int capacity, const QsaRope rope, unsigned* __restrict__ done) {
+                     int capacity, const QsaRope rope, unsigned* __restrict__ done,
+                     KvWindow window) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int t        = blockIdx.y;
@@ -537,6 +552,9 @@ __global__ void __launch_bounds__(kThreads)
 
     // One warp per block, four dims per lane against every head.
     unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
+    const int block       = (position + 1) / kBlock;
+    // The call's completed blocks: its grid's y dimension is its token count.
+    const int written     = (*first + static_cast<int>(gridDim.y)) / kBlock;
     const int warp = tid >> 5, warp_lane = tid & 31;
     float4 q[kHeads];
 #pragma unroll
@@ -544,6 +562,10 @@ __global__ void __launch_bounds__(kThreads)
         q[h] = reinterpret_cast<const float4*>(query + h * kHeadDim)[warp_lane];
     }
     for (int b = b0 + warp; b < min(b0 + kScoreBlocks, blocks); b += kThreads / 32) {
+        if (window.enabled() && !window.readable(b, block, written, kPageBlocks)) {
+            if (warp_lane == 0) keys[b] = kUnreadable;
+            continue;
+        }
         const float4 k = reinterpret_cast<const float4*>(pooled + static_cast<std::int64_t>(b) *
                                                                       kHeadDim)[warp_lane];
         float score    = 0.0f;
@@ -655,6 +677,41 @@ __global__ void __launch_bounds__(kThreads)
     if (tid == 0) counts[t] = taken;
 }
 
+// A windowed selection scores and names ring rows (a row is a block only until the ring wraps);
+// this names the block that occupies each chosen row now, and restores the increasing order the
+// selection's contract states -- rows are increasing in ring order, which crosses the window's
+// start once the ring has wrapped.
+__global__ void __launch_bounds__(kTopBlocks)
+    qsa_window_blocks_kernel(const int* __restrict__ first, KvWindow window,
+                             int* __restrict__ selected, const int* __restrict__ counts) {
+    __shared__ int rows[kTopBlocks];
+    const int t     = blockIdx.x;
+    int* out        = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    const int n     = counts[t];
+    // The history's pages written, unclamped (the inverse is over the ring, not the pool): a page
+    // exists from the first position written into it.
+    const std::int32_t used = (*first + t) / kPageTokens + 1;
+    const int tid    = threadIdx.x;
+    rows[tid]        = tid < n ? window.absolute_block(out[tid], used, kPageBlocks) : 0x7fffffff;
+    __syncthreads();
+    // Bitonic sort of the 512 (the padded tail sorts last and is dropped).
+    for (int k = 2; k <= kTopBlocks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int partner = tid ^ j;
+            if (partner > tid) {
+                const bool up = (tid & k) == 0;
+                if ((rows[tid] > rows[partner]) == up) {
+                    const int swap = rows[tid];
+                    rows[tid]      = rows[partner];
+                    rows[partner]  = swap;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < n) { out[tid] = rows[tid]; }
+}
+
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("qsa_indexer: ") + message); }
 }
@@ -763,7 +820,7 @@ QsaRope make_rope(const RopeYarn& yarn) {
 
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        Tensor& pooled, Tensor& tail, cudaStream_t stream) {
+                        Tensor& pooled, Tensor& tail, cudaStream_t stream, KvWindow window) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
@@ -779,7 +836,8 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
     pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
         direct_weight(*weights.key_norm), eps, weights.unit_offset,
-        static_cast<const float*>(tail.data), pooled.ne[1], static_cast<float*>(pooled.data), rope);
+        static_cast<const float*>(tail.data), pooled.ne[1], static_cast<float*>(pooled.data), rope,
+        window);
     CUDA_CHECK(cudaGetLastError());
     qsa_tail_kernel<<<1, kHeadDim, 0, stream>>>(static_cast<const __nv_bfloat16*>(projection.data),
                                                 first, tokens, static_cast<float*>(tail.data));
@@ -819,7 +877,8 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes) {
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
+                        KvWindow window) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -836,6 +895,10 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     const std::int32_t capacity = pooled.ne[1];
     // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
     require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
+    // A window never selects a query's whole row: the rows a chunk filled ahead of it are hidden
+    // with a sentinel key, and a row of at most 512 blocks is taken as it is (select_row).
+    require(!window.enabled() || capacity > kTopBlocks,
+            "a window's pool must hold more than 512 blocks, so that its gate can exclude rows");
     auto scope                  = workspace.scope();
     const std::int32_t span     = select_span(tokens, capacity, key_bytes);
     if (span < tokens) {
@@ -852,7 +915,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                                  DType::I32, {kTopBlocks, count});
             Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
             qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
-                               span_selected, span_counts, stream, key_bytes);
+                               span_selected, span_counts, stream, key_bytes, window);
         }
         return;
     }
@@ -864,7 +927,10 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
         done       = workspace.alloc(DType::I32, {tokens});
     }
     if (capacity > kTopBlocks) {
-        const ScoreRoute route = score_route(tokens, capacity);
+        // A windowed pool scores the scalar route, whose per-query kernel is the only one that
+        // carries the row gate (kv_window.h readable()): the tiles score a row for sixteen queries
+        // at once, and a row a chunk wrote ahead of one of them is behind another.
+        const ScoreRoute route = window.enabled() ? ScoreRoute::Scalar : score_route(tokens, capacity);
         if (route == ScoreRoute::Scalar) {
             const dim3 grid(static_cast<unsigned>((capacity + kScoreBlocks - 1) / kScoreBlocks),
                             static_cast<unsigned>(tokens));
@@ -874,7 +940,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope, split ? static_cast<unsigned*>(done.data) : nullptr);
+                rope, split ? static_cast<unsigned*>(done.data) : nullptr, window);
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -912,6 +978,12 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
             static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     }
     CUDA_CHECK(cudaGetLastError());
+    // The rows name blocks only through the window's inverse once the ring has wrapped.
+    if (window.enabled()) {
+        qsa_window_blocks_kernel<<<tokens, kTopBlocks, 0, stream>>>(
+            first, window, static_cast<int*>(selected.data), static_cast<const int*>(counts.data));
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 } // namespace ninfer::ops

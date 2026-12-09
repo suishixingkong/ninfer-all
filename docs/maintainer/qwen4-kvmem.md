@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B 的窗口化 KV（P3 设计）
 
-状态：**设计，未实现**。已落地的前序工作见 §0.2：窗口驻留（P1）、拷贝计量与"淘汰策略无收益"的
-实测（P2）、以及淘汰路径的清账（P2 诊断）。
+状态：**P3a、P3b 已实现并实测通过**（`b70fece8c`、`9a4e…`），P3c（文档/CLI/快照路径）与 §11 的
+决策项仍开放。已落地的前序工作见 §0.2：窗口驻留（P1）、拷贝计量与"淘汰策略无收益"的实测（P2）、
+以及淘汰路径的清账（P2 诊断）。
 
 本文只讨论 Qwen4-35B-A3B（族名 `Qwen3.8-Flash-Next`，执行器 `qwen4_exp`：40 层 = 30 Gated
 DeltaNet + 10 QSA，hidden 2048，native context 1,048,576）这条独立执行器上的有界历史。Qwen3.5
@@ -50,7 +51,9 @@ P2 的结论要在设计里保留：**驻留策略不是杠杆**。11K prompt �
 | P3a 存储几何 | **已实现** | 窗口 4096：`gpu sequence used` 155.2 MiB、`kv cache payload` 88.0 MiB，在 `--max-context` 8K / 32K / 128K **三次完全相同**（改前 64K 是 503.3 MiB / host 1408 MiB） |
 | P3a 位一致 | 通过 | 1,600 token prompt，`--max-context 8192 --kvmem-budget 4096` 与不窗口化的 48 个 greedy token `cmp` 相同 |
 | P3a 回退 | 通过 | 不带 `--kvmem` 的 `--kv-resident 16384` 路径与 `7d0d09bd5` 的产物逐位一致 |
-| P3b 选择域 | 待做 | 之前，`position` 越过窗口会以明确错误停下（`qwen4_exp: --kvmem-budget N positions cannot hold position M yet`），不会静默读错页 |
+| P3b 选择域 | **已实现** | 见 §10.1：扫描域换成环行号 + 每个 query 的可见门 + 一个 prefill 块的松弛。11,415 token prompt、窗口 4096（prefill 回卷 2 次以上）答 `Record 400 shipped 44 crates.`，与不窗口化一致；`Record 950/1000`（28K prompt、7 次回卷）同样答对 |
+| P3b 位一致 | 通过 | 1,600 token prompt（`V(p)` 为全集）窗口 vs 不窗口 48 个 greedy token `cmp` 相同 |
+| P3b 内存 | 通过 | 窗口 4096 的存储 5120 位置：`kv cache payload` 110.0 MiB、`gpu sequence used` 178.6 MiB，在 8K / 32K / 128K **三次完全相同**；`--max-context 1048576 --kvmem-budget 16384`（存储 17408）为 374.0 MiB / 459.1 MiB |
 
 ---
 
@@ -190,7 +193,8 @@ position p（当前已写入的最后一个位置），页 = 64 位置，block =
   pooled 的行号 `row(b) = ring_block(b)`（block 粒度）——两者是同一个函数在不同粒度上的实例，
   放在一个头文件里共用（§6.1）；
 - staging 变成 `window + prefill_chunk` 页的环（deepseek_v41 的 `prefill_ring` 就是这个形态）；
-- select 的 `capacity` 从 `max_context/4` 变成窗口 block 数，workspace 与 scan 一起缩短。
+- select 的 `capacity` 从 `max_context/4` 变成存储 block 数（窗口 + 一个 prefill 块，见 §10.1），
+  workspace 与 scan 一起缩短。
 
 适用条件：`window` 能放进器件（16K 位置 = 352 MiB，32K = 704 MiB）。这是单机的主流场景。
 
@@ -276,7 +280,7 @@ indexer 侧（pool 写入、key 生成、select）的**键槽统一到环行号*
   **不需要 row → absolute 的逆运算**，`selected` 里仍是绝对 block 号（注意力按绝对位置取页）。
 - 图可重放：`window` 的两个边界都由 `*first_position`（device word）与常量推导，构造期只传常量，
   captured graph 照旧在任意位置重放。
-- `qsa_indexer_select_workspace_bytes`：`capacity` 换成窗口 block 数；`key_bytes` 的 256-block 分
+- `qsa_indexer_select_workspace_bytes`：`capacity` 换成存储 block 数；`key_bytes` 的 256-block 分
   span 在新的 capacity 下自然缩短，span 边界必须与环行号对齐（不是与绝对 block 对齐）。
 - `first_recent` 与 `kv_window_page` 的窗口起点**必须用同一个表达式**，否则会出现"选了但读不到"
   ——这就是 §7 I3 的可测形式。
@@ -297,7 +301,7 @@ indexer 侧（pool 写入、key 生成、select）的**键槽统一到环行号*
 
 | # | 不变量 | 检查方式 |
 |---|---|---|
-| I1 | `pages * 64 >= window`，`pooled_slots = pages * 16 + 1`，且 `block_table` 的条目数 = `ceil(max_context/64) >= pages`（表按绝对页号索引，不能被窗口缩短） | 构造期断言 |
+| I1 | `pages = window_pages + prefill_chunk_pages`，`pooled_slots = pages * 16`，`window_pages >= prefill_chunk_pages + 32`，且 `block_table` 的条目数 = `ceil(max_context/64)`（表按绝对页号索引，不被窗口缩短，可以大于 `pages`） | 构造期断言 |
 | I2 | `kv_window_page` 在 capacity 上双射（每页恰一个绝对页） | `kv_window_test` |
 | I3 | 选择的每个 block 都能被读到：`block ∈ V(p)` 时其物理页必在窗口内 | 调试断言 + T3 |
 | I4 | `position < window` 时输出与不窗口化**逐位一致** | T1 |
@@ -305,6 +309,7 @@ indexer 侧（pool 写入、key 生成、select）的**键槽统一到环行号*
 | I6 | 器件与主机驻留都与 `max_context` 无关（只与窗口有关） | T5 的内存断言 |
 | I7 | context 快照覆盖窗口页而非全量页；恢复后 `position` 与可见集合一致 | T6 |
 | I8 | 未开启 `--kvmem` 时所有路径与今天逐位一致 | T7 |
+| I9 | 一个 query 可读的行恒 ≥ 512（`own - max(0, written - capacity_blocks)`），且恰好是"自己之前的块"；块自己的写只覆盖它已挡住的行 | `kv_window_test` 的 `readable()` 穷举（5 个起点 × 每块内每个 query × 全部行） |
 
 I5 是 R1（页对齐）的由来：若允许块粒度滑动，`p - window` 那一页里仍有窗口内的位置，覆盖它会破坏
 I3。这条约束只能通过"窗口按整页滑动，长度浮动 ≤ 63"来满足。
@@ -357,6 +362,43 @@ T5 是这一阶段的**主判据**：它直接回答"上下文能不能超过内
 P3a 单独合入**不是可发布状态**：那时存储已经是环，而选择域还是全量，窗口外的 block 会映射到别的块
 的行号，读出错误数据。所以 P3a 的验收只能用"prompt 短于窗口"的负载（`V(p)` 恰为全集，T1/T5 成立），
 它的目的是先把内存包络量出来；**P3a 与 P3b 必须同一版发布**。
+
+### 10.1 P3b 的阻塞点与解法（已落地）
+
+"把扫描域换成环行号、选择时用 `absolute_block()` 反查 block"这个做法本身是对的，**decode 期回卷**
+第一次就正确（1,600 token prompt、生成越过窗口边界，`Record 60: 49` 与不窗口化一致）。但 prefill 不行：
+
+- 触发：`qsa_part` 对一段 prompt 分块（`--prefill-chunk`，默认 2048 token）先 append 整块、再选、再算注意力。
+- 后果：环的页被这一块自己覆盖，而扫描域 `min((p_t+1)/4, capacity)` 在环形地址空间里**不再等价于
+  "block < p_t"** —— 它变成"所有驻留行"。于是块内靠前的 query 能"看到"块内靠后的位置，注意力和 KV 都错。
+- 证据（同一 prompt，11,415 token，针在第 400 条记录；修复前后）：
+
+  | 配置 | 修复前 | 修复后 |
+  |---|---|---|
+  | 无窗口 | `Record 400 shipped 44 crates.` | 同左 |
+  | 窗口 16384（不溢出） | `Record 400 shipped 44 crates.` | 同左 |
+  | 窗口 8192（prefill 回卷） | `Wait, let me check the last line: "Record 400 ... 44 crates of` ⚠️ | `Record 400 shipped 44 crates.` |
+  | 窗口 4096（prefill 多次回卷） | `So the answer is 4` ❌ | `Record 400 shipped 44 crates.` |
+
+落地的两件事：
+
+1. **每个 query 的可见门**（`KvWindow::readable()`）：一次调用先写完整块，所以"自己的未来块"是一个从
+   `own` 的行开始的**环上连续段**，长度 `written - own`；落在段内的行写哨兵键
+   `kUnreadable = 0x7fffffff`（真实键 = `order_key(score)` 且 score ≥ 0 ⇒ ≥ `0x80000000`）。保留前缀
+   （`row < sink`）不参与环，单独按恒等判断 —— 这一条是单测里抓出来的真 bug：环距离公式把 sink 行也算成
+   了"环上同一行"。
+2. **一个 prefill 块的松弛**：`capacity = 窗口 + ceil(prefill_chunk/64)`。没有它，块自己的写会覆盖块内
+   query 仍要读的页；有了它，**被覆盖的槽恰好是那些装着"块自己未来块"的槽**，而它们已经被门挡住。于是
+   query 真正读到的仍是整整一窗（实测：`readable` 计数 = `own - max(0, written - capacity_blocks)`）。
+3. 配套约束：`窗口 >= prefill_chunk + 2,048`（`kKvWindowMinimumPages`），保证排除块自身后仍有 > 512 个
+   真实块，哨兵永不入选；`qsa_indexer_select` 另有一条断言 `capacity > 512`，保证不会走"整行全选"的分支。
+
+**代价**：窗口态强制 scalar 打分路线 —— tile / tensor 内核一次为 16/32 个 query 打同一行，而"某行是
+某 query 的未来块"对不同 query 结论不同，它们没有这个能力。窗口 ≤ 16K 时行数 ≤ 4608，scalar 路线的
+绝对开销与 tile 路线的差在小 prompt 上不显著；1M 上下文时的选择开销仍是"窗口行数"而不是 262,144 块。
+
+`--kvmem-budget` 越界的守卫（"prompt 必须落在窗口内"）已删除：位置可以越过存储，被覆盖的页由门与
+松弛共同保证读不到。
 
 ---
 

@@ -678,10 +678,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // any position and nothing is archived beside it.
     if (const auto memory = instance->executor->memory(); memory.kv_window_positions != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: KVMem window of %u positions (%u kept), the storage of the whole "
-                           "history: %.0f MiB on the device",
+                           "%s: KVMem window of %u positions (%u kept) holding %u positions of "
+                           "storage, so the history costs the same at any position: %.0f MiB on "
+                           "the device",
                            family.c_str(), memory.kv_window_positions,
-                           memory.kv_window_sink_positions,
+                           memory.kv_window_sink_positions, memory.kv_window_storage_positions,
                            double(memory.kv_bytes) / 1048576.0);
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {

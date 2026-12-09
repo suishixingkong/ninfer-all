@@ -109,6 +109,91 @@ int main() {
     check(blocks(16) == 16 && blocks(256 * 16) == 16 * 16,
           "the first ring block maps onto the ring's first block");
 
+    // The inverse: every physical page a written page occupies names that page back. This is what
+    // a selection that iterates physical rows reports as its block.
+    for (std::int32_t used = 1; used <= 4 * window.capacity_pages; ++used) {
+        const std::int32_t first = window.first_recent_page(used);
+        // Every row an occupied page lands in, over the whole physical range: a row below the
+        // written count names the page that holds it.
+        for (std::int32_t p = 0; p < window.sink_pages && p < used; ++p) {
+            if (window.absolute(window.page(p), used) != p) {
+                check(false, "a kept page names itself back");
+                break;
+            }
+        }
+        const std::int32_t rows = used < window.capacity_pages ? used : window.capacity_pages;
+        for (std::int32_t physical = window.sink_pages; physical < rows; ++physical) {
+            const std::int32_t back = window.absolute(physical, used);
+            check(back < used && back >= first, "a row's page is visible");
+            if (window.page(back) != physical) {
+                check(false, "a row names the page that occupies it");
+                break;
+            }
+        }
+        // At block granularity: the same, at the block's own offset within its page.
+        for (std::int32_t physical = window.sink_pages * kBlocksPerPage;
+             physical < rows * kBlocksPerPage; ++physical) {
+            const std::int32_t back = window.absolute_block(physical, used, kBlocksPerPage);
+            if (blocks(back) != physical) {
+                check(false, "a block row names the block that occupies it");
+                break;
+            }
+        }
+    }
+
+    // The selection's gate: a prompt chunk writes every one of its blocks before it selects, so a
+    // query may read a row only when the block the row holds now is behind its own position. The
+    // expectation below names that block by brute force (a row's latest occupant), independently of
+    // the cyclic distance the gate computes.
+    const KvWindow slack{16, 256 + 32}; // a 256-page window with one 32-page chunk of slack
+    const std::int32_t rows = slack.capacity_pages * kBlocksPerPage;
+    const std::int32_t chunk = 32 * kBlocksPerPage;
+    const auto occupant = [&](std::int32_t row, std::int32_t written) {
+        if (row < slack.sink_pages * kBlocksPerPage && row < written) { return row; }
+        const std::int32_t ring = slack.ring_pages() * kBlocksPerPage;
+        return row + ring * ((written - 1 - row) / ring);
+    };
+    for (const std::int32_t first_block : {0, 100, 4600, 20000, 20001}) {
+        const std::int32_t written = first_block + chunk;
+        for (std::int32_t own = first_block; own < written; ++own) {
+            std::int32_t readable = 0;
+            // A row past the written blocks is never scanned (a scan is bounded by the query's
+            // own blocks, which the chunk has written), so only written rows are compared.
+            const std::int32_t reach = written < rows ? written : rows;
+            for (std::int32_t row = 0; row < reach; ++row) {
+                const bool expected = occupant(row, written) < own;
+                if (slack.readable(row, own, written, kBlocksPerPage) != expected) {
+                    check(false, "a chunk's own newest rows are not readable");
+                    row = reach; // one report per query is enough
+                }
+                readable += expected ? 1 : 0;
+            }
+            // The block's own writes leave the window intact: a query a whole window behind reads
+            // 512 blocks at least, which keeps the sentinel rows out of its selection.
+            if (own >= 512 && readable < 512) { check(false, "a query keeps at least 512 blocks"); }
+            // What it reads is its own blocks, less the ones its chunk wrote ahead of it.
+            const std::int32_t behind = written > rows ? written - rows : 0;
+            if (readable != own - behind) {
+                check(false, "a query reads exactly the blocks its chunk left behind it");
+            }
+        }
+    }
+    // A call of one token (a decode step) finishes at the query's own block, so it hides nothing:
+    // a row is readable exactly when its block is behind the query, and every row of a wrapped
+    // history is.
+    for (const std::int32_t own : {0, 100, 4600, 20000, 20001, 40000}) {
+        for (std::int32_t row = 0; row < rows; ++row) {
+            const bool expected = own > rows || row < own;
+            if (slack.readable(row, own, own, kBlocksPerPage) != expected) {
+                check(false, "a decode step gates no row");
+                break;
+            }
+        }
+    }
+    // Without a window the gate is the plain visible bound.
+    check(none.readable(0, 1, 1, kBlocksPerPage) && !none.readable(1, 1, 1, kBlocksPerPage),
+          "an unwindowed gate is the visible block count");
+
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

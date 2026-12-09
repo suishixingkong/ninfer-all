@@ -89,6 +89,9 @@ constexpr std::int32_t kTensorPieceColumns = 1024;
 constexpr std::uint32_t kMaxChunk = 4096;
 static_assert((kMaxChunk + kTensorPieceColumns - 1) / kTensorPieceColumns <=
               TensorParallelExchange::kPieces);
+// A windowed history's smallest window past its prompt chunk, in 64-token pages: 2,048 positions,
+// the span whose blocks keep a chunk's own queries selecting 512 real rows.
+constexpr std::uint32_t kKvWindowMinimumPages = 2048 / kPagedKVPageSize;
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
 // latent MoE's (Edge0), whose experts route as they were trained for it.
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
@@ -1514,11 +1517,23 @@ struct Executor::Impl {
             // The kept prefix never takes the whole window: the rest is what a call reads.
             const std::uint32_t sink = std::min<std::uint32_t>(
                 options.kv_window_sink_positions / kPagedKVPageSize, window_pages / 2);
+            // One prompt chunk of slack: a chunk appends every one of its positions before it
+            // selects, so without the slack its own pages would overwrite pages its first queries
+            // still read. With it, what a query reads is exactly the window.
+            const std::uint32_t chunk_pages =
+                (options.prefill_chunk + kPagedKVPageSize - 1) / kPagedKVPageSize;
+            if (window_pages < chunk_pages + kKvWindowMinimumPages) {
+                throw std::invalid_argument(
+                    "qwen4_exp: --kvmem-budget must be at least --prefill-chunk plus 2,048 "
+                    "positions: a window keeps one prompt chunk of slack, and a query whose row is "
+                    "the chunk's own must still read 512 blocks");
+            }
             kv_window = KvWindow{static_cast<std::int32_t>(sink),
-                                 static_cast<std::int32_t>(window_pages)};
-            pages      = window_pages;
-            pooled_slots =
-                window_pages * (kPagedKVPageSize / config.indexer_compress_ratio) + 1;
+                                 static_cast<std::int32_t>(window_pages + chunk_pages)};
+            pages      = window_pages + chunk_pages;
+            // The indexer's rows are the ring's blocks: a windowed pool scans exactly the pages it
+            // still holds, and a block's row is kv_window.block().
+            pooled_slots = pages * (kPagedKVPageSize / config.indexer_compress_ratio);
         }
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
@@ -1639,10 +1654,11 @@ struct Executor::Impl {
         require_wide_route();
         memory.streamed_kv = stream_slots != 0;
         if (kv_window.enabled()) {
-            memory.kv_window_positions = static_cast<std::uint32_t>(kv_window.capacity_pages) *
-                                         kPagedKVPageSize;
-            memory.kv_window_sink_positions = static_cast<std::uint32_t>(kv_window.sink_pages) *
+            memory.kv_window_positions         = options.kv_window_positions;
+            memory.kv_window_sink_positions    = static_cast<std::uint32_t>(kv_window.sink_pages) *
                                               kPagedKVPageSize;
+            memory.kv_window_storage_positions = static_cast<std::uint32_t>(kv_window.capacity_pages) *
+                                                 kPagedKVPageSize;
         }
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
@@ -5156,19 +5172,6 @@ struct Executor::Impl {
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
-        // A windowed history stores only its pages: a position past them has no home until the
-        // selection learns to leave the window (docs/maintainer/qwen4-kvmem.md §10, P3b).
-        if (kv_window.enabled() &&
-            std::uint64_t(in.first) + std::uint64_t(n) >
-                std::uint64_t(pages) * kPagedKVPageSize) {
-            throw std::invalid_argument(
-                "qwen4_exp: --kvmem-budget " + std::to_string(std::uint64_t(pages) *
-                                                             kPagedKVPageSize) +
-                " positions cannot hold position " +
-                std::to_string(std::uint64_t(in.first) + n) +
-                " yet: the window's storage is in place, the selection that stays inside it is "
-                "not");
-        }
         ops::kv_cache_append(ko, v3, positions, cache, s);
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
@@ -5195,7 +5198,8 @@ struct Executor::Impl {
                 ops::kv_stream_evict(state.map, block(in.first),
                                      block(in.first + std::uint32_t(n) - 1) + 1, s);
             }
-            ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s);
+            ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s,
+                                    kv_window);
             return;
         }
         PagedKVLayerView read = cache;
@@ -5211,14 +5215,15 @@ struct Executor::Impl {
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }
-        ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s);
+        ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s,
+                                kv_window);
         Tensor selected(rank.selected, DType::I32,
                         {static_cast<std::int32_t>(config.indexer_block_budget()), n});
         Tensor counts(rank.counts, DType::I32, {n});
         {
             auto scope = ws.scope();
             ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
-                                    selected, counts, s, select_key_bytes);
+                                    selected, counts, s, select_key_bytes, kv_window);
         }
         if (pooled_read) {
             ops::kv_stream_resolve(state.map, first, selected, counts, cache, read, s);
@@ -9100,7 +9105,7 @@ struct Executor::Impl {
                 const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
                                                 config.norm_unit_offset};
                 ops::qsa_indexer_append(projection, first, iw, config.rms_norm_eps,
-                                        options.rope_yarn, pooled, tail, rank.stream);
+                                        options.rope_yarn, pooled, tail, rank.stream, kv_window);
             }
             if (plan.ple) {
                 // The PLE history advances over the kept positions' recorded input.

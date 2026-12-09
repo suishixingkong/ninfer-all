@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/kv_window.h"
 #include "core/tensor.h"
 #include "ninfer/ops/rope.h"
 
@@ -45,6 +46,13 @@ namespace ninfer::ops {
  * mod 4). The oracle evaluates in FP64 from the
  * represented inputs (angles as above); pooled keys are compared as FP32, and a selection must
  * equal the oracle's up to blocks whose FP64 scores tie the 512th within 1e-5 relative.
+ *
+ * With `window` (a bounded history, core/kv_window.h) `pooled` is a ring: a block's row is its
+ * physical block (kv_window block(), 16 blocks a 64-token page), and the rows a query scans are
+ * [0, min(blocks, capacity)) -- exactly the pages the window still holds, in ring order. The
+ * selection therefore reports `kv_window.absolute(row, blocks)`, the block that occupies the row
+ * now, while scoring, rotation and positions stay absolute. `capacity` must then be the ring's
+ * block count, not the history's.
  */
 struct QsaIndexerWeights {
     const Tensor* query_norm = nullptr; // BF16 or FP32 [128]
@@ -56,7 +64,8 @@ struct QsaIndexerWeights {
 // and leaves the incomplete block's raw keys in `tail`.
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        Tensor& pooled, Tensor& tail, cudaStream_t stream);
+                        Tensor& pooled, Tensor& tail, cudaStream_t stream,
+                        KvWindow window = {});
 
 // The workspace of any qsa_indexer_select call of at most `tokens` queries over `capacity` blocks
 // with the same `key_bytes`.
@@ -68,10 +77,12 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
 // their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens. Each
 // query's block scores take four bytes a block of the workspace; a call whose scores would take
 // more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256)
-// within it, with the same selections.
+// within it, with the same selections. With a `window` the scores are per ring row and the
+// selection names the block that occupies the row (see above).
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0);
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
+                        KvWindow window = {});
 
 } // namespace ninfer::ops

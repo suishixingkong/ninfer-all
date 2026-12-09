@@ -190,10 +190,13 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes      = 0;
     std::uint64_t host_kv_bytes = 0;
     bool streamed_kv            = false;
-    // The window a sequence keeps (options.kv_window_positions): positions of its history the
-    // storage holds, and the kept prefix within it. Both zero when it keeps the history whole.
-    std::uint32_t kv_window_positions      = 0;
-    std::uint32_t kv_window_sink_positions = 0;
+    // The window a sequence keeps (options.kv_window_positions): the positions of its history a
+    // query reads, the kept prefix within them, and the positions the storage holds, which is one
+    // prompt chunk more (a chunk writes its whole span before it selects). All zero when the
+    // executor keeps the history whole.
+    std::uint32_t kv_window_positions          = 0;
+    std::uint32_t kv_window_sink_positions     = 0;
+    std::uint32_t kv_window_storage_positions  = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;
