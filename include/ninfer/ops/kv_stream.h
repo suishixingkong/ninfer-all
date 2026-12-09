@@ -51,6 +51,8 @@ struct KvStreamMap {
     std::int32_t* copy_block = nullptr; // [slots + 8] a resolve's copies: block
     std::int32_t* copy_slot  = nullptr; // [slots + 8] and its slot
     std::int32_t* control    = nullptr; // epoch, hand, copies, overflow, then u64 counters
+                                        // (the layout is the .cu's kControlWords; only the
+                                        // diagnostic readback reads past the first four words)
     std::int32_t blocks = 0, slots = 0;
     // Blocks below this index keep their slot when the clock sweeps for one, however long the
     // history has not read them: a windowed history's kept prefix (KVMem's sink), which nearly
@@ -90,6 +92,13 @@ struct KvStreamCounters {
     // Of the copies: blocks the sweep gave a slot (a miss) and blocks this call rewrote, which
     // must be reloaded because the host copy is newer.
     std::uint64_t placed = 0, refreshed = 0;
+    // Of the placed blocks: the ones whose slot still held a block. Zero means the pool was never
+    // short of free slots, so a miss can only be a block this window never held (or one
+    // kv_stream_evict / kv_stream_reset dropped), not one the sweep took away.
+    std::uint64_t displaced = 0;
+    // Blocks kv_stream_evict dropped while resident, and the calls that launched it. Both are
+    // cleared by kv_stream_reset with the other counters.
+    std::uint64_t evicted = 0, evict_calls = 0;
     bool overflow = false; // a call needed more slots than the pool has (never with the minimum)
 };
 // Waits for `stream`.

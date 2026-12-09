@@ -1224,6 +1224,10 @@ struct Executor::Impl {
     // tokens read; wider calls read the rank's staging copy. Zero: every layer resident. The
     // first stream_pin_blocks blocks hold a slot for as long as the sequence lives.
     std::uint32_t stream_slots = 0, stream_width = 0, stream_pin_blocks = 0;
+    // Streamed pools forgotten (forget_streamed_kv): every map's table and residency are gone, so
+    // the next call must place every block it reads. Host side, because the map's counters are
+    // exactly what a reset clears. Read by --kvmem-verify-transfers with the map's counters.
+    std::uint64_t stream_forgets = 0;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
     // scores every query of a call at once.
     std::size_t select_key_bytes = 0;
@@ -3069,24 +3073,42 @@ struct Executor::Impl {
         memory.kv_bytes += device_kv;
     }
 
-    // Every streamed pool's resolve arithmetic, summed over the sequences and their layers
-    // (kv_stream.h). Each readback waits for rank 0's stream, so only a diagnostic asks.
+    // Every streamed pool's resolve arithmetic (kv_stream.h), summed and per pool, because the
+    // shape matters: a sum hides a cold first call behind warm ones. Each readback waits for rank
+    // 0's stream, so only a diagnostic asks.
     ops::KvStreamCounters stream_counters() {
         ops::KvStreamCounters total;
         const cudaStream_t s = device.rank(0).stream;
-        const auto add       = [&](LayerState& layer) {
-            if (layer.map.table == nullptr) { return; }
-            const auto one = ops::kv_stream_counters(layer.map, s);
+        const auto add       = [&](std::size_t sequence, long long layer,
+                                   const ops::KvStreamMap& map) {
+            const auto one = ops::kv_stream_counters(map, s);
             total.calls += one.calls;
             total.lookups += one.lookups;
             total.copies += one.copies;
             total.placed += one.placed;
             total.refreshed += one.refreshed;
+            total.displaced += one.displaced;
+            total.evicted += one.evicted;
+            total.evict_calls += one.evict_calls;
             total.overflow = total.overflow || one.overflow;
+            std::fprintf(stderr,
+                         "KVMEM_LAYER seq=%zu layer=%lld calls=%llu lookups=%llu placed=%llu "
+                         "copies=%llu displaced=%llu evicted=%llu\n",
+                         sequence, layer, static_cast<unsigned long long>(one.calls),
+                         static_cast<unsigned long long>(one.lookups),
+                         static_cast<unsigned long long>(one.placed),
+                         static_cast<unsigned long long>(one.copies),
+                         static_cast<unsigned long long>(one.displaced),
+                         static_cast<unsigned long long>(one.evicted));
         };
-        for (auto& sequence : sequences) {
-            for (auto& layer : sequence.layers) { add(layer); }
-            add(sequence.mtp);
+        for (std::size_t i = 0; i < sequences.size(); ++i) {
+            SequenceState& sequence = sequences[i];
+            for (std::size_t l = 0; l < sequence.layers.size(); ++l) {
+                if (sequence.layers[l].map.table != nullptr) {
+                    add(i, static_cast<long long>(l), sequence.layers[l].map);
+                }
+            }
+            if (sequence.mtp.map.table != nullptr) { add(i, -1, sequence.mtp.map); }
         }
         return total;
     }
@@ -3094,17 +3116,22 @@ struct Executor::Impl {
     // --kvmem-verify-transfers: one line of the window's residency arithmetic per executor.
     void report_stream_counters() {
         const auto one = stream_counters();
-        if (one.calls == 0) { return; }
+        if (one.calls == 0 && stream_forgets == 0) { return; }
         std::fprintf(stderr,
                      "KVMEM_STREAM slots=%u pinned_blocks=%u calls=%llu lookups=%llu copies=%llu "
-                     "placed=%llu refreshed=%llu copies_per_call=%.1f overflow=%d\n",
+                     "placed=%llu refreshed=%llu displaced=%llu copies_per_call=%.1f "
+                     "evicted=%llu evict_calls=%llu forgets=%llu overflow=%d\n",
                      unsigned(stream_slots), unsigned(stream_pin_blocks),
                      static_cast<unsigned long long>(one.calls),
                      static_cast<unsigned long long>(one.lookups),
                      static_cast<unsigned long long>(one.copies),
                      static_cast<unsigned long long>(one.placed),
                      static_cast<unsigned long long>(one.refreshed),
-                     double(one.copies) / double(one.calls), one.overflow ? 1 : 0);
+                     static_cast<unsigned long long>(one.displaced),
+                     one.calls != 0 ? double(one.copies) / double(one.calls) : 0.0,
+                     static_cast<unsigned long long>(one.evicted),
+                     static_cast<unsigned long long>(one.evict_calls),
+                     static_cast<unsigned long long>(stream_forgets), one.overflow ? 1 : 0);
     }
 
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
@@ -4094,6 +4121,7 @@ struct Executor::Impl {
     // stands for them, after a reset or a loaded image rewrote what their positions hold.
     void forget_streamed_kv(SequenceState& sequence) {
         if (stream_slots == 0) { return; }
+        ++stream_forgets;
         const auto forget = [&](LayerState& state, std::size_t rank) {
             if (state.map.table == nullptr) { return; }
             RankBinding bind(device, rank);

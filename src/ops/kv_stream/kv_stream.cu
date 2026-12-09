@@ -30,9 +30,14 @@ constexpr int kWrittenBlocks = kKvStreamMaxTokens / kKvStreamPageTokens + 1;
 constexpr int kCopyThreads   = 256;
 constexpr int kCopyBlocks    = 64;
 
-// control words: [0] epoch, [1] hand, [2] copies of the last call, [3] overflow, then u64 calls,
-// lookups, copies, placed (blocks given a slot) and refreshed (blocks this call rewrote).
-constexpr int kControlWords = 16;
+// control words: [0] epoch, [1] hand, [2] copies of the last call, [3] overflow, then u64 counters
+// from [4]: calls, lookups, copies, placed (blocks given a slot), refreshed (blocks this call
+// rewrote), displaced (placed over a block that was still resident), evicted (blocks
+// kv_stream_evict dropped) and evict_calls. kv_stream_reset clears the whole block.
+constexpr int kControlWords     = 20;
+constexpr int kCounterDisplaced = 5;
+constexpr int kCounterEvicted   = 6;
+constexpr int kCounterEvicts    = 7;
 
 static_assert(kHostPage % kKvStreamPageTokens == 0);
 
@@ -193,6 +198,7 @@ __global__ void __launch_bounds__(kResolveThreads)
 
     // 4. Re-point the table; the rewritten blocks join the copies in their own slots.
     const int placed = got < need ? got : need;
+    int displaced    = 0;
     for (int k = threadIdx.x; k < need; k += kResolveThreads) {
         const int b = m.copy_block[k];
         if (k >= placed) {
@@ -201,10 +207,18 @@ __global__ void __launch_bounds__(kResolveThreads)
         }
         const int slot = m.copy_slot[k];
         const int old  = m.slot_block[slot];
-        if (old >= 0) m.table[old] = -1;
+        if (old >= 0) {
+            m.table[old] = -1;
+            ++displaced;
+        }
         m.slot_block[slot] = b;
         m.slot_ref[slot]   = 1;
         m.table[b]         = slot;
+    }
+    // The pool had to give up a resident block (the sweep found no free slot): the one miss
+    // counter that says the window's pool, not its miss rate, is the limit.
+    if (displaced > 0) {
+        atomicAdd(&counters(m)[kCounterDisplaced], static_cast<unsigned long long>(displaced));
     }
     if (threadIdx.x < s_refreshes) {
         m.copy_block[placed + threadIdx.x] = refresh_block[threadIdx.x];
@@ -268,13 +282,21 @@ __global__ void reset_kernel(KvStreamMap m) {
 }
 
 __global__ void evict_kernel(KvStreamMap m, int first_block, int end_block) {
+    int dropped = 0;
     for (int b = first_block + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
          b < end_block; b += static_cast<int>(gridDim.x * blockDim.x)) {
         const int slot = m.table[b];
         if (slot >= 0) {
             m.table[b]         = -1;
             m.slot_block[slot] = -1;
+            ++dropped;
         }
+    }
+    if (dropped > 0) {
+        atomicAdd(&counters(m)[kCounterEvicted], static_cast<unsigned long long>(dropped));
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        atomicAdd(&counters(m)[kCounterEvicts], 1ull);
     }
 }
 
@@ -412,7 +434,8 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& map, cudaStream_t stream)
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(control[at + 1])) << 32;
     };
     return {.calls = u64(4), .lookups = u64(6), .copies = u64(8), .placed = u64(10),
-            .refreshed = u64(12), .overflow = control[3] != 0};
+            .refreshed = u64(12), .displaced = u64(14), .evicted = u64(16),
+            .evict_calls = u64(18), .overflow = control[3] != 0};
 }
 
 } // namespace ninfer::ops
