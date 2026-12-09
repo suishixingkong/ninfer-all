@@ -71,7 +71,9 @@ int main() {
 
 #ifdef _WIN32
     // Strict selects Hybrid before deriving snapshot/tap capacities. Host cache remains a
-    // separate choice, including zero, and strict's own reserve defines automatic headroom.
+    // separate choice, including zero, and strict's own reserve defines automatic headroom. The
+    // snapshot count is one resident image per lane plus a staging slot and a spare one
+    // (min(C, 8) + 2 = 3 at the default concurrency); a Host tier cannot stand in for either.
     for (const std::size_t host_bytes : {0ULL, 6ULL << 30}) {
         EngineOptions options;
         options.cuda_memory_policy = ninfer::CudaMemoryPolicy::StrictVram;
@@ -81,7 +83,7 @@ int main() {
         failures += check(out.context_cache.enabled &&
                               out.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
                               out.context_cache.host_cache_budget_bytes == host_bytes &&
-                              out.context_cache.hybrid.device_snapshot_slots == (host_bytes == 0 ? 3U : 2U) &&
+                              out.context_cache.hybrid.device_snapshot_slots == 3U &&
                               out.kv_capacity.automatic_headroom_bytes == (64ULL << 20),
                           "strict did not select Hybrid while preserving Host cache and 64 MiB reserve");
     }

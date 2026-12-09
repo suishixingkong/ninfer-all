@@ -12,6 +12,7 @@
 #include "ops/linear/nvfp4/nvfp4_int8_narrow_host.h"
 #include "ops/linear/nvfp4/nvfp4_mmq_host.h"
 #include "ops/linear/nvfp4/nvfp4_shapes_unified.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/op_tester.h" // test::ScopedNvfp4Int8Mainloop
 
 #include <cmath>
@@ -492,10 +493,15 @@ int verify_geometry_diagnostics() {
     // A geometry no table names answers an A16 request through the runtime-shape route
     // (nvfp4_general_a16), so its envelope is the zero that composition needs rather than the
     // refusal it used to be: the general route is the A16 composition a rowless geometry has.
-    if (ops::linear_workspace_capacity_bytes(QType::NVFP4, 4096, 2048, ops::LinearPolicy::A16Only,
-                                             128, 128) != 0) {
-        std::cerr << "NVFP4 int8 [4096,2048] A16Only: expected no scratch for the runtime-shape "
-                     "route\n";
+    // Volta's own projection answers A16 for every covered format by dequantizing into workspace,
+    // so there the query reports that scratch instead of the composition's zero.
+    const std::size_t a16_scratch = ops::linear_workspace_capacity_bytes(
+        QType::NVFP4, 4096, 2048, ops::LinearPolicy::A16Only, 128, 128);
+    const bool volta = ops::detail::sm70::enabled();
+    if ((a16_scratch != 0) != volta) {
+        std::cerr << "NVFP4 int8 [4096,2048] A16Only: expected "
+                  << (volta ? "Volta's projection scratch" : "no scratch for the runtime-shape route")
+                  << ", got " << a16_scratch << '\n';
         ++failures;
     }
     for (const Case& probe : cases) {

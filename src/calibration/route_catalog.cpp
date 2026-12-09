@@ -1,4 +1,5 @@
 #include "calibration/route_catalog.h"
+#include "ops/linear/gguf/gguf_prefill_route.h"
 
 #include "ops/linear/common/route_table.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
@@ -58,6 +59,23 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     }
 
     if (!volta) {
+        // Keep the catalog stable between compatible and native builds on one physical card.
+        // Runtime capability checks still admit MXFP8 only on sm120. A measured prefill key picks
+        // the integer matrix route (q8), the tile route, or the exact-width Lt route; the weight
+        // image budget the same profile may set is a tier choice, not a kernel.
+        if (!turing_shapes) {
+            add("gguf_prefill_mxfp8/weight-image", {"10.5mib", "16mib", "32mib"});
+            for (const auto& format : ops::gguf::mxfp8::kPrefillFormats) {
+                for (const auto shape : ops::gguf::mxfp8::kPrefillShapes) {
+                    for (const auto epilogue : ops::gguf::mxfp8::kPrefillEpilogues) {
+                        const std::string key = ops::gguf::mxfp8::prefill_route_key(
+                            format.type, shape.n, shape.k, epilogue);
+                        add(key, {"q8", "tile", "lt"});
+                    }
+                }
+            }
+        }
+
         // A Volta card runs its own projection, decode-attention and single-row prompt routes
         // (ops/linear/sm70, small_t_sm70_*.cuh, sm70/prompt.cu), which consult none of the projection
         // and attention keys below; besides the GGUF load schedules above it calibrates the GDN

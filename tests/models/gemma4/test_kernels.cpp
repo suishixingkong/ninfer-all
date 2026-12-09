@@ -242,11 +242,20 @@ double rel_error(const std::vector<float>& got, const std::vector<double>& want)
 
 // BF16 rows: every value within BF16 rounding of the oracle (2^-8 relative, plus a margin for the
 // FP32 arithmetic before the rounding).
+// BF16 rows: every value within BF16 rounding of the oracle (2^-8 relative, plus a margin for the
+// FP32 arithmetic before the rounding). A value the row cancels to near zero cannot be held to a
+// relative bound at all -- the row's scale, not the value, decides how finely BF16 resolved the
+// terms that cancelled -- so it is held to scale / 65536 instead (one BF16 step of the row, 256
+// times finer, which is what the cancellation can amplify a rounding by).
 int bf16_wrong(const std::vector<__nv_bfloat16>& got, const std::vector<double>& want) {
+    double scale = 0;
+    for (const double w : want) { scale = std::max(scale, std::abs(w)); }
+    const double floor = scale * (1.0 / 65536);
     int wrong = 0;
     for (std::size_t i = 0; i < want.size(); ++i) {
-        const double g = __bfloat162float(got[i]);
-        if (std::abs(g - want[i]) > std::abs(want[i]) * (1.0 / 256 + 1e-5) + 1e-30) { ++wrong; }
+        const double g    = __bfloat162float(got[i]);
+        const double diff = std::abs(g - want[i]);
+        if (diff > std::abs(want[i]) * (1.0 / 256 + 1e-5) + 1e-30 && diff > floor) { ++wrong; }
     }
     return wrong;
 }

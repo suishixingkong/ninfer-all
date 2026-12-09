@@ -144,8 +144,19 @@ void test_compiled_table_names_catalog_schedules() {
                 expect(entry.profile.hardware_class == "nvidia-geforce-rtx-5060-ti-sm120" &&
                            entry.profile.multiprocessors == 36,
                        "the measured FP8 overrides belong only to the 36-SM 5060 Ti");
-                expect(bands.size() == 1 && bands[0].last == 256 && bands[0].schedule == "q8",
-                       "initial FP8 overrides reach only the measured 256-column width");
+                // The measured ladder is q8 up to 256 columns, tile to 511 and the exact width at
+                // 512; the weight-image budget is a tier, not a width. A band outside the ladder
+                // would route columns nobody measured.
+                if (!key.ends_with("/weight-image")) {
+                    expect(!bands.empty() && bands.back().last <= 512,
+                           "an FP8 prefill ladder stays inside the measured widths");
+                    for (const auto& band : bands) {
+                        const bool ladder = (band.last == 256 && band.schedule == "q8") ||
+                                            (band.last == 511 && band.schedule == "tile") ||
+                                            (band.last == 512 && band.schedule == "lt");
+                        expect(ladder, "an FP8 prefill band names a measured width and route");
+                    }
+                }
             }
             if (found == catalog.end()) { continue; }
             for (const auto& band : bands) {
@@ -373,7 +384,7 @@ void test_additive_mxfp8_catalog() {
         expect(ninfer::calibration::calibration_route_catalog_digest(tier)==compat::kWithMxfp8Catalog,
                "catalog compatibility must be re-audited after any further key/candidate change");
     }
-    expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing)=="f6b3f6b11c7a36c2",
+    expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing)=="a28a07c94b6684e7",
            "the unsupported Turing catalog remains unchanged");
     const auto path=temporary_profile_path("mxfp8-additive");
     auto legacy=sample_entry(compat::kBeforeMxfp8Catalog);

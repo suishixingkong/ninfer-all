@@ -576,8 +576,8 @@ void file_roundtrip(DeviceContext& device, const std::filesystem::path& path, bo
             auto bytes = reader.read_object(placement.object);
             if (writer_fixture && reader.directory().tensor(placement.object).id == "matrix") {
                 require(bytes.size() == 130 * 130 * 2, "Python writer changed tensor dimensions");
-            }
-            if (writer_fixture) {
+                // The writer's matrix is this pattern; its Q2 object is not, and is judged by
+                // native_weight below instead.
                 for (std::size_t i = 0; i < bytes.size(); ++i) {
                     require(bytes[i] == std::byte((i * 37 + 11) % 251),
                             "C++ reading differs from known Python writer input bytes");

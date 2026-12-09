@@ -107,8 +107,12 @@ struct FileReadQueue::Impl {
         for (const auto& path : paths) {
             DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
             if (direct) { flags |= FILE_FLAG_NO_BUFFERING; }
-            const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                            OPEN_EXISTING, flags, nullptr);
+            // Readers hold the file the way a POSIX O_RDONLY open does: readable by others, and
+            // still writable, truncatable and replaceable under us -- a source that shrinks
+            // mid-transfer has to surface as a short read, not as an open-time sharing violation.
+            const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, flags, nullptr);
             if (file == INVALID_HANDLE_VALUE) {
                 throw std::runtime_error("file read queue: cannot open " + path.string() +
                                          " (error " + std::to_string(GetLastError()) + ")");

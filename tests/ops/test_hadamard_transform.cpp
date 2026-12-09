@@ -502,8 +502,12 @@ int run_embedding_rotated_case(QType format, std::int32_t vocab, std::int32_t k,
             codes[i / 4] |= static_cast<std::uint8_t>((trits[i] & 3) << (2 * (i % 4)));
         }
         for (const float scale : scales) scale_words.push_back(half_word(scale));
-        table.layout      = QuantLayout::RowSplit;
-        table.scale_dtype = DType::FP16;
+        table.layout               = QuantLayout::RowSplit;
+        table.scale_dtype          = DType::FP16;
+        // The gather's contract names the k axis it reads (padded_shape[1]) and the group whose
+        // scales it multiplies (128); a hand-built table has to declare both.
+        table.group                = 128;
+        table.padded_shape[1]      = k;
     } else {
         // ggml-common.h block_ptq1_0: value 16 t + i is base-3 digit t of qs[i], 80 + 8 t + i digit
         // t of qs[16 + i], 120 + 2 t + h digit t of qh[h]; a byte holds ceil(v * 256 / 243) for

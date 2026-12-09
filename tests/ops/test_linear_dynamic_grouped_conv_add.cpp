@@ -5,6 +5,7 @@
 #include "core/decode_graph.h"
 
 #include "ops/input_projection_test_common.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -267,8 +268,17 @@ int run_profile(std::int32_t input_rows, QType qtype) {
             if (is_gguf(qtype) && width * batch_size > 8) {
                 const auto fallback = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
                     QType::GGUF_IQ1_M, input_rows, width, width, batch_size, batch_size);
-                if (fallback < exact + (std::size_t{16} << 20))
-                    throw std::runtime_error("GGUF matrix route reserved dequantized fallback scratch");
+                // Elsewhere a GGUF matrix reaches Linear for its dequantized fallback, and that
+                // composition asks for scratch of its own past the BF16 plane, so the query has
+                // to have reserved more than the plane whatever format it names. Volta's
+                // projection dequantizes every covered format into that same plane: the formats'
+                // queries agree, and the plane itself is the reservation.
+                const bool reserved = ops::detail::sm70::enabled()
+                                          ? exact > bytes
+                                          : fallback >= exact + (std::size_t{16} << 20);
+                if (!reserved)
+                    throw std::runtime_error(
+                        "GGUF matrix route reserved dequantized fallback scratch");
             }
             GuardedDeviceBuffer scratch(exact);
             WorkspaceArena workspace(DeviceSpan{scratch.data(), exact});

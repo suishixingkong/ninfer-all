@@ -163,7 +163,12 @@ int check_negative_gate() {
         failures += run_negative_gate("NVFP4 SwiGLU negative gate T=256 int8 grouped", 256,
                                       ops::LinearPolicy::AllowNvfp4Int8, int8_workspace,
                                       &int8_bits);
-        WorkspaceArena a16_workspace(256);
+        // The baseline runs the same composition an A16 call takes on this card: Volta's own
+        // projection dequantizes NVFP4 into workspace and reports it, so size the arena from the
+        // query instead of assuming the composition needs none. An arena still needs a byte.
+        const std::size_t a16_bytes = ops::linear_swiglu_workspace_capacity_bytes(
+            weight.qtype, rows, k, ops::LinearPolicy::A16Only, 256, 256);
+        WorkspaceArena a16_workspace(a16_bytes == 0 ? std::size_t{256} : a16_bytes);
         failures += run_negative_gate("NVFP4 SwiGLU negative gate T=256 int8 grouped A16 baseline",
                                       256, ops::LinearPolicy::A16Only, a16_workspace, &a16_bits);
         if (int8_bits.size() == a16_bits.size() && !int8_bits.empty()) {

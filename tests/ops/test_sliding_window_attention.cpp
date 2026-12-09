@@ -29,9 +29,6 @@ int g_query_heads = 32;
 int g_kv_heads    = 8;
 
 ops::AttentionHeadGeometry geometry() { return {kD, g_query_heads, g_kv_heads}; }
-constexpr int kQHeads  = 32;
-constexpr int kKVHeads = 8;
-constexpr ops::AttentionHeadGeometry kGeometry{kD, kQHeads, kKVHeads};
 
 constexpr ReductionCriterion kSlidingWindowBf16Criterion{
     .relative_l2                     = 3.95e-3,
@@ -219,8 +216,9 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     DeviceArena workspace(std::max<std::size_t>(workspace_bytes, 1));
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow, p.mask, kScale,
-                                  context, envelope, workspace, out_tensor, nullptr);
+                                  valid_tensor, lane_tensor, floor_tensor, geometry(), kWindow,
+                                  p.mask, kScale, context, envelope, workspace, out_tensor,
+                                  nullptr);
     cuda_synchronize();
 
     std::string label = "sliding_window_attention W=" + std::to_string(kWindow) +
@@ -248,7 +246,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                      valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow,
+                                      valid_tensor, lane_tensor, floor_tensor, geometry(), kWindow,
                                       p.mask, kScale, context, envelope, workspace, out_tensor, stream);
         CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
@@ -381,8 +379,9 @@ int run_batch_case(Profile p, bool with_floors = false) {
     }
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lanes_tensor, floors_tensor, kGeometry, kWindow, p.mask, kScale,
-                                  context, envelope, workspace, out_tensor, nullptr);
+                                  valid_tensor, lanes_tensor, floors_tensor, geometry(), kWindow,
+                                  p.mask, kScale, context, envelope, workspace, out_tensor,
+                                  nullptr);
     cuda_synchronize();
 
     const std::string label = "sliding_window_attention W=" + std::to_string(kWindow) +
@@ -472,6 +471,10 @@ int main() {
         std::cerr << "sliding_window_attention accepted T=9 at 16x2 heads\n";
         ++failures;
     } catch (const std::invalid_argument&) {}
+    // The captured-route block reaches 8,194 tokens, past the 16x2 drafter's extent: back to the
+    // registered 32x8 geometry the rest of the file assumes.
+    g_query_heads = 32;
+    g_kv_heads    = 8;
     failures += run_batch_case(dflash, true);
     for (int window : {4096, 2048}) {
         const Profile captured{window, ops::SlidingWindowMask::Symmetric};

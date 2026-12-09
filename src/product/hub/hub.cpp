@@ -544,6 +544,16 @@ void record_commit(const fs::path& repository, const std::string& commit) {
     std::ofstream(repository / "refs" / std::string(kRevision), std::ios::trunc) << commit;
 }
 
+// `file` names a snapshot entry the way the Hub's reference spells it -- generic separators, so
+// "owner/repo:extra/second.ninfer" parses identically whatever the host. The path handed back is
+// native: fs::path(file) keeps the '/', and .string() would then report a mixed-separator path on
+// Windows, which a caller comparing against its own native path never matches.
+fs::path snapshot_entry(const fs::path& snapshot, const std::string& file) {
+    fs::path entry = snapshot / fs::path(file);
+    entry.make_preferred();
+    return entry;
+}
+
 } // namespace
 
 std::optional<Reference> parse_reference(std::string_view argument) {
@@ -610,7 +620,7 @@ fs::path fetch(const Reference& reference, const Report& report) {
             const std::string file = choose_file(reference, files);
             report("using the cached " + reference.repository + ":" + file + " at revision " +
                    commit.substr(0, 10) + (offline ? " (HF_HUB_OFFLINE)" : " (the Hub is out of reach)"));
-            return snapshot / fs::path(file);
+            return snapshot_entry(snapshot, file);
         }
         throw std::runtime_error(offline ? "HF_HUB_OFFLINE is set and the cache holds no " +
                                                reference.repository
@@ -618,7 +628,7 @@ fs::path fetch(const Reference& reference, const Report& report) {
                                                reference.repository + ", and the cache holds none");
     }
     const std::string file  = choose_file(reference, revision->files);
-    const fs::path snapshot = repository / "snapshots" / revision->commit / fs::path(file);
+    const fs::path snapshot = snapshot_entry(repository / "snapshots" / revision->commit, file);
     std::error_code error;
     if (fs::exists(snapshot, error)) {
         record_commit(repository, revision->commit);
