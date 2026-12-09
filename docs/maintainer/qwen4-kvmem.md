@@ -48,7 +48,7 @@ P2 的结论要在设计里保留：**驻留策略不是杠杆**。11K prompt �
 
 | 阶段 | 状态 | 实测 |
 |---|---|---|
-| P3a 存储几何 | **已实现** | 窗口 4096：`gpu sequence used` 155.2 MiB、`kv cache payload` 88.0 MiB，在 `--max-context` 8K / 32K / 128K **三次完全相同**（改前 64K 是 503.3 MiB / host 1408 MiB） |
+| P3a 存储几何 | **已实现** | 窗口 4096：`gpu sequence used` 155.2 MiB、`kv cache payload` 88.0 MiB，在 `--max-context` 8K / 32K / 128K **三次完全相同**（改前 64K 是 503.3 MiB / host 1408 MiB）。P3b 后同一窗口的存储是 5120 位置（多一个 prefill 块的松弛），数值见下行 |
 | P3a 位一致 | 通过 | 1,600 token prompt，`--max-context 8192 --kvmem-budget 4096` 与不窗口化的 48 个 greedy token `cmp` 相同 |
 | P3a 回退 | 通过 | 不带 `--kvmem` 的 `--kv-resident 16384` 路径与 `7d0d09bd5` 的产物逐位一致 |
 | P3b 选择域 | **已实现** | 见 §10.1：扫描域换成环行号 + 每个 query 的可见门 + 一个 prefill 块的松弛。11,415 token prompt、窗口 4096（prefill 回卷 2 次以上）答 `Record 400 shipped 44 crates.`，与不窗口化一致；`Record 950/1000`（28K prompt、7 次回卷）同样答对 |
