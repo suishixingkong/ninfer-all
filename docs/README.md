@@ -91,6 +91,7 @@ other references own narrower contracts:
 | [Hybrid prefix cache](maintainer/hybrid-prefix-cache-spec.md) | the default prefix cache of `ninfer-serve`: block tree, sparse state snapshots, tap placement, Host slab tier, eviction and automatic configuration |
 | [Paged KV context store](maintainer/paged-kv-cache.md) | typed pools, pages, replicas, address spaces, reservations and consumer views |
 | [ReplaySSM GDN](maintainer/replayssm-gdn.md) | raw transition records and faithful commitment of the verified state prefix |
+| [Qwen4 windowed KV](maintainer/qwen4-kvmem.md) | what scales with `max_context` in the `qwen4_exp` executor, why a forward window needs no GDN checkpoint, and the design of a page-aligned ring with a kept prefix |
 | [Op development](maintainer/op-development.md) | semantic boundaries, source ownership, numerical qualification and performance evidence |
 | [Volta port from v100xN](maintainer/volta-port-from-v100xn.md) | the sm_70 routes ninfer-v100xN adds over this tree's dequant+cuBLAS tier, the five ABI/semantic differences that block a copy, which candidates were measured and rejected, and the one route that shipped (MoE prefill, 1.65–1.98x) |
 | [Operational logging](maintainer/logging.md) | log ownership, presentation, severity and data policy |

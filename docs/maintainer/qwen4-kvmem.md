@@ -1,0 +1,356 @@
+# Qwen4-35B-A3B 的窗口化 KV（P3 设计）
+
+状态：**设计，未实现**。已落地的前序工作见 §0.2：窗口驻留（P1）、拷贝计量与"淘汰策略无收益"的
+实测（P2）、以及淘汰路径的清账（P2 诊断）。
+
+本文只讨论 Qwen4-35B-A3B（族名 `Qwen3.8-Flash-Next`，执行器 `qwen4_exp`：40 层 = 30 Gated
+DeltaNet + 10 QSA，hidden 2048，native context 1,048,576）这条独立执行器上的有界历史。Qwen3.5
+Program 的 layerwise KVMem 是另一套实现，见 [`qwen3_5-model.md`](qwen3_5-model.md)。
+
+---
+
+## 0. 结论
+
+1. **P3 的唯一内容是"把可见历史限制在窗口内"**，让存储不再随 `max_context` 增长。它不是"再加一层
+   KVMem"：qwen4 的 30/40 层是定长递推，本来就与上下文长度无关。
+2. **P3 不需要 GDN/PLE 状态检查点。** 上一轮的口头结论（"P3 的难点在那 30 层没有 KV 可丢，只能靠
+   检查点回滚"）对**跨窗口恢复/回滚**成立，对**前向窗口**不成立，见 §3。
+3. 窗口化后，streaming（host 副本 + `kv_stream_resolve`）只在"窗口大于显存"时才有意义。窗口小于
+   显存时应让窗口**直接常驻**，host 副本与 prefill staging 一起消失（§5.1）。
+4. 随 `max_context` 线性增长的分配有**四处**（§2 表），P3 必须一起收，只收 KV 拿不到内存目标。
+   顺带的收益是 indexer 的 scan 与 select workspace 也按窗口缩，长上下文下的选择开销降一个量级。
+5. 代价是**质量**：窗口外的 token 真的不再进 attention。这是语义变更，不是缓存策略变更，必须有
+   可执行的验收（§8）。
+
+### 0.1 需要拍板的三个决策（§11）
+
+| # | 决策 | 建议 |
+|---|---|---|
+| D1 | 首版做 A（窗口常驻）还是 A+B（窗口 + host 归档 + 打分召回） | **A**，B 等 A 的质量数据出来再定 |
+| D2 | 窗口大小默认值 | 16,384 位置（352 MiB 器件，与 P1 已验收的值一致） |
+| D3 | 窗口外历史是"丢弃"还是"可回升" | 首版**丢弃**（`--kvmem` 的语义就是有界），回升留给 B |
+
+### 0.2 前序提交
+
+| commit | 内容 |
+|---|---|
+| `5061ca7c1` | `perf(kvmem)`：`third_party/kvmem` 便携核心与上游同步（4 文件） |
+| `8c057342c` | `feat(qwen4)`：`--kvmem` 接受窗口 + 前缀钉住；`KvStreamMap::pin_blocks` |
+| `6a6100bc9` | `feat(kvmem)`：流式池的拷贝计量；计数式 CLOCK 实测无收益并回退 |
+| `7d0d09bd5` | `diag(kvmem)`：`displaced` / `evicted` / `evict_calls` / `forgets`，按池打印 |
+
+P2 的结论要在设计里保留：**驻留策略不是杠杆**。11K prompt 下 `displaced=0`、`evicted=0`，pool 从不缺
+空闲槽；1,600 token（indexer 选满整个上下文）时 `placed` 停在 427（= 上下文块数）后不再增长，此后命中率
+100%。漏只有"冷启首填"和"新被选中的块"两类，都不可消除。所以 P3 不要再去调淘汰，直接改语义。
+
+---
+
+## 1. 目标与非目标
+
+**目标**
+
+- G1：一段序列在 `position = 1,048,576` 时，其 KV 相关驻留**不随 position 增长**（器件 + 主机都恒定）。
+- G2：语义明确且可测：可见历史 = sink ∪ 最近窗口，窗口外的 token 不参与 attention、不再占用存储。
+- G3：与现有能力正交：MTP、prefill 分块、`--temperature`、context 快照/复用、多序列照旧工作。
+- G4：开关式回退：`--kvmem` 不开启时行为与今天逐位一致。
+
+**非目标（本阶段明确不做）**
+
+- N1：窗口外历史的**回升**（打分召回进窗口）。这是 §5.2 的 B，等 A 的质量数据。
+- N2：磁盘层 / `--kvmem-host-mib` 的归档。窗口 ≤ 显存时没有归档的对象。
+- N3：GDN/PLE 状态的检查点与回滚（分支、跨请求前缀复用）。理由见 §3。
+- N4：layerwise 打分（`--kvmem-recall-strategy layerwise` 继续拒绝，错误信息改为指向本文）。
+
+---
+
+## 2. 现状：到底是什么随 `max_context` 增长
+
+实测（V100-SXM2-16GB，UD-IQ1_S，`--max-context 65536 --kvmem-budget 16384`）：
+
+```
+engine | sparse-attention KV in pinned host memory (1408 MiB), 352 MiB of its blocks on the device
+engine | KVMem window of 16384 positions on the device (1024 of them pinned), history of 65536
+summary | gpu sequence used 503.3 MiB / 503.3 MiB
+engine | ... state 503 MiB, workspace 2901 MiB ...
+```
+
+四项按 `max_context` 线性增长，来源都在 `Qwen4ExpExecutor::Impl` 的构造函数里：
+
+| # | 分配 | 公式 | 64K 实测 | 1M 推算 | 代码 |
+|---|---|---|---|---|---|
+| A | paged KV 的页数 | `pages = ceil(max_context/64)` | 1024 页 / 层 | 16,384 页 / 层 | `executor.cpp` `pages = ...`（构造） |
+| B | indexer 的 pooled keys | `pooled_slots = max_context/4 + 1` | 80 MiB 器件 | 1.25 GiB 器件 | 同上；`qsa_pool_kernel` 以绝对 block 索引写入 |
+| C | prefill staging 副本 | 每 plane `pages` 页 | 1408 MiB 工作区 | 22 GiB | `allocate_staging`：`kv_plane_bytes(i, 64, pages)` |
+| D | select 的 keys workspace | `4 B × pooled_slots × tokens` | 64 KiB / query | 1 MiB / query | `qsa_indexer_select_workspace_bytes` |
+
+页表本身不在此列：`block_table` 是 4 B/页、按**绝对页号**索引（`plane_offset` 里
+`page = table[p >> 6]`），1M 下也只有 64 KiB/层，可以原样保留绝对索引、只让内容指向环页。
+
+A 的 22.0 KiB/位置（10 个 QSA 层合计，bf16 K+V）是主项：1M 上下文 = 22 GiB，主机放不下，
+器件更放不下——这就是"上下文超过内存"的真正卡点，而不是"窗口里放哪些页"。
+
+C 容易被忽略：**staging 是 host 副本的同尺寸设备副本**，`state` 之外的 2901 MiB workspace 里它占
+1408 MiB。P1 的 `--kvmem-budget 16384` 在 64K 上下文下仍然付了这 1408 MiB，因为 staging 跟着
+`pages` 走，不跟窗口走。
+
+对照：GDN state 与 PLE 卷积历史都是定长的 —— `LinearAttentionStatePoolSpec`（`slot_count =
+sequences`，2 MiB/层/序列 FP32）与 `state.history = width * (ple_conv_kernel_size-1) * ngram_size * 4`
+都不含 `max_context`。
+
+---
+
+## 3. 为什么不需要状态检查点
+
+### 3.1 跨 token 的状态只有定长递推
+
+qwen4 的结构性事实：40 层里 30 层是 GDN，对每个序列保存一个**固定尺寸**的递推状态，其余 10 层是
+QSA（稀疏注意力，最多选 512 个 block = 2048 位置）。因此：
+
+- 30 层的"历史"已经压进了 2 MiB/层的 recurrent state，它与上下文长度无关；
+- 只有 10 层的 KV 随位置增长 —— 有界历史只对这 10 层有意义。
+
+尺寸（见 [`replayssm-gdn.md`](replayssm-gdn.md) §6.2）：Qwen4-35B-A3B 一份 recurrent image 60 MiB，
+BF16 conv history 1.41 MiB，合计 **61.4 MiB / 序列 / checkpoint**。
+
+### 3.2 前向窗口不改变递推的正确性
+
+窗口只影响"注意力能看到谁"。GDN 的 recurrence 逐 token 前向执行，`S_p` 只依赖 `S_{p-1}` 与该 token
+本身。丢掉 `p-W` 之前的 QSA 页不会让 `S_p` 失效，因为 `S_p` 从来不是"从 KV 重建"出来的。
+
+所以：**前向滑动窗口不需要在任何位置保存/恢复 GDN 状态**。这是 P3 规模从"数千行 + 检查点"降到
+"一个存储几何 + 一个选择范围"的原因。
+
+### 3.3 什么时候才真的需要检查点
+
+| 场景 | 是否需要 | 成本 |
+|---|---|---|
+| 前向滑动窗口（P3） | **不需要** | 0 |
+| 分支 / 回滚到更早位置 | 需要一份 61.4 MiB 快照 | 每 checkpoint 61.4 MiB |
+| 用 replay 从旧 checkpoint 重建 | 记录 0.828 MiB/token（30 层合计） | 窗口 16K → 13 GiB，不可行 |
+| 跨请求前缀复用 | 已由 context 快照提供 | 与窗口正交，见 §7 I7 |
+
+最后一行值得强调：`replayssm-gdn.md` 的 raw record 是给短窗口（T=6/16）的 speculative commit 用的，
+倍率约 74×，**不能**用来跨几千个 token 重建 state。所以"窗口外回升"如果要做，代价是每个可回升点
+一份 61.4 MiB 快照，不是一条 replay log。
+
+---
+
+## 4. 语义
+
+### 4.1 可见集合
+
+```
+position p（当前已写入的最后一个位置），页 = 64 位置，block = 4 位置
+
+  固定 sink ──┐                     环（最近 P-S 页）                    ┌── p
+  ┌───────────┴──┐ ┌───────────────────────────────────────────────────┐
+  │ 0 .. S*64-1  │ │  ring: 最近 (P-S) 页，页粒度回卷                    │
+  └──────────────┘ └───────────────────────────────────────────────────┘
+                    ↑ 窗口起点 W = max(0, (p+1)/64 - (P-S) + 1) * 64（页对齐）
+
+  可见 block 集合 V(p) = [0, S_blocks) ∪ [W/4, (p+1)/4)
+  indexer 在这两个区间里选 ≤512 个 block；注意力只看选中的 block + 自己的不完整 block
+```
+
+三条规则：
+
+- **R1 页粒度对齐**：窗口按整页滑动。窗口长度因此在 `(P-S-1)*64+1 .. (P-S)*64` 之间浮动，这是
+  环复用与"覆盖仍在窗口内的位置"这两件事不可能同时满足的直接后果（§6.2）。
+- **R2 存储即窗口**：只为 `P` 页分配物理存储；写入 `p` 的页复用的是 `p - (P-S)*64` 那一页，
+  该页此时整页都已出窗。
+- **R3 选择域 = 可见集合**：`qsa_indexer_select` 只在 `V(p)` 里打分。这是"窗口外不进 attention"的
+  落点，也是唯一会改变数值的地方。
+
+### 4.2 与"截断 prompt"的区别
+
+不是把 prompt 砍掉。`position` 继续单调增长，RoPE、n-gram 表、MTP 草稿、`context` 记账都不变；
+变的只有 QSA 层能看到的 block 集合。因此**首 token 的 logits 在 position < W 时与今天逐位一致**
+（`V(p)` 在 p < W 时就是全集），这条是可测的强不变量（§8 T1）。
+
+---
+
+## 5. 实现方案
+
+### 5.1 方案 A：窗口常驻 + 环形页（推荐）
+
+窗口（sink + 最近）全部常驻器件，**不分配 host 副本、不分配 staging 全尺寸副本**。四处分配一起改成
+按窗口：
+
+- `pages = P = sink_pages + ring_pages`，`pooled_slots = P * 16 + 1`；
+- `block_table[p] = ring_page(p)`，**索引仍是绝对页号**（表只有 4 B/页）；
+  pooled 的行号 `row(b) = ring_block(b)`（block 粒度）——两者是同一个函数在不同粒度上的实例，
+  放在一个头文件里共用（§6.1）；
+- staging 变成 `window + prefill_chunk` 页的环（deepseek_v41 的 `prefill_ring` 就是这个形态）；
+- select 的 `capacity` 从 `max_context/4` 变成窗口 block 数，workspace 与 scan 一起缩短。
+
+适用条件：`window` 能放进器件（16K 位置 = 352 MiB，32K = 704 MiB）。这是单机的主流场景。
+
+代价：每段序列各占一个窗口，并发 N 条序列就是 N 个窗口（今天也是 N 份 KV，只是各自更小）；
+`--kvmem-budget` 大于显存时走 §5.3 的组态。
+
+### 5.2 方案 B：窗口 + host 归档 + 打分召回
+
+窗口在器件，窗口外的页归档在主机环（`--kvmem-host-mib`），indexer 的选择域扩到"窗口 ∪ 召回的
+归档页"，被召回的页由 `kv_stream_resolve` 取回槽位。
+
+这就是 KVMem 的本义，也是唯一能在"窗口小于任务需要"时救回质量的手段。但 P2 已证明它不省时间
+（拷贝是首读成本，~2% 的 decode），只省内存——而内存目标 A 已经达到。所以 B 的定位是**质量补偿**，
+不是性能特性。触发条件定在 §8 T4：A 的 needle 命中率低于阈值。
+
+### 5.3 组态：窗口 > 显存
+
+`window > 器件容量` 时回到"器件池 B' + host 窗口 H"的分层，也就是 P1 已建的 streaming 路径，
+只是 `pages` 与 staging 都按窗口而非 `max_context`。此时 `--kvmem-budget` 等于 B'，
+`--kvmem-sink-tokens` 沿用 P1 的钉住语义。
+
+A 与 5.3 是同一套几何的两个档位（`B' = window` 时退化为 A），所以先做 A 不会白做。
+
+---
+
+## 6. 方案 A 的改动清单
+
+### 6.1 新文件：`src/core/kv_window.h`
+
+一个纯算术映射，host 与 device 共用，单测覆盖：
+
+```cpp
+// 页粒度：绝对页 -> 物理页。sink 页固定，其余在 [sink, capacity) 里回卷。
+__host__ __device__ inline std::int32_t kv_window_page(std::int32_t page, std::int32_t sink_pages,
+                                                      std::int32_t capacity);
+// block 粒度（4 位置）：同一个公式。
+__host__ __device__ inline std::int32_t kv_window_block(std::int32_t block, std::int32_t sink_blocks,
+                                                        std::int32_t capacity_blocks);
+// p 位置下的可见区间：{sink_blocks, first_recent_block}。
+__host__ __device__ inline std::int32_t kv_window_first_recent(std::int32_t position,
+                                                              std::int32_t ring_blocks);
+```
+
+不变量：`kv_window_page` 在 `capacity` 上是对合且满射（每页恰有一个绝对页映射到它），这保证写入
+与读取永远看同一页。单测断言 `p ∈ [0, capacity)` 时双射，且 `p >= sink` 后的回卷周期为
+`capacity - sink`。
+
+### 6.2 `src/models/qwen4_exp/executor.h/.cpp`
+
+| 位置 | 改动 |
+|---|---|
+| `ExecutorOptions` | 新增 `kv_window_positions`（0 = 不窗口化，今天的行为）、`kv_window_sink_positions` |
+| `Impl` 构造：`pages` | `pages = window ? ceil(window/64) : ceil(max_context/64)` |
+| `Impl` 构造：`pooled_slots` | `pooled_slots = window ? window/4 + 1 : max_context/4 + 1` |
+| `allocate_sequences`：`block_table` | 由 `std::iota` 改为按 `kv_window_page` 填（host 侧一次填好）；**条目数仍为 `ceil(max_context/64)`** |
+| `allocate_attention_state` | 页数与 `pooled` 行数按窗口；`LayerState.history` 不变 |
+| `kv_view` 调用点 | `count`（plane 的页数）= 窗口页数；`entries`（表长）= `ceil(max_context/64)`。`kv_view` 今天两处都传 `paged_count`，需要拆成两个实参 |
+| `allocate_staging` | 改为 `round_up(window + prefill_chunk, 64)` 页的环；`stage()` 只搬最近一段 |
+| `stage()` | 从"复制前 `used` 页"改为"复制 `[W/64, used)` 页到对应环槽"，并维护 `kv_staged_begin` |
+| `attention 调用点` | `selected`/`counts` 语义不变（仍是绝对 block 号），注意力按绝对位置经 `block_table` 取页 |
+| `kv_only` 分支 | `kv_stream_evict` 只在流式档位（5.3）保留；A 档位不需要（环自己覆盖） |
+| `reset` / `load_image` | 环的语义要求写入 `position` 之前的可见页；image 里存的是窗口页，不是全量页 |
+| `memory()` / 诊断 | 新增一行窗口/页数/sink，替换今天"history of N positions recalled from host"的措辞 |
+
+`block_table` 用绝对页号寻址，而 `sparse_softmax_attention` 已经通过它取页（`kv_stream` 之外的路径
+本来就是这样），所以**注意力内核一行都不用改**。
+
+### 6.3 `include/ninfer/ops/qsa_indexer.h` + `src/ops/qsa_indexer/qsa_indexer.cu`
+
+indexer 侧（pool 写入、key 生成、select）的**键槽统一到环行号**，这是窗口化能同时省内存和降开销的关键：
+
+- `qsa_pool_kernel`：写 `pooled[row(block)]`。`capacity` 的含义从"绝对 block 上限"变成"环行数"，
+  所以提前返回的条件要拆成两条：`block >= (first + tokens)/4`（绝对边界，语义不变）与
+  `row(block) >= capacity`（防御，正常情况下恒假）。
+- `qsa_indexer_select`：分数写 `keys_workspace[row(b)]`，同时把 `keys_block[row(b)] = b` 记进一张
+  并行的 int32 侧表（窗口 block 数 × 4 B = 16 KiB）。top-k 仍按行号扫描整个环，但只对
+  `b ∈ V(p)`（`keys_block[slot] < sink || >= first_recent`）计数，输出直接取 `keys_block[slot]`，
+  **不需要 row → absolute 的逆运算**，`selected` 里仍是绝对 block 号（注意力按绝对位置取页）。
+- 图可重放：`window` 的两个边界都由 `*first_position`（device word）与常量推导，构造期只传常量，
+  captured graph 照旧在任意位置重放。
+- `qsa_indexer_select_workspace_bytes`：`capacity` 换成窗口 block 数；`key_bytes` 的 256-block 分
+  span 在新的 capacity 下自然缩短，span 边界必须与环行号对齐（不是与绝对 block 对齐）。
+- `first_recent` 与 `kv_window_page` 的窗口起点**必须用同一个表达式**，否则会出现"选了但读不到"
+  ——这就是 §7 I3 的可测形式。
+
+### 6.4 `src/runtime/engine/engine.cpp` / `qwen4_exp_core.cpp`
+
+- `engine.cpp`：`RecallStrategy::Layerwise` 仍拒绝，错误信息指向本文 §3.3；`Legacy` 接受并解释为窗口。
+  校验：`window` 含 sink 与 recent、`window % 64 == 0`、`window <= max_context`、单设备。
+- `qwen4_exp_core.cpp`：由 `KvmemOptions` 解析出 `ExecutorOptions::kv_window_positions`
+  （`selected_tokens` 即窗口）、`kv_window_sink_positions`（`sink_tokens`，沿用 P1 的 auto 1% 夹
+  [1024, 2048]）；启动诊断打印窗口与页数。
+- `apps/cli/options.cpp`：`--kvmem-recall-strategy` 的 help 文本更新；`--kvmem-budget` 的校验
+  （今天要求 `K+G <= max_context`）对 qwen4 改为 `window <= max_context`。
+
+---
+
+## 7. 不变量
+
+| # | 不变量 | 检查方式 |
+|---|---|---|
+| I1 | `pages * 64 >= window`，`pooled_slots = pages * 16 + 1`，且 `block_table` 的条目数 = `ceil(max_context/64) >= pages`（表按绝对页号索引，不能被窗口缩短） | 构造期断言 |
+| I2 | `kv_window_page` 在 capacity 上双射（每页恰一个绝对页） | `kv_window_test` |
+| I3 | 选择的每个 block 都能被读到：`block ∈ V(p)` 时其物理页必在窗口内 | 调试断言 + T3 |
+| I4 | `position < window` 时输出与不窗口化**逐位一致** | T1 |
+| I5 | 任何一次 append 复用的页，其原有位置已整页出窗 | `kv_window_test` + T2 |
+| I6 | 器件与主机驻留都与 `max_context` 无关（只与窗口有关） | T5 的内存断言 |
+| I7 | context 快照覆盖窗口页而非全量页；恢复后 `position` 与可见集合一致 | T6 |
+| I8 | 未开启 `--kvmem` 时所有路径与今天逐位一致 | T7 |
+
+I5 是 R1（页对齐）的由来：若允许块粒度滑动，`p - window` 那一页里仍有窗口内的位置，覆盖它会破坏
+I3。这条约束只能通过"窗口按整页滑动，长度浮动 ≤ 63"来满足。
+
+---
+
+## 8. 验收
+
+全部可在本机跑（V100-16GB + `Qwen4-35B-A3B-UD-IQ1_S-ninfer-v3` + ngram 表）。命令以
+`--max-context 1048576` 为背景，窗口按 D2 = 16384。
+
+| # | 判据 | 做法 | 通过条件 |
+|---|---|---|---|
+| T1 | 短上下文逐位一致 | 1,600 token prompt，`--max-context 8192 --kvmem-budget 4096` vs 不带 `--kvmem`，`--temperature 0 --max-new 48` | token 流 `cmp` 相同（`V(p)` 此时为全集） |
+| T2 | 环复用正确 | 8K prompt + 128 新 token，`--kvmem-budget 4096`（`pages` = 64，必然多次回卷）；问**窗口内**最后一段的针 | 答对；两次相同启动的结果逐位相同（确定性）；I5 的运行时断言不触发 |
+| T3 | 无"选了读不到" | 同上 + `--kvmem --kv-resident 2048`（流式档位）开 `--kvmem-verify-transfers` | `selected` 全部 ∈ `V(p)`（调试断言）；被读页的 `block_table` 目标 = 该块自己的环行（调试断言）；`overflow=0`、`displaced=0` |
+| T4 | 质量：needle 命中 | 100 条 needle 分布在 1M 上下文的不同深度，问其中一条 | 深度 < 窗口：≥ 95%；窗口外：记录基线（不设通过线，作为 B 的触发数据） |
+| T5 | 内存与位置无关 | 同一窗口下 `max-context` 64K / 256K / 1M 三次启动 | `gpu sequence used`、主机 KV、workspace 三项在三次间**相差 < 1 MiB** |
+| T6 | 快照/恢复 | 存快照 → 前进 200 token → 载回快照 → 继续 | 与不存快照的同一路径逐位一致 |
+| T7 | 关掉即回退 | 不带 `--kvmem` 跑 T1/T2 的 prompt | 与本设计之前（`7d0d09bd5`）的产物逐位一致 |
+| T8 | 选择开销 | 1M 上下文下的 decode 速度 | 相对 64K 不退化（scan 从 262,144 block 降到窗口 block 数） |
+
+T5 是这一阶段的**主判据**：它直接回答"上下文能不能超过内存"。
+
+---
+
+## 9. 风险与回退
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| 质量下降（窗口外遗忘） | 长文档问答、跨窗口引用失效 | T4 量化；默认窗口 16K 偏保守；B 作为补救 |
+| 页对齐窗口带来 63 位置的抖动 | 同一 prompt 在不同起点上命中率略变 | 文档化（R1），验收允许该抖动 |
+| `first_recent` 与环公式不一致 | 选了读不到 → 数值错乱，且难 debug | 单一表达式 + I3 调试断言 + `kv_window_test` |
+| prefill 单块大于窗口 | 块内环被自己覆盖 | staging 环覆盖 `window + chunk`，块内注意力仍走 staging |
+| 快照/复用路径遗漏窗口页 | 恢复后可见集合错位 | I7 + T6 |
+| MTP 草稿位置越过窗口边界 | 草稿读不到 | MTP 与目标同一可见集合；T3 覆盖 verify 宽度 |
+
+回退：`kv_window_positions = 0` 恢复今天的全量 KV；`--kvmem` 不开启时不进入任何新代码路径。
+
+---
+
+## 10. 阶段划分
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| **P3a** | `kv_window.h` + 单测；`pages`/`pooled_slots`/staging 按窗口；block_table 环化 | I1/I2/I5，T2/T5/T7 |
+| **P3b** | indexer 选择域 = `V(p)`（含 sink 两区间）；MTP/verify 对齐 | I3，T1/T3 |
+| **P3c** | 文档、CLI help、`--kvmem-recall-strategy` 措辞、快照路径 | I7，T6 |
+
+P3a 单独合入**不是可发布状态**：那时存储已经是环，而选择域还是全量，窗口外的 block 会映射到别的块
+的行号，读出错误数据。所以 P3a 的验收只能用"prompt 短于窗口"的负载（`V(p)` 恰为全集，T1/T5 成立），
+它的目的是先把内存包络量出来；**P3a 与 P3b 必须同一版发布**。
+
+---
+
+## 11. 待拍板
+
+- **D1 方案**：A（窗口常驻，推荐）还是 A+B（加 host 归档与打分召回）。B 的额外成本是 host 环 +
+  召回打分 + 一个双区间的选择域，收益只在 T4 显示窗口不够时兑现。
+- **D2 窗口默认值**：16,384（352 MiB 器件，与 P1 验收值一致）。32,768 = 704 MiB，65,536 = 1408 MiB。
+- **D3 窗口外语义**：丢弃（推荐，`--kvmem` 的语义就是有界）还是可回升（= B）。
+
+拍板后按 P3a → P3b 的顺序推进；每一步都带上表里的验收命令，不做"感觉能跑"的结论。
