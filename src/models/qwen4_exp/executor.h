@@ -94,6 +94,11 @@ struct ExecutorOptions {
     // spans (--kv-resident auto with device experts), so a long context leaves room for the
     // drafter and the workspace.
     bool kv_resident_when_short = false;
+    // Positions of each streamed layer's prefix whose blocks never leave the device pool: a
+    // windowed history's kept prefix (KVMem's sink), the tokens nearly every call selects again.
+    // Rounded up to the stream's 4-position blocks and reserved beside one call's blocks, so it
+    // costs that many pool slots. Zero pins nothing; resident layers ignore it.
+    std::uint32_t kv_pin_positions = 0;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;

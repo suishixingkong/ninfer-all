@@ -26,7 +26,8 @@ namespace ninfer::ops {
  * first .. first + tokens - 1, after the append that wrote those positions into the host copy,
  * kv_stream_resolve makes resident every block the attention reads: each query's selected blocks
  * and its own incomplete block. A block that is missing takes a slot no block of this call uses,
- * by a CLOCK sweep (second chance), and is copied from the host copy. Blocks the append wrote
+ * by a CLOCK sweep (second chance), and is copied from the host copy; a slot holding a block
+ * below `pin_blocks` is never taken. Blocks the append wrote
  * (first / 4 .. (first + tokens - 1) / 4) are copied again when the call reads them and evicted
  * when it does not, so no slot ever holds bytes older than the host copy. The map's counters
  * record the calls, the blocks looked up and the blocks copied.
@@ -51,9 +52,17 @@ struct KvStreamMap {
     std::int32_t* copy_slot  = nullptr; // [slots + 8] and its slot
     std::int32_t* control    = nullptr; // epoch, hand, copies, overflow, then u64 counters
     std::int32_t blocks = 0, slots = 0;
+    // Blocks below this index keep their slot when the clock sweeps for one, however long the
+    // history has not read them: a windowed history's kept prefix (KVMem's sink), which nearly
+    // every call selects again. Their slots sit beside the ones one call needs, so a pool that
+    // pins must size itself as kv_stream_minimum_slots(tokens) + pin_blocks. A wide prompt chunk
+    // still evicts what it rewrote (kv_stream_evict): a pinned block's bytes are copied again
+    // from the host copy by the next resolve that reads it.
+    std::int32_t pin_blocks = 0;
 };
 
-// The slots a pool needs so that one call of `tokens` queries always fits.
+// The slots a pool needs so that one call of `tokens` queries always fits. A pool that pins a
+// prefix sizes itself as this plus KvStreamMap::pin_blocks.
 [[nodiscard]] constexpr std::int32_t kv_stream_minimum_slots(std::int32_t tokens) noexcept {
     return tokens * kKvStreamQueryBlocks;
 }

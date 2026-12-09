@@ -1221,8 +1221,9 @@ struct Executor::Impl {
     std::uint32_t pooled_slots   = 0; // indexer blocks per sequence and attention layer
     // Streamed sparse-attention layers (options.kv_resident): each sequence's layer keeps
     // stream_slots pages of 4 positions on the device, from which calls of at most stream_width
-    // tokens read; wider calls read the rank's staging copy. Zero: every layer resident.
-    std::uint32_t stream_slots = 0, stream_width = 0;
+    // tokens read; wider calls read the rank's staging copy. Zero: every layer resident. The
+    // first stream_pin_blocks blocks hold a slot for as long as the sequence lives.
+    std::uint32_t stream_slots = 0, stream_width = 0, stream_pin_blocks = 0;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
     // scores every query of a call at once.
     std::size_t select_key_bytes = 0;
@@ -2970,14 +2971,19 @@ struct Executor::Impl {
 
     // Streams the sparse-attention layers' KV (stream_slots) when `resident` positions' blocks,
     // at least what one decode, verification or MTP call reads at once, stay below max_context.
+    // A pinned prefix (kv_pin_positions) takes its own slots beside them.
     void stream_kv(std::uint32_t resident) {
         const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
+        stream_pin_blocks = (options.kv_pin_positions + ops::kKvStreamPageTokens - 1) /
+                            ops::kKvStreamPageTokens;
         const std::uint32_t slots = std::max<std::uint32_t>(
             (resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
-            std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
+            std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))) + stream_pin_blocks);
         if (std::uint64_t(slots) * ops::kKvStreamPageTokens < options.max_context) {
             stream_slots = slots;
             stream_width = width;
+        } else {
+            stream_pin_blocks = 0; // every position stays resident: nothing streams to pin
         }
     }
 
@@ -3053,6 +3059,7 @@ struct Executor::Impl {
             const auto slots  = static_cast<std::int32_t>(stream_slots);
             state.map_memory  = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
             state.map         = ops::kv_stream_map(state.map_memory.p, blocks, slots);
+            state.map.pin_blocks = static_cast<std::int32_t>(stream_pin_blocks);
             bytes += state.map_memory.bytes;
         }
         state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);

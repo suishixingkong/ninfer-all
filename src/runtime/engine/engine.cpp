@@ -269,7 +269,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_flint_artifact(options.artifact_path)) {
         // Flint has no drafter: serving one request at a time it drafts by context lookup, which
         // proposes only where the sequence repeats itself.
-        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0 &&
+            options.kvmem.selected_tokens == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
         return options;
@@ -330,9 +331,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     // Qwen4-35B-A3B serving one request on one device also verifies a context lookup, up to
     // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
-    // where the MTP block's chain stops at two drafts (three with host experts).
+    // where the MTP block's chain stops at two drafts (three with host experts). KVMem refuses
+    // the legacy context lookup (normalize_engine_options), so an automatic default stays off
+    // rather than becoming a conflict the user never asked for.
     if (a3b && options.max_concurrency == 1 && options.devices.size() <= 1 &&
-        speculative.lookup_ngram == 0) {
+        speculative.lookup_ngram == 0 && options.kvmem.selected_tokens == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
     return options;
@@ -798,8 +801,18 @@ public:
         }
         if (runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Qwen3.8-Flash-Next", kMaximumConcurrency);
-            if (options.kvmem.selected_tokens != 0) {
-                throw std::invalid_argument("KVMem is not supported for qwen4_exp");
+            // `--kvmem` on this executor windows the history: `--kvmem-budget` positions keep
+            // their KV on the device and the rest of the context streams from pinned host memory
+            // (ops/kv_stream.h). Recall scoring, the host archive and the disk tier have no
+            // implementation here yet, so ask for them only through the flags that exist.
+            if (options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise) {
+                throw std::invalid_argument(
+                    "layerwise recall is not implemented for the separate Qwen3.8-Flash-Next "
+                    "executor; --kvmem windows its history on the device instead");
+            }
+            if (options.kvmem.selected_tokens != 0 &&
+                (options.tensor_parallel || options.devices.size() > 1)) {
+                throw std::invalid_argument("--kvmem requires a single device for qwen4_exp");
             }
             if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
                 throw std::invalid_argument("mixed/strict CUDA memory is not supported for qwen4_exp");

@@ -157,7 +157,8 @@ __global__ void __launch_bounds__(kResolveThreads)
     // 3. One slot per missing block: a clock sweep from the hand, a window of at most one slot
     //    per thread (a pool smaller than the CTA must not show a slot to two threads). A slot this
     //    call uses (stamped with this epoch) is never taken; a referenced one loses its bit as the
-    //    hand passes and is taken on the next pass.
+    //    hand passes and is taken on the next pass. A slot holding a pinned block (below
+    //    pin_blocks, the window's kept prefix) is never taken at all.
     const int need = s_misses, n = m.slots;
     const int window = n < kResolveThreads ? n : kResolveThreads;
     const bool sweeps = static_cast<int>(threadIdx.x) < window;
@@ -165,7 +166,9 @@ __global__ void __launch_bounds__(kResolveThreads)
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += window) {
         const int j      = static_cast<int>((static_cast<long long>(hand) + threadIdx.x) % n);
         const bool mine  = sweeps && m.slot_stamp[j] == epoch;
-        const bool taken = sweeps && !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        const bool taken = sweeps && !mine &&
+                           (m.slot_block[j] < 0 ||
+                            (m.slot_ref[j] == 0 && m.slot_block[j] >= m.pin_blocks));
         int total        = 0;
         const int rank   = block_scan(taken ? 1 : 0, warp_sums, total);
         const int want   = need - got;
@@ -367,8 +370,8 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
             "selected must be contiguous I32 [512, tokens]");
     const std::int32_t tokens = selected.ne[1];
     require(tokens <= kKvStreamMaxTokens, "a resolved call has at most 16 queries");
-    require(map.slots >= kv_stream_minimum_slots(tokens),
-            "the pool cannot hold the blocks of one call");
+    require(map.slots >= kv_stream_minimum_slots(tokens) + map.pin_blocks,
+            "the pool cannot hold the blocks of one call beside the pinned prefix");
     require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
                 counts.ne[0] == tokens,
             "counts must be contiguous I32 [tokens]");

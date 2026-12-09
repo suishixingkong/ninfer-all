@@ -156,6 +156,22 @@ std::uint64_t unit_key(const models::qwen3_5::VisionItem& item, std::size_t unit
 
 } // namespace
 
+namespace {
+// The prefix a windowed history keeps resident in its device pool: `--kvmem-sink-tokens`, or the
+// unified auto band the layerwise policy resolves (1% of the window in [1024, 2048]). It never
+// takes more than a quarter of the window -- the band the recall policy caps its sink at -- so a
+// pool always keeps room to resolve a call's own blocks, and it is whole 64-token pages.
+std::uint32_t kvmem_pin_positions(const KvmemOptions& kvmem) {
+    if (kvmem.selected_tokens == 0) { return 0; }
+    const std::uint32_t requested = kvmem.sink_tokens != 0
+                                       ? kvmem.sink_tokens
+                                       : std::clamp<std::uint32_t>(kvmem.selected_tokens / 100U,
+                                                                   1024U, 2048U);
+    const std::uint32_t cap = std::max<std::uint32_t>(kvmem.selected_tokens / 4U, 64U);
+    return std::min(requested, cap) / 64U * 64U;
+}
+} // namespace
+
 bool is_qwen4_exp_artifact(const std::filesystem::path& path) {
     if (path.extension() != ".ninfer") { return false; }
     std::error_code error;
@@ -458,10 +474,21 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Host and disk experts trade device KV for expert slots by default; device experts stream it
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
-    executor.kv_resident = options.kv_resident_positions.value_or(
-        options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
+    // KVMem on this executor is a windowed history: `--kvmem-budget` B positions stay on the
+    // device and the rest of `--max-context` streams from pinned host memory (ops/kv_stream.h),
+    // with the history's kept prefix pinned in the pool. Recall scoring, the host archive and the
+    // disk tier are not implemented for this executor yet, so a window is all `--kvmem` asks for.
+    const std::uint32_t window = options.kvmem.selected_tokens;
+    executor.kv_resident = window != 0
+                               ? window
+                               : options.kv_resident_positions.value_or(
+                                     options.expert_residency == ExpertResidency::Device
+                                         ? 0
+                                         : kDefaultKvResidentPositions);
     executor.kv_resident_when_short =
-        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
+        window == 0 && !options.kv_resident_positions &&
+        options.expert_residency == ExpertResidency::Device;
+    executor.kv_pin_positions = window != 0 ? kvmem_pin_positions(options.kvmem) : 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
@@ -638,6 +665,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                            "of its blocks on the device",
                            family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
                            double(memory.kv_bytes) / 1048576.0);
+        if (options.kvmem.selected_tokens != 0) {
+            const auto& kv = instance->executor->options();
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "%s: KVMem window of %u positions on the device (%u of them "
+                               "pinned), the history of %u positions recalled from host memory",
+                               family.c_str(), kv.kv_resident, kv.kv_pin_positions,
+                               options.max_context);
+        }
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =
