@@ -146,6 +146,10 @@ def run_cell(args, cell):
                 command += ["--kvmem-recall", str(args.recall)]
         if args.verify:
             command += ["--kvmem-verify-transfers"]
+        # The rank diagnostic: the engine locates the code's tokens in the prompt and reports
+        # where their blocks land in every scoring call's ranking.
+        if args.rank:
+            command += ["--kvmem-track-text", code]
         started = time.time()
         try:
             done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
@@ -169,8 +173,23 @@ def run_cell(args, cell):
             if found:
                 summary[name] = found.group(1) if not found.groups()[1:] else "".join(found.groups())
     keyring = {"checked": 0, "bad": 0, "mismatches": []}
+    ranks = []
     for line in output.splitlines():
-        if line.startswith("KVMEM_KEYRING_MISMATCH"):
+        if line.startswith("KVMEM_RANK"):
+            found = re.search(
+                r"KVMEM_RANK pass=(\d+) query=(\d+) block=(\d+) .*?"
+                r"(rank=(\d+) top=(\d+) threshold=([\d.]+) gap=([-\d.]+)|state=(\w+))",
+                line)
+            if found:
+                ranks.append({
+                    "pass": int(found.group(1)), "query": int(found.group(2)),
+                    "block": int(found.group(3)),
+                    "rank": int(found.group(5)) if found.group(5) else None,
+                    "top": int(found.group(6)) if found.group(6) else None,
+                    "gap": float(found.group(8)) if found.group(8) else None,
+                    "state": found.group(9) or "scored",
+                })
+        if line.startswith("KVMEM_KEYRING_MISMATCH") or line.startswith("KVMEM_KV_MISMATCH"):
             keyring["mismatches"].append(line.strip())
         found = re.match(
             r"KVMEM_ARCHIVE .*keyring_copy=(\d+) keyring_use=(\d+) keyring_sweep=(\d+) "
@@ -183,8 +202,9 @@ def run_cell(args, cell):
             keyring["bad"] += int(found.group(5))
     answer = "\n".join(line for line in output.splitlines() if not LOG_LINE.match(line)).strip()
     # A diagnostic line can end up glued into a generated line; it is not part of the answer.
-    answer = re.sub(r"KVMEM_\w+ \w+ [^\s]+ [^\s]+ [^\s]+", "", answer)
-    plain = output.replace(",", " ").replace(".", " ")
+    answer = re.sub(r"KVMEM_[A-Z]+[^\n]*", "", answer)
+    # The answer only: diagnostics carry the code too (the locator prints it) and must not count.
+    plain = answer.replace(",", " ").replace(".", " ")
     recalled = code in plain
     behind = int(round((1.0 - depth) * int(summary.get("prompt tokens", 0) or 0)))
     return {"tokens": tokens, "window": window, "depth": depth, "started": True,
@@ -192,7 +212,7 @@ def run_cell(args, cell):
             "prompt_tokens": int(summary.get("prompt tokens", 0) or 0),
             "max_context": int(summary.get("max context", 0) or 0),
             "prefill": summary.get("prefill", ""), "lines": lines, "wall_s": round(wall, 1),
-            "keyring": keyring,
+            "keyring": keyring, "ranks": ranks,
             "answer": " ".join(answer.split())[:400]}
 
 
@@ -219,6 +239,8 @@ def main():
                         help="--kvmem-recall positions (0: off); needs an archive")
     parser.add_argument("--verify", action="store_true",
                         help="pass --kvmem-verify-transfers and report key-ring read-backs")
+    parser.add_argument("--rank", action="store_true",
+                        help="report the needle code's blocks' score ranks every step")
     parser.add_argument("--max-new", type=int, default=160, help="generated tokens a cell")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=5400, help="per-cell seconds")
@@ -252,6 +274,33 @@ def main():
                  result["answer"][:96]), flush=True)
         if result["rc"] != 0:
             print("    rc=%d: %s" % (result["rc"], result["answer"].splitlines()[-1:]), flush=True)
+        if result.get("ranks"):
+            ranks = result["ranks"]
+            for p in (1, 2):
+                scored = [r for r in ranks if r["pass"] == p and r["rank"] is not None]
+                if not scored:
+                    states = {r["state"] for r in ranks if r["pass"] == p}
+                    if states:
+                        print("    rank pass %d: never scored (%s)" % (p, "/".join(sorted(states))),
+                              flush=True)
+                    continue
+                best = min(scored, key=lambda r: r["rank"])
+                top = sum(1 for r in scored if r["rank"] <= (r["top"] or 512))
+                print("    rank pass %d: %d/%d block-calls in top-%d; best rank %d (gap %+.3f) "
+                      "block %d query %d"
+                      % (p, top, len(scored), best["top"] or 512, best["rank"], best["gap"],
+                         best["block"], best["query"]), flush=True)
+                for r in scored[-3:]:
+                    print("      query %d block %d rank %d gap %+.3f"
+                          % (r["query"], r["block"], r["rank"], r["gap"]), flush=True)
+            kept = [r for r in ranks if r["pass"] == 3]
+            if kept:
+                yes = sum(1 for r in kept if r["state"] == "kept")
+                last = [r for r in kept if r["query"] == max(x["query"] for x in kept)]
+                print("    kept after row-to-block: %d/%d block-calls; last query: %s"
+                      % (yes, len(kept),
+                         ", ".join("b%d=%s" % (r["block"], r["state"]) for r in last)),
+                      flush=True)
         if result.get("keyring"):
             keyring = result["keyring"]
             if keyring["checked"] or keyring["mismatches"]:

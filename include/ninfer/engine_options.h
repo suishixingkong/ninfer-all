@@ -634,6 +634,13 @@ struct KvmemOptions {
     // nothing and a selection stays inside the window. Whole 64-token pages, and the QSA layers'
     // KV of those positions beside the ring's. Needs archive_tokens.
     std::uint32_t recall_tokens = 0;
+    // The absolute indexer blocks a rank diagnostic tracks (--kvmem-track-block A[-B]): every
+    // scoring call reports where each landed among the selection's rows. A block is four tokens.
+    // `track_last < track_first` is off (the default).
+    std::uint32_t track_block_first = 1, track_block_last = 0;
+    // The text a rank diagnostic tracks (--kvmem-track-text): its tokens are found in the prompt
+    // and point the report at the blocks that hold them, which overrides the block range.
+    std::string track_text;
     // Whole-page rounding uses this backend's fixed 64-token page.
     // 0 selects unified symmetric auto for both sink and recent; positive values
     // round upward to whole 64-token pages. After normalization both hold the

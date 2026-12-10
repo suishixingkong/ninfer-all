@@ -484,10 +484,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // window that does not fit streams (--kv-resident, or the automatic shortfall below).
     executor.kv_window_positions      = window;
     executor.kv_window_sink_positions = window != 0 ? kvmem_pin_positions(options.kvmem) : 0;
-    // The host archive beside the window: the pages the window drops, kept in host memory. Nothing
-    // selects from them yet, so an archiving run must answer exactly as the same run without one.
-    // Handed on even without a window, so that the executor refuses it with its own reason rather
-    // than quietly archiving nothing.
+    // The host archive beside the window: the pages the window drops, kept in host memory, which
+    // the recall pool (recall_tokens) brings back. An archiving run without a recall answers
+    // exactly as the same run without one. Handed on even without a window, so that the executor
+    // refuses it with its own reason rather than quietly archiving nothing.
     executor.kv_archive_positions = options.kvmem.archive_tokens;
     executor.kv_recall_positions  = options.kvmem.recall_tokens;
     // A page leaves the ring when a call enters it, and the copy that saves it is scheduled by the
@@ -498,6 +498,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.kv_pin_positions = window != 0 ? kvmem_pin_positions(options.kvmem) : 0;
     executor.kv_verify_transfers = options.kvmem.verify_transfers;
+    executor.kv_track_block_first = options.kvmem.track_block_first;
+    executor.kv_track_block_last  = options.kvmem.track_block_last;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
@@ -962,6 +964,11 @@ struct Qwen4ExpCore::Impl {
     const std::uint32_t domain;
     const bool structured_output;
     const bool reuse_prefixes;
+    // The rank diagnostic's locator (--kvmem-track-text): its tokens are found in a request's
+    // prompt and point the executor's report at the blocks that hold them. Resolved once, at the
+    // first request that carries them.
+    const std::string track_text;
+    bool track_located = false;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
@@ -1060,7 +1067,8 @@ struct Qwen4ExpCore::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
-          reuse_prefixes(options.context_cache.enabled), drafts(i.executor->draft_tokens()),
+          reuse_prefixes(options.context_cache.enabled),
+          track_text(options.kvmem.track_text), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
@@ -1800,6 +1808,34 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
+    // The rank diagnostic's locator: the tracked text's tokens in the prompt name the blocks the
+    // report follows. The tokenizer can pick up the boundary's leading space, so both spellings
+    // are tried, each trimmed at the ends until one lands.
+    void locate_track_blocks(const std::vector<TokenId>& prompt) {
+        for (const std::string& spelling : {track_text, " " + track_text}) {
+            const std::vector<TokenId> ids = instance.frontend.tokenize_text(spelling, false);
+            for (int head = 0; head <= 2; ++head) {
+                for (int tail = 0; tail <= 1; ++tail) {
+                    const std::size_t from = std::size_t(head);
+                    const std::size_t to   = ids.size() - std::size_t(tail);
+                    if (from >= to || to > ids.size()) { continue; }
+                    const auto at = std::search(prompt.begin(), prompt.end(),
+                                                ids.begin() + std::ptrdiff_t(from),
+                                                ids.begin() + std::ptrdiff_t(to));
+                    if (at == prompt.end()) { continue; }
+                    const auto pos = static_cast<std::uint32_t>(at - prompt.begin());
+                    const auto len = static_cast<std::uint32_t>(to - from);
+                    instance.executor->set_track_tokens(pos, pos + len - 1);
+                    std::fprintf(stderr, "KVMEM_TRACK text \"%s\" tokens=%u..%u\n",
+                                 track_text.c_str(), pos, pos + len - 1);
+                    return;
+                }
+            }
+        }
+        std::fprintf(stderr, "KVMEM_TRACK text \"%s\" not found in the prompt's tokens\n",
+                     track_text.c_str());
+    }
+
     void begin(const std::shared_ptr<Request>& request, std::uint32_t s) {
         Request& r          = *request;
         Slot& slot          = slots[s];
@@ -1810,6 +1846,12 @@ struct Qwen4ExpCore::Impl {
         if (prompt_n > max_context) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
+        }
+        // The rank diagnostic's locator: the tracked text's tokens name the blocks the report
+        // follows (once; --kvmem-track-block passes its own range).
+        if (!track_text.empty() && !track_located) {
+            track_located = true;
+            locate_track_blocks(r.prompt_tokens);
         }
         r.admitted = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from the

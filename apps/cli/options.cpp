@@ -234,6 +234,11 @@ std::string usage_text(const char* argv0) {
            "  --kvmem-recall N              device positions an archived page comes back to\n"
            "                                (default 0, off); whole 64-token pages, needs an\n"
            "                                archive\n"
+           "  --kvmem-track-block A[-B]     rank diagnostic: the absolute indexer blocks (four\n"
+           "                                tokens each) whose scores' ranks every scoring call\n"
+           "                                reports (default off)\n"
+           "  --kvmem-track-text TEXT       rank diagnostic: track the blocks that hold TEXT's\n"
+           "                                tokens in the prompt (overrides --kvmem-track-block)\n"
            "  --max-context N               context ceiling in tokens (default 2048)\n"
            "  --prefill-chunk N             prefill tokens; align128, layerwise align64\n"
            "                                (default 1024; 4096 for native MoE experts\n"
@@ -572,6 +577,26 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         if (arg == "--kvmem-recall") {
             options.kvmem.recall_tokens =
                 kvmem::CliOptions::integer(std::string(arg), value(arg), 0);
+            continue;
+        }
+        if (arg == "--kvmem-track-block") {
+            const std::string range = value(arg);
+            const auto dash         = range.find('-');
+            options.kvmem.track_block_first =
+                kvmem::CliOptions::integer(std::string(arg),
+                                           (dash == std::string::npos ? range
+                                                                      : range.substr(0, dash))
+                                               .c_str(),
+                                           0);
+            options.kvmem.track_block_last =
+                dash == std::string::npos
+                    ? options.kvmem.track_block_first
+                    : kvmem::CliOptions::integer(std::string(arg), range.substr(dash + 1).c_str(),
+                                                 0);
+            continue;
+        }
+        if (arg == "--kvmem-track-text") {
+            options.kvmem.track_text = value(arg);
             continue;
         }
 

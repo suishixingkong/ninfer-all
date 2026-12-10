@@ -799,6 +799,7 @@ struct LayerState {
     std::vector<std::int32_t> keyring_ref_page;
     std::uint64_t keyring_copy_checked = 0, keyring_use_checked = 0, keyring_sweep_checked = 0,
                   keyring_bad = 0;
+    std::uint64_t kv_copy_checked = 0, kv_use_checked = 0, kv_bad = 0;
 };
 
 struct SequenceState {
@@ -917,6 +918,9 @@ struct RankState {
     // the pages it brings back (the same base for every sequence, and a recall's own entries on
     // top). Per sequence because the pool a recalled page takes is inside that sequence's KV.
     std::vector<DeviceBuffer> block_tables;
+    // The scoring keys of the last call's selection, for the rank diagnostic
+    // (ExecutorOptions::kv_track_block): U32 [domain, tokens], query-major. Empty without one.
+    DeviceBuffer rank_scores;
     std::unique_ptr<PinnedHostBuffer> staging;
     cudaEvent_t staged = nullptr;
     cudaEvent_t done   = nullptr;
@@ -3330,6 +3334,122 @@ struct Executor::Impl {
     // where the sequence's position stands, and any slot taken over while it still held a page the
     // archive should have kept (a host ring shorter than the history, which loses pages a recall
     // would want). One line per sequence, zero pages and all when nothing was archived.
+    // Under kv_track_block: whether the tracked blocks survived the row-to-block step -- a row a
+    // recall did not bring back is dropped there and the query attends to fewer blocks. This is
+    // the last place a named block can be lost before the attention reads it.
+    void report_kept(RankState& rank, std::uint32_t first, std::int32_t tokens) {
+        const auto bpp =
+            static_cast<std::int32_t>(kPagedKVPageSize / config.indexer_compress_ratio);
+        const auto k = static_cast<std::int32_t>(config.indexer_block_budget());
+        const auto query = static_cast<std::int32_t>(first) + tokens - 1;
+        std::vector<std::int32_t> blocks(static_cast<std::size_t>(k));
+        std::int32_t kept = 0;
+        CUDA_CHECK(cudaMemcpyAsync(blocks.data(), rank.selected + std::size_t(tokens - 1) *
+                                                                     std::size_t(k),
+                                   static_cast<std::size_t>(k) * 4, cudaMemcpyDeviceToHost,
+                                   rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(&kept, rank.counts + (tokens - 1), 4,
+                                   cudaMemcpyDeviceToHost, rank.stream));
+        CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        for (std::uint32_t b = options.kv_track_block_first;
+             b <= options.kv_track_block_last; ++b) {
+            const std::int32_t want = static_cast<std::int32_t>(b);
+            bool found             = false;
+            for (std::int32_t i = 0; i < kept && i < k; ++i) {
+                if (blocks[std::size_t(i)] == want) { found = true; break; }
+            }
+            std::fprintf(stderr, "KVMEM_RANK pass=3 query=%d block=%u state=%s count=%d\n",
+                         query, b, found ? "kept" : "dropped", kept);
+        }
+    }
+
+    // The score an orderable key stands for (qsa_indexer.cu's order_key): scores are non-negative,
+    // so a key at or above 0x80000000 is the float's bits with the marker bit cleared. The one
+    // sentinel below every real key (0x7fffffff) is a row a query may not read.
+    [[nodiscard]] static float key_score(std::uint32_t key) {
+        std::uint32_t bits = key >= 0x80000000u ? key & 0x7fffffffu : ~key;
+        float score;
+        std::memcpy(&score, &bits, 4);
+        return score;
+    }
+
+    // Under kv_track_block: where the tracked blocks landed in one call's selection. A block's
+    // rank is how many rows its query placed above it (rank <= the budget means selected), and
+    // `gap` the score distance to the selection's floor -- positive: below the top. Reports every
+    // query of a decode step and the newest query of a wider call, for each pass that scores it.
+    void report_ranks(RankState& rank, std::int32_t pass, std::uint32_t first, std::int32_t tokens,
+                      std::int32_t domain_rows, std::int32_t boundary, std::int32_t used) {
+        const auto bpp =
+            static_cast<std::int32_t>(kPagedKVPageSize / config.indexer_compress_ratio);
+        const auto k      = static_cast<std::int32_t>(config.indexer_block_budget());
+        const auto query  = static_cast<std::int32_t>(first) + tokens - 1;
+        std::vector<std::uint32_t> keys(static_cast<std::size_t>(domain_rows));
+        CUDA_CHECK(cudaMemcpyAsync(
+            keys.data(),
+            static_cast<const std::byte*>(rank.rank_scores.p) +
+                std::uint64_t(tokens - 1) * std::uint64_t(domain_rows) * 4,
+            std::size_t(domain_rows) * 4, cudaMemcpyDeviceToHost, rank.stream));
+        CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        // The selection's floor: the k-th best key a query could read. A gated row sorts below
+        // every real score and never counts.
+        std::vector<std::uint32_t> best(keys);
+        std::sort(best.begin(), best.end(),
+                  [](std::uint32_t a, std::uint32_t b) { return a > b; });
+        std::int32_t readable = 0;
+        while (readable < domain_rows && best[std::size_t(readable)] >= 0x80000000u) { ++readable; }
+        const float threshold =
+            readable > 0 ? key_score(best[std::size_t(readable < k ? readable : k) - 1]) : 0.0f;
+        for (std::uint32_t b = options.kv_track_block_first;
+             b <= options.kv_track_block_last; ++b) {
+            const std::int32_t page = static_cast<std::int32_t>(b / std::uint32_t(bpp));
+            const std::int32_t blk  = static_cast<std::int32_t>(b % std::uint32_t(bpp));
+            std::int32_t row  = -1;
+            const char* where = "";
+            if (kv_window.enabled() && (page < kv_window.sink_pages ||
+                                        page >= kv_window.first_recent_page(used))) {
+                where = "ring";
+                row   = kv_window.block(static_cast<std::int32_t>(b), bpp);
+                if (pass == 1) {
+                    std::fprintf(stderr,
+                                 "KVMEM_RANK pass=1 query=%d block=%u row=%d state=window\n",
+                                 query, b, row);
+                    continue;
+                }
+            } else if (kv_archive.enabled() && kv_archive.holds(page, boundary)) {
+                where = "archive";
+                row   = kv_archive.slot(page) * bpp + blk;
+                if (pass == 2) { row += static_cast<std::int32_t>(pooled_slots); }
+            } else {
+                std::fprintf(stderr, "KVMEM_RANK pass=%d query=%d block=%u state=unreachable\n",
+                             pass, query, b);
+                continue;
+            }
+            if (row >= domain_rows) {
+                std::fprintf(stderr,
+                             "KVMEM_RANK pass=%d query=%d block=%u row=%d state=not-in-domain\n",
+                             pass, query, b, row);
+                continue;
+            }
+            const std::uint32_t key = keys[std::size_t(row)];
+            if (key < 0x80000000u) {
+                std::fprintf(stderr,
+                             "KVMEM_RANK pass=%d query=%d block=%u row=%d where=%s state=gated\n",
+                             pass, query, b, row, where);
+                continue;
+            }
+            std::int32_t outranked = 0;
+            for (const std::uint32_t other : keys) {
+                if (other > key) { ++outranked; }
+            }
+            const float score = key_score(key);
+            std::fprintf(stderr,
+                         "KVMEM_RANK pass=%d query=%d block=%u row=%d where=%s score=%.4f "
+                         "rank=%d top=%d threshold=%.4f gap=%.4f\n",
+                         pass, query, b, row, where, score, outranked + 1, k, threshold,
+                         threshold - score);
+        }
+    }
+
     // Under kv_verify_transfers: every slot of a layer's key ring is read back and compared
     // against the reference its eviction kept -- including the pages a selection never named.
     // Runs from the diagnostic report, when the streams are idle.
@@ -3361,7 +3481,7 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < sequences.size(); ++i) {
             std::uint64_t held = 0, copied = 0, kv_bytes = 0, key_bytes = 0, lost = 0;
             std::uint64_t checked = 0, bad = 0, copy_checked = 0, use_checked = 0,
-                          sweep_checked = 0;
+                          sweep_checked = 0, kv_copy_checked = 0, kv_use_checked = 0;
             std::int32_t written = 0;
             std::size_t states   = 0;
             // Every attention state that archives: the sparse-attention layers, their
@@ -3387,7 +3507,9 @@ struct Executor::Impl {
                 sweep_checked += state.keyring_sweep_checked;
                 checked += state.keyring_copy_checked + state.keyring_use_checked +
                            state.keyring_sweep_checked;
-                bad += state.keyring_bad;
+                bad += state.keyring_bad + state.kv_bad;
+                kv_copy_checked += state.kv_copy_checked;
+                kv_use_checked += state.kv_use_checked;
             };
             for (LayerState& state : sequences[i].layers) { tally(state); }
             for (auto& rank : sequences[i].rank_layers) {
@@ -3399,7 +3521,7 @@ struct Executor::Impl {
                          "capacity_pages=%u held_slots=%llu layers=%zu write_pages=%d "
                          "pages_copied=%llu kv_bytes=%llu key_bytes=%llu lost_pages=%llu "
                          "keyring_copy=%llu keyring_use=%llu keyring_sweep=%llu "
-                         "keyring_checked=%llu keyring_bad=%llu\n",
+                         "keyring_checked=%llu keyring_bad=%llu kv_copy=%llu kv_use=%llu\n",
                          i, options.kv_window_positions, options.kv_archive_positions,
                          unsigned(kv_archive.capacity_pages),
                          static_cast<unsigned long long>(held), states, written,
@@ -3411,7 +3533,9 @@ struct Executor::Impl {
                          static_cast<unsigned long long>(use_checked),
                          static_cast<unsigned long long>(sweep_checked),
                          static_cast<unsigned long long>(checked),
-                         static_cast<unsigned long long>(bad));
+                         static_cast<unsigned long long>(bad),
+                         static_cast<unsigned long long>(kv_copy_checked),
+                         static_cast<unsigned long long>(kv_use_checked));
         }
     }
 
@@ -3532,6 +3656,68 @@ struct Executor::Impl {
         }
         if (options.kv_verify_transfers && !state.keyring_ref.empty()) {
             verify_keyring_copies(state, rank, gone, key_page);
+        }
+        if (options.kv_verify_transfers) {
+            verify_kv_copies(state, rank, base, gone);
+        }
+    }
+
+    // Under kv_verify_transfers: a call's evicted KV pages are read back at both ends and
+    // compared -- the ring page the copy read and the archive slot it wrote. A mismatch is a copy
+    // that moved something other than the page's KV, which a recall would then bring back wrong.
+    template <class Data>
+    void verify_kv_copies(LayerState& state, RankState& rank, const Data& base,
+                          const KvPageRange& gone) {
+        struct Span {
+            const std::byte *from, *to;
+            std::uint64_t bytes;
+        };
+        std::vector<Span> spans;
+        for (std::int32_t page = gone.first; page <= gone.last; ++page) {
+            const auto slot = kv_archive.slot(page);
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                const KvPlane& plane = state.kv[i];
+                if (plane.p == nullptr || state.archive[i] == nullptr) { continue; }
+                const std::uint64_t per_page = plane.per_page;
+                spans.push_back(
+                    {static_cast<const std::byte*>(base(i)) +
+                         std::uint64_t(kv_window.page(page)) * per_page,
+                     static_cast<const std::byte*>(state.archive[i]->data()) +
+                         std::uint64_t(slot) * per_page,
+                     per_page});
+            }
+        }
+        if (spans.empty()) { return; }
+        std::vector<std::byte> from, to;
+        for (const Span& span : spans) {
+            from.resize(from.size() + span.bytes);
+            to.resize(to.size() + span.bytes);
+        }
+        std::size_t at = 0;
+        for (const Span& span : spans) {
+            CUDA_CHECK(cudaMemcpyAsync(from.data() + at, span.from, span.bytes,
+                                       cudaMemcpyDeviceToHost, rank.stream));
+            CUDA_CHECK(cudaMemcpyAsync(to.data() + at, span.to, span.bytes,
+                                       cudaMemcpyDeviceToHost, rank.stream));
+            at += span.bytes;
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        at = 0;
+        for (std::int32_t page = gone.first, n = 0; page <= gone.last; ++page) {
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                const KvPlane& plane = state.kv[i];
+                if (plane.p == nullptr || state.archive[i] == nullptr) { continue; }
+                const std::uint64_t per_page = plane.per_page;
+                if (std::memcmp(from.data() + at, to.data() + at, per_page) != 0) {
+                    std::fprintf(stderr,
+                                 "KVMEM_KV_MISMATCH copy page=%d slot=%d plane=%zu\n", page,
+                                 kv_archive.slot(page), i);
+                    ++state.kv_bad;
+                }
+                at += per_page;
+                ++state.kv_copy_checked;
+                ++n;
+            }
         }
     }
 
@@ -3725,6 +3911,67 @@ struct Executor::Impl {
                       [&](std::size_t r, const LayerPlan&, LayerState& s) { copy_state(s, r); });
         }
         if (mtp) { copy_state(sequence.mtp, model.head_rank()); }
+        if (options.kv_verify_transfers) { verify_kv_use(sequence, page, slot); }
+    }
+
+    // Under kv_verify_transfers: a recalled page's KV is read back at both ends and compared --
+    // the archive slot the copy read and the pool page it wrote. A mismatch is a recall that gave
+    // the attention something other than the page's KV.
+    void verify_kv_use(SequenceState& sequence, std::int32_t page, std::int32_t slot) {
+        const auto entry = static_cast<std::uint64_t>(pages) + std::uint64_t(slot);
+        struct Span {
+            std::vector<std::byte> from, to;
+        };
+        std::vector<Span> spans;
+        const auto collect = [&](LayerState& state, std::size_t r) {
+            RankBinding bind(device, r);
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                const KvPlane& plane = state.kv[i];
+                if (plane.p == nullptr || state.archive[i] == nullptr) { continue; }
+                const std::uint64_t per_page = plane.per_page;
+                Span span;
+                span.from.resize(per_page);
+                span.to.resize(per_page);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    span.from.data(),
+                    static_cast<const std::byte*>(state.archive[i]->data()) +
+                        std::uint64_t(kv_archive.slot(page)) * per_page,
+                    per_page, cudaMemcpyDeviceToHost, ranks[r].stream));
+                CUDA_CHECK(cudaMemcpyAsync(
+                    span.to.data(),
+                    static_cast<const std::byte*>(state.kv[i].p) + entry * per_page, per_page,
+                    cudaMemcpyDeviceToHost, ranks[r].stream));
+                spans.push_back(std::move(span));
+            }
+        };
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i,
+                      [&](std::size_t r, const LayerPlan&, LayerState& s) { collect(s, r); });
+        }
+        if (mtp) { collect(sequence.mtp, model.head_rank()); }
+        for (auto& rank : ranks) {
+            RankBinding bind(device, rank.rank);
+            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        }
+        std::size_t n = 0;
+        const auto compare = [&](LayerState& state) {
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                const KvPlane& plane = state.kv[i];
+                if (plane.p == nullptr || state.archive[i] == nullptr) { continue; }
+                const Span& span = spans.at(n++);
+                ++state.kv_use_checked;
+                if (std::memcmp(span.from.data(), span.to.data(), span.from.size()) != 0) {
+                    std::fprintf(stderr, "KVMEM_KV_MISMATCH use page=%d slot=%d plane=%zu\n", page,
+                                 slot, i);
+                    ++state.kv_bad;
+                }
+            }
+        };
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i,
+                      [&](std::size_t, const LayerPlan&, LayerState& s) { compare(s); });
+        }
+        if (mtp) { compare(sequence.mtp); }
     }
 
     // Each rank's Gated DeltaNet layers keep their state in one pool with a slot per sequence,
@@ -5726,35 +5973,60 @@ struct Executor::Impl {
         Tensor selected(rank.selected, DType::I32,
                         {static_cast<std::int32_t>(config.indexer_block_budget()), n});
         Tensor counts(rank.counts, DType::I32, {n});
+        // The rank diagnostic's read of the scoring keys: the widest domain the two passes score.
+        const bool track = options.kv_track_block_last >= options.kv_track_block_first;
+        const std::uint64_t score_bytes =
+            std::uint64_t(pooled_slots + archive_slots) * std::uint64_t(n) * 4;
+        if (track && rank.rank_scores.bytes < score_bytes) {
+            rank.rank_scores = DeviceBuffer(score_bytes);
+        }
+        const std::int32_t used =
+            (static_cast<std::int32_t>(in.first) + n + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        const std::int32_t boundary = kv_window.first_recent_page(used);
         {
             auto scope = ws.scope();
             // Two passes. The first scores only the archive's rows, so the pages worth recalling
             // are named among themselves rather than crowded out by the window's nearer rows; the
             // second scores the window's rows and the ones a recall brought back, which is what
-            // the attention can read.
-            const Tensor archived(
-                static_cast<std::byte*>(state.pooled.p) +
-                    std::uint64_t(pooled_slots) * std::uint64_t(config.indexer_head_dim) * 4,
-                DType::FP32, {di, static_cast<std::int32_t>(archive_slots)});
-            ops::qsa_indexer_select_rows(index, first, iw, config.rms_norm_eps, yarn, archived,
-                                         ws, selected, counts, s, select_key_bytes, kv_window,
-                                         kv_archive, nullptr, 0);
+            // the attention can read. Without a recall pool there is nothing to name, and the
+            // first pass would score an empty domain.
+            if (pool_pages != 0) {
+                const Tensor archived(
+                    static_cast<std::byte*>(state.pooled.p) +
+                        std::uint64_t(pooled_slots) * std::uint64_t(config.indexer_head_dim) * 4,
+                    DType::FP32, {di, static_cast<std::int32_t>(archive_slots)});
+                ops::qsa_indexer_select_rows(
+                    index, first, iw, config.rms_norm_eps, yarn, archived, ws, selected, counts, s,
+                    select_key_bytes, kv_window, kv_archive, nullptr, 0,
+                    track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
+                    /*best_first=*/true);
+            }
         }
-        recall_named(state, *part.sequence, rank, selected, counts, n,
-                     kv_window.first_recent_page((static_cast<std::int32_t>(in.first) + n +
-                                                  kPagedKVPageSize - 1) /
-                                                 kPagedKVPageSize),
-                     0);
+        if (pool_pages != 0) {
+            recall_named(state, *part.sequence, rank, selected, counts, n, boundary, 0);
+        }
+        if (track && pool_pages != 0) {
+            report_ranks(rank, 1, in.first, n, static_cast<std::int32_t>(archive_slots), boundary,
+                         used);
+        }
         {
             auto scope = ws.scope();
-            ops::qsa_indexer_select_rows(index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
-                                         selected, counts, s, select_key_bytes, kv_window,
-                                         kv_archive, static_cast<const std::int32_t*>(block_table),
-                                         std::int32_t(pooled_slots));
+            ops::qsa_indexer_select_rows(
+                index, first, iw, config.rms_norm_eps, yarn, pooled, ws, selected, counts, s,
+                select_key_bytes, kv_window, kv_archive,
+                static_cast<const std::int32_t*>(block_table), std::int32_t(pooled_slots),
+                track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
+                /*best_first=*/pool_pages != 0);
+        }
+        if (track) {
+            report_ranks(rank, 2, in.first, n, static_cast<std::int32_t>(domain), boundary, used);
         }
         ops::qsa_indexer_blocks(first, kv_window, kv_archive,
                                 static_cast<const std::int32_t*>(block_table), selected, counts,
                                 s);
+        if (track) {
+            report_kept(rank, in.first, n);
+        }
         if (pooled_read) {
             ops::kv_stream_resolve(state.map, first, selected, counts, cache, read, s);
         }
@@ -10087,6 +10359,16 @@ std::string Executor::tensor_parallel_routes() const {
 
 void Executor::reset(std::uint32_t sequence) { impl_->reset(sequence); }
 void Executor::set_loop_cd(std::uint32_t sequence, bool on) { impl_->set_loop_cd(sequence, on); }
+
+void Executor::set_track_tokens(std::uint32_t first_token, std::uint32_t last_token) {
+    const auto tokens_per_block = impl_->config.indexer_compress_ratio;
+    const std::uint32_t first = first_token / tokens_per_block;
+    const std::uint32_t last  = last_token / tokens_per_block;
+    // One block of margin either side: a boundary can split what the locator named, and the
+    // blocks beside it are the cheapest context for reading the report.
+    impl_->options.kv_track_block_first = first > 0 ? first - 1 : 0;
+    impl_->options.kv_track_block_last  = last + 1;
+}
 bool Executor::loop_cd_off(std::uint32_t sequence) const {
     return impl_->sequences.at(sequence).loop_cd_off;
 }

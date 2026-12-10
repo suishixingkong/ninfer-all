@@ -73,7 +73,7 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                                                              std::int32_t capacity,
                                                              std::size_t key_bytes = 0);
 
-// Writes each query's selected blocks in increasing order into `selected` I32 [512, tokens] and
+// Writes each query's selected blocks into `selected` I32 [512, tokens] and
 // their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens. Each
 // query's block scores take four bytes a block of the workspace; a call whose scores would take
 // more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256)
@@ -95,13 +95,18 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
 // back: a caller runs it once without (to name what to recall) and once with (to pick the blocks
 // among the window's rows and those). `ring_rows` is how many of the pool's rows are the window's
 // (the rest are the archived pages' spans): 0 scores only the archive, and -1 takes the window's
-// own count.
+// own count. `score_rows` (U32 [capacity, tokens], query-major) receives the scores' orderable
+// keys after the call -- monotonic in the score, kUnreadable (0x7fffffff) below every real one --
+// for a caller that reads a row's rank out of them (the rank diagnostic). The rows are in
+// increasing row order, or best first (`best_first`) -- a recall that fills its pool in the order
+// the rows come must not let rows a query ranked lower take the slots.
 void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_position,
                              const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                              const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
                              Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
                              KvWindow window = {}, KvArchive archive = {},
-                             const std::int32_t* block_table = nullptr, std::int32_t ring_rows = -1);
+                             const std::int32_t* block_table = nullptr, std::int32_t ring_rows = -1,
+                             unsigned* score_rows = nullptr, bool best_first = false);
 void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive archive,
                         const std::int32_t* block_table, Tensor& selected, Tensor& counts,
                         cudaStream_t stream);

@@ -618,6 +618,47 @@ __device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, in
     if (tid == 0) *count = taken;
 }
 
+// The selection's rows, best first: a recall fills its pool in the order the rows come, and the
+// rows a query ranked highest must not lose their slots to rows it ranked lower. Ties keep the
+// lower row. The row-to-block step re-sorts the blocks it names for the attention, so this order
+// serves the recall alone.
+__global__ void __launch_bounds__(kTopBlocks)
+    qsa_order_selected_kernel(const unsigned* __restrict__ keys_workspace, int capacity,
+                              int* __restrict__ selected, const int* __restrict__ counts) {
+    __shared__ int rows[kTopBlocks];
+    __shared__ unsigned scores[kTopBlocks];
+    const int t        = blockIdx.x;
+    int* out           = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    const int n        = counts[t];
+    const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
+    const int tid      = threadIdx.x;
+    rows[tid]          = tid < n ? out[tid] : 0x7fffffff;
+    scores[tid]        = tid < n ? keys[out[tid]] : 0u;
+    __syncthreads();
+    for (int k = 2; k <= kTopBlocks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int partner = tid ^ j;
+            if (partner > tid) {
+                const bool up = (tid & k) == 0;
+                const bool a_first =
+                    scores[tid] != scores[partner]
+                        ? scores[tid] > scores[partner]
+                        : rows[tid] < rows[partner];
+                if (a_first != up) {
+                    const int row = rows[tid];
+                    rows[tid]     = rows[partner];
+                    rows[partner] = row;
+                    const unsigned score = scores[tid];
+                    scores[tid]          = scores[partner];
+                    scores[partner]      = score;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < n) { out[tid] = rows[tid]; }
+}
+
 __global__ void __launch_bounds__(kThreads)
     qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
                       int capacity, int* __restrict__ selected, int* __restrict__ counts) {
@@ -918,7 +959,8 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                              const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
                              Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
                              KvWindow window, KvArchive archive,
-                             const std::int32_t* block_table, std::int32_t ring_rows) {
+                             const std::int32_t* block_table, std::int32_t ring_rows,
+                             unsigned* score_rows, bool best_first) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -956,7 +998,12 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
             Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
             qsa_indexer_select_rows(span_projection, position, weights, eps, yarn, pooled,
                                     workspace, span_selected, span_counts, stream, key_bytes,
-                                    window, archive, block_table, ring_rows);
+                                    window, archive, block_table, ring_rows,
+                                    score_rows != nullptr
+                                        ? score_rows + std::size_t(begin) *
+                                                          std::size_t(capacity)
+                                        : nullptr,
+                                    best_first);
         }
         return;
     }
@@ -1020,6 +1067,17 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
             static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     }
     CUDA_CHECK(cudaGetLastError());
+    if (best_first) {
+        qsa_order_selected_kernel<<<tokens, kTopBlocks, 0, stream>>>(
+            static_cast<const unsigned*>(keys.data), capacity,
+            static_cast<int*>(selected.data), static_cast<const int*>(counts.data));
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (score_rows != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(score_rows, keys.data,
+                                   std::size_t(capacity) * std::size_t(tokens) * sizeof(unsigned),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 // The rows a selection picked, named as blocks in increasing order (qsa_indexer_select_rows'

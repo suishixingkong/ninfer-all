@@ -112,11 +112,10 @@ struct ExecutorOptions {
     // Positions of a sequence's history the host keeps after the window drops them: 0 keeps
     // nothing. A window is storage, not a cache, so a page leaves it for good unless the host
     // archives it first (core/kv_window.h, KvArchive); this many positions of host memory hold the
-    // pages that left, whole 64-token pages, and nothing selects them yet -- P4a writes the
-    // archive, and a recall that reads it is the next step. Needs kv_window_positions, and at least
-    // the window's own ring, so a page the window still reads is never overwritten in the archive.
-    // Costs 22.0 KiB a position of the QSA layers' KV (docs/maintainer/qwen4-kvmem.md §12.1), and
-    // it is per sequence.
+    // pages that left, whole 64-token pages, which a recall (kv_recall_positions) brings back.
+    // Needs kv_window_positions, and at least the window's own ring, so a page the window still
+    // reads is never overwritten in the archive. Costs 22.0 KiB a position of the QSA layers' KV
+    // (docs/maintainer/qwen4-kvmem.md §12.1), and it is per sequence.
     std::uint32_t kv_archive_positions = 0;
     // The device pages a call may bring back from the archive (P4b's recall pool), whole 64-token
     // pages: 0 recalls nothing and the selection stays inside the window. A recalled page takes a
@@ -124,6 +123,10 @@ struct ExecutorOptions {
     // attention reads it beside the window's own pages. Costs the QSA layers' KV on the device,
     // per sequence. Needs kv_archive_positions.
     std::uint32_t kv_recall_positions = 0;
+    // The absolute indexer blocks a rank diagnostic tracks (four tokens each): every scoring call
+    // reports where each landed among the selection's rows and how far from the top it was.
+    // `kv_track_block_last < kv_track_block_first` is off (the default).
+    std::uint32_t kv_track_block_first = 1, kv_track_block_last = 0;
     // Report each streamed layer's resolve counters (calls, lookups, copies, overflow of the pool)
     // when the executor is destroyed: a diagnostic run's arithmetic, off by default because every
     // readback waits for the device.
@@ -288,6 +291,10 @@ public:
     // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
     void set_loop_cd(std::uint32_t sequence, bool on);
     [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
+    // Points the rank diagnostic (--kvmem-track-block / --kvmem-track-text) at the indexer blocks
+    // that hold these prompt tokens: every scoring call reports where each landed in the
+    // selection's ranking. A caller locates the tokens and gives their span here.
+    void set_track_tokens(std::uint32_t first_token, std::uint32_t last_token);
     // Discards a pass interrupted inside a layer, draining its row reads and device work before
     // releasing provisional state. The caller must discard this sequence's reusable prefix.
     void abort(std::uint32_t sequence);
