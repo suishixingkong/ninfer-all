@@ -138,6 +138,12 @@ def run_cell(args, cell):
             command += ["--kvmem-budget", str(window)]
             if args.sink:
                 command += ["--kvmem-sink-tokens", str(args.sink)]
+            # P4b: the pages the window drops go to a host archive, and a recall brings the
+            # ones the selection named back to a device pool beside the window's own.
+            if args.archive:
+                command += ["--kvmem-archive", str(args.archive)]
+            if args.recall:
+                command += ["--kvmem-recall", str(args.recall)]
         started = time.time()
         try:
             done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
@@ -189,6 +195,10 @@ def main():
     parser.add_argument("--windows", default="0,16384,32768",
                         help="comma-separated --kvmem-budget values; 0 runs without KVMem")
     parser.add_argument("--sink", type=int, default=0, help="--kvmem-sink-tokens (0: the default)")
+    parser.add_argument("--archive", type=int, default=0,
+                        help="--kvmem-archive positions (0: off); needs a window")
+    parser.add_argument("--recall", type=int, default=0,
+                        help="--kvmem-recall positions (0: off); needs an archive")
     parser.add_argument("--max-new", type=int, default=160, help="generated tokens a cell")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=5400, help="per-cell seconds")

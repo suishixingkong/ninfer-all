@@ -819,6 +819,11 @@ struct SequenceState {
     // their index plus rope_delta.
     std::vector<std::int32_t> media_columns, media_rope;
     std::int32_t rope_delta = 0;
+    // The archived pages the recall pool holds for this call: `recall[slot]` is the page in the
+    // pool slot the block table names past the ring's pages. A call's slots accumulate over its
+    // layers (each names the pages its own selection picked) and are released before the next
+    // call's, since the table entries are per sequence and shared by its layers.
+    std::vector<std::int32_t> recall;
 };
 
 // The CUDA Graphs of one pass shape of a single sequence, which every sequence shares: a graph per
@@ -1272,6 +1277,8 @@ struct Executor::Impl {
     // the next call must place every block it reads. Host side, because the map's counters are
     // exactly what a reset clears. Read by --kvmem-verify-transfers with the map's counters.
     std::uint64_t stream_forgets = 0;
+    // The host readback of a call's selected rows, which the recall's page list is drawn from.
+    std::vector<std::int32_t> recall_rows;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
     // scores every query of a call at once.
     std::size_t select_key_bytes = 0;
@@ -3470,6 +3477,100 @@ struct Executor::Impl {
         }
     }
 
+    // The recall pool, which a call's selections fill: the archived pages the attention may read
+    // beside the window's own, in pool slots the block table names past the ring's pages. The
+    // pages a layer's selection names are brought back for every attention state at once, because
+    // the table is shared by them and a slot must hold the same page in each.
+    void release_recall(SequenceState& sequence) {
+        if (!kv_archive.enabled() || pool_pages == 0) { return; }
+        if (!sequence.recall.empty()) {
+            for (auto& rank : ranks) {
+                RankBinding bind(device, rank.rank);
+                std::int32_t* table =
+                    static_cast<std::int32_t*>(rank.block_tables[sequence.slot].p);
+                for (const std::int32_t page : sequence.recall) {
+                    // A synchronous write of one entry: the value is a stack slot, which an
+                    // asynchronous copy would outlive.
+                    const std::int32_t base = kv_window.page(page);
+                    CUDA_CHECK(cudaMemcpy(table + page, &base, 4, cudaMemcpyHostToDevice));
+                }
+            }
+        }
+        sequence.recall.clear();
+    }
+
+    void recall_named(SequenceState& sequence, RankState& rank, const Tensor& selected,
+                      const Tensor& counts, std::int32_t tokens, std::int32_t boundary,
+                      std::int32_t ring_rows) {
+        if (!kv_archive.enabled() || pool_pages == 0) { return; }
+        const auto rows      = static_cast<const std::int32_t*>(selected.data);
+        const std::int32_t k = static_cast<std::int32_t>(config.indexer_block_budget());
+        recall_rows.resize(std::size_t(tokens) * std::size_t(k) + std::size_t(tokens));
+        auto* const n = recall_rows.data() + std::size_t(tokens) * std::size_t(k);
+        CUDA_CHECK(cudaMemcpyAsync(recall_rows.data(), rows,
+                                   std::size_t(tokens) * std::size_t(k) * 4,
+                                   cudaMemcpyDeviceToHost, rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(n, counts.data, std::size_t(tokens) * 4, cudaMemcpyDeviceToHost,
+                                   rank.stream));
+        CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            const std::int32_t count = n[t] < k ? n[t] : k;
+            for (std::int32_t i = 0; i < count; ++i) {
+                const std::int32_t row = recall_rows[std::size_t(t) * std::size_t(k) + std::size_t(i)];
+                if (row < ring_rows) { continue; } // a windowed row is already readable
+                const std::int32_t page =
+                    kv_archive.absolute_page((row - ring_rows) /
+                                            std::int32_t(kPagedKVPageSize /
+                                                         config.indexer_compress_ratio),
+                                            boundary);
+                if (page < 0) { continue; }
+                if (std::find(sequence.recall.begin(), sequence.recall.end(), page) !=
+                    sequence.recall.end()) {
+                    continue;
+                }
+                if (sequence.recall.size() >= std::size_t(pool_pages)) { continue; } // the pool is full
+                const auto slot = static_cast<std::int32_t>(sequence.recall.size());
+                sequence.recall.push_back(page);
+                bring_back(sequence, page, slot);
+                if (options.kv_verify_transfers && tokens == 1) {
+                    std::fprintf(stderr, "KVMEM_RECALL decode page=%d slot=%d row=%d\n", page,
+                                 slot, row);
+                }
+            }
+        }
+    }
+
+    // One archived page into a pool slot of every attention state the sequence has, and the block
+    // table entries that name it.
+    void bring_back(SequenceState& sequence, std::int32_t page, std::int32_t slot) {
+        const std::int32_t storage = std::int32_t(pages);
+        const std::int32_t entry   = storage + slot;
+        for (auto& rank : ranks) {
+            std::int32_t* table =
+                static_cast<std::int32_t*>(rank.block_tables[sequence.slot].p) + page;
+            CUDA_CHECK(cudaMemcpy(table, &entry, 4, cudaMemcpyHostToDevice));
+        }
+        const auto copy_state = [&](LayerState& state, std::size_t r) {
+            RankBinding bind(device, r);
+            const cudaStream_t s = ranks[r].stream;
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                if (state.kv[i].p == nullptr || state.archive[i] == nullptr) { continue; }
+                const std::uint64_t per_page = state.kv[i].per_page;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(state.kv[i].p) +
+                        std::uint64_t(entry) * per_page,
+                    static_cast<const std::byte*>(state.archive[i]->data()) +
+                        std::uint64_t(kv_archive.slot(page)) * per_page,
+                    per_page, cudaMemcpyDefault, s));
+            }
+        };
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i,
+                      [&](std::size_t r, const LayerPlan&, LayerState& s) { copy_state(s, r); });
+        }
+        if (mtp) { copy_state(sequence.mtp, model.head_rank()); }
+    }
+
     // Each rank's Gated DeltaNet layers keep their state in one pool with a slot per sequence,
     // the layout the replay fold of a speculative commit reads.
     void allocate_gdn_pools() {
@@ -5418,7 +5519,12 @@ struct Executor::Impl {
                         static_cast<std::int32_t>(n));
         ops::kv_cache_append(ko, v3, positions, cache, s);
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        // The selection's domain: the window's rows and, past them, the archived pages' rows at
+        // their slots. Only with a recall pool: without one an archived block is not readable and
+        // scoring it would only take a slot the row-to-block step then drops.
+        const std::int32_t domain =
+            pooled_slots + (pool_pages != 0 ? archive_slots : 0);
+        Tensor pooled(state.pooled.p, DType::FP32, {di, domain});
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -5466,9 +5572,33 @@ struct Executor::Impl {
         Tensor counts(rank.counts, DType::I32, {n});
         {
             auto scope = ws.scope();
-            ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
-                                    selected, counts, s, select_key_bytes, kv_window);
+            // Two passes. The first scores only the archive's rows, so the pages worth recalling
+            // are named among themselves rather than crowded out by the window's nearer rows; the
+            // second scores the window's rows and the ones a recall brought back, which is what
+            // the attention can read.
+            const Tensor archived(
+                static_cast<std::byte*>(state.pooled.p) +
+                    std::uint64_t(pooled_slots) * std::uint64_t(config.indexer_head_dim) * 4,
+                DType::FP32, {di, static_cast<std::int32_t>(archive_slots)});
+            ops::qsa_indexer_select_rows(index, first, iw, config.rms_norm_eps, yarn, archived,
+                                         ws, selected, counts, s, select_key_bytes, kv_window,
+                                         kv_archive, nullptr, 0);
         }
+        recall_named(*part.sequence, rank, selected, counts, n,
+                     kv_window.first_recent_page((static_cast<std::int32_t>(in.first) + n +
+                                                  kPagedKVPageSize - 1) /
+                                                 kPagedKVPageSize),
+                     0);
+        {
+            auto scope = ws.scope();
+            ops::qsa_indexer_select_rows(index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
+                                         selected, counts, s, select_key_bytes, kv_window,
+                                         kv_archive, static_cast<const std::int32_t*>(block_table),
+                                         std::int32_t(pooled_slots));
+        }
+        ops::qsa_indexer_blocks(first, kv_window, kv_archive,
+                                static_cast<const std::int32_t*>(block_table), selected, counts,
+                                s);
         if (pooled_read) {
             ops::kv_stream_resolve(state.map, first, selected, counts, cache, read, s);
         }
@@ -6984,6 +7114,9 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
             }
         }
+        // A call's recall pool holds the pages its own selections named: the table entries go back
+        // to the ring's mapping before this call's fill it again.
+        for (const Part& part : parts) { release_recall(*part.sequence); }
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();

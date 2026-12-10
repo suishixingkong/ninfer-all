@@ -78,11 +78,32 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
 // query's block scores take four bytes a block of the workspace; a call whose scores would take
 // more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256)
 // within it, with the same selections. With a `window` the scores are per ring row and the
-// selection names the block that occupies the row (see above).
+// selection names the block that occupies the row (see above); `pooled` may carry the archived
+// pages' rows past the window's own, whose blocks come from `archive`'s slots, and a row whose
+// page `block_table` has not brought back to the pool is hidden from the selection.
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
                         Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
-                        KvWindow window = {});
+                        KvWindow window = {}, KvArchive archive = {},
+                        const std::int32_t* block_table = nullptr);
+
+// The two halves of qsa_indexer_select, for a caller that names the rows' pages between them --
+// a recall brings the archived pages the selection named back to the pool before the rows become
+// blocks. `selected` holds rows I32 [512, tokens] after the first and blocks after the second.
+// With a `block_table`, `select_rows` scores only the archived pages a recall already brought
+// back: a caller runs it once without (to name what to recall) and once with (to pick the blocks
+// among the window's rows and those). `ring_rows` is how many of the pool's rows are the window's
+// (the rest are the archived pages' spans): 0 scores only the archive, and -1 takes the window's
+// own count.
+void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_position,
+                             const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                             const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
+                             Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
+                             KvWindow window = {}, KvArchive archive = {},
+                             const std::int32_t* block_table = nullptr, std::int32_t ring_rows = -1);
+void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive archive,
+                        const std::int32_t* block_table, Tensor& selected, Tensor& counts,
+                        cudaStream_t stream);
 
 } // namespace ninfer::ops

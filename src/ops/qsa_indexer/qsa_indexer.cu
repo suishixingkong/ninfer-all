@@ -504,16 +504,22 @@ __global__ void __launch_bounds__(kThreads)
                      DirectWeight query_norm, float eps, bool unit_offset,
                      const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
                      int capacity, const QsaRope rope, unsigned* __restrict__ done,
-                     KvWindow window) {
+                     KvWindow window, KvArchive archive, const int* __restrict__ block_table,
+                     int ring_rows) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int t        = blockIdx.y;
     // A split selection's count of finished parts, from zero (qsa_split_select_kernel).
     if (done != nullptr && blockIdx.x == 0 && threadIdx.x == 0) done[t] = 0;
     const int position = *first + t;
-    const int blocks   = min((position + 1) / kBlock, capacity);
-    const int b0       = blockIdx.x * kScoreBlocks;
-    if (blocks <= kTopBlocks || b0 >= blocks) { return; }
+    // The window's rows hold the blocks behind the query's own; past them the pool carries the
+    // archived pages' rows, one span a page at its slot, and every one of those is behind any
+    // query (an archived page left the window before the call that scored it).
+    const int own = min((position + 1) / kBlock, ring_rows);
+    const int boundary =
+        window.first_recent_page((*first + gridDim.y + kPageTokens - 1) / kPageTokens);
+    const int b0 = blockIdx.x * kScoreBlocks;
+    if (capacity <= kTopBlocks || b0 >= capacity) { return; }
     const int tid = threadIdx.x;
 
     // Normalised, rotated query heads: four 128-thread groups.
@@ -561,8 +567,18 @@ __global__ void __launch_bounds__(kThreads)
     for (int h = 0; h < kHeads; ++h) {
         q[h] = reinterpret_cast<const float4*>(query + h * kHeadDim)[warp_lane];
     }
-    for (int b = b0 + warp; b < min(b0 + kScoreBlocks, blocks); b += kThreads / 32) {
-        if (window.enabled() && !window.readable(b, block, written, kPageBlocks)) {
+    for (int b = b0 + warp; b < min(b0 + kScoreBlocks, capacity); b += kThreads / 32) {
+        if (b >= ring_rows) {
+            // An archived page's row: scorable while its slot still holds the page. With a
+            // block_table only the pages a recall brought back to the pool score -- the second
+            // pass of a two-pass selection, where the first named what to recall -- so the
+            // selection's top rows are not spent on pages the attention cannot read.
+            const int page = archive.absolute_page((b - ring_rows) / kPageBlocks, boundary);
+            if (page < 0 || (block_table != nullptr && block_table[page] < window.capacity_pages)) {
+                if (warp_lane == 0) keys[b] = kUnreadable;
+                continue;
+            }
+        } else if (b >= own || (window.enabled() && !window.readable(b, block, written, kPageBlocks))) {
             if (warp_lane == 0) keys[b] = kUnreadable;
             continue;
         }
@@ -682,17 +698,38 @@ __global__ void __launch_bounds__(kThreads)
 // selection's contract states -- rows are increasing in ring order, which crosses the window's
 // start once the ring has wrapped.
 __global__ void __launch_bounds__(kTopBlocks)
-    qsa_window_blocks_kernel(const int* __restrict__ first, KvWindow window,
-                             int* __restrict__ selected, const int* __restrict__ counts) {
+    qsa_window_blocks_kernel(const int* __restrict__ first, KvWindow window, KvArchive archive,
+                             int ring_rows, int storage_pages, const int* __restrict__ table,
+                             int* __restrict__ selected, int* __restrict__ counts) {
     __shared__ int rows[kTopBlocks];
+    __shared__ int kept;
     const int t     = blockIdx.x;
     int* out        = selected + static_cast<std::int64_t>(t) * kTopBlocks;
     const int n     = counts[t];
     // The history's pages written, unclamped (the inverse is over the ring, not the pool): a page
     // exists from the first position written into it.
     const std::int32_t used = (*first + t) / kPageTokens + 1;
+    const std::int32_t boundary = window.first_recent_page(used);
     const int tid    = threadIdx.x;
-    rows[tid]        = tid < n ? window.absolute_block(out[tid], used, kPageBlocks) : 0x7fffffff;
+    if (tid == 0) { kept = 0; }
+    __syncthreads();
+    int block = 0x7fffffff;
+    if (tid < n) {
+        const int row = out[tid];
+        if (row >= ring_rows) {
+            // An archived page's row names the page its slot holds. Only a page a recall brought
+            // back to the pool is readable -- the table names the pool past the ring's pages -- so
+            // the rest are dropped and the query attends to fewer blocks.
+            const int page = archive.absolute_page((row - ring_rows) / kPageBlocks, boundary);
+            if (page >= 0 && table[page] >= storage_pages) {
+                block = page * kPageBlocks + (row - ring_rows) % kPageBlocks;
+            }
+        } else {
+            block = window.absolute_block(row, used, kPageBlocks);
+        }
+    }
+    if (block != 0x7fffffff) { atomicAdd(&kept, 1); }
+    rows[tid] = block;
     __syncthreads();
     // Bitonic sort of the 512 (the padded tail sorts last and is dropped).
     for (int k = 2; k <= kTopBlocks; k <<= 1) {
@@ -709,7 +746,9 @@ __global__ void __launch_bounds__(kTopBlocks)
             __syncthreads();
         }
     }
-    if (tid < n) { out[tid] = rows[tid]; }
+    // The drops and the padded tail sorted last, so the query attends to `kept` blocks.
+    if (tid == 0) { counts[t] = kept; }
+    if (tid < kept) { out[tid] = rows[tid]; }
 }
 
 void require(bool condition, const char* message) {
@@ -874,11 +913,12 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
     return std::max(layout_bytes(span), layout_bytes(std::min(span, kTileMinTokens - 1)));
 }
 
-void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
-                        const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
-                        KvWindow window) {
+void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_position,
+                             const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                             const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
+                             Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
+                             KvWindow window, KvArchive archive,
+                             const std::int32_t* block_table, std::int32_t ring_rows) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -914,8 +954,9 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
             Tensor span_selected(static_cast<int*>(selected.data) + std::size_t(begin) * kTopBlocks,
                                  DType::I32, {kTopBlocks, count});
             Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
-            qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
-                               span_selected, span_counts, stream, key_bytes, window);
+            qsa_indexer_select_rows(span_projection, position, weights, eps, yarn, pooled,
+                                    workspace, span_selected, span_counts, stream, key_bytes,
+                                    window, archive, block_table, ring_rows);
         }
         return;
     }
@@ -940,7 +981,8 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope, split ? static_cast<unsigned*>(done.data) : nullptr, window);
+                rope, split ? static_cast<unsigned*>(done.data) : nullptr, window, archive,
+                block_table, ring_rows);
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -978,12 +1020,34 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
             static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     }
     CUDA_CHECK(cudaGetLastError());
-    // The rows name blocks only through the window's inverse once the ring has wrapped.
-    if (window.enabled()) {
-        qsa_window_blocks_kernel<<<tokens, kTopBlocks, 0, stream>>>(
-            first, window, static_cast<int*>(selected.data), static_cast<const int*>(counts.data));
-        CUDA_CHECK(cudaGetLastError());
-    }
+}
+
+// The rows a selection picked, named as blocks in increasing order (qsa_indexer_select_rows'
+// output rewritten in place), and how many of them the query may attend to: a row whose page
+// `block_table` has not brought back to the pool is dropped, since the attention reads the table.
+void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive archive,
+                        const std::int32_t* block_table, Tensor& selected, Tensor& counts,
+                        cudaStream_t stream) {
+    if (!window.enabled()) { return; }
+    const int* first    = require_position(first_position);
+    const int tokens    = selected.ne[1];
+    const std::int32_t ring_rows = window.capacity_pages * kPageBlocks;
+    qsa_window_blocks_kernel<<<tokens, kTopBlocks, 0, stream>>>(
+        first, window, archive, ring_rows, window.capacity_pages, block_table,
+        static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
+                        const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                        const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
+                        KvWindow window, KvArchive archive, const std::int32_t* block_table) {
+    qsa_indexer_select_rows(projection, first_position, weights, eps, yarn, pooled, workspace,
+                            selected, counts, stream, key_bytes, window, archive, block_table,
+                            window.enabled() ? window.capacity_pages * kPageBlocks
+                                             : static_cast<std::int32_t>(pooled.ne[1]));
+    qsa_indexer_blocks(first_position, window, archive, block_table, selected, counts, stream);
 }
 
 } // namespace ninfer::ops
