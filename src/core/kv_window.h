@@ -149,21 +149,38 @@ struct KvWindow {
  */
 struct KvArchive {
     std::int32_t capacity_pages = 0; // host pages, a ring over the absolute page number
+    // The first page ever given to it: a window's kept prefix never leaves the ring, so it never
+    // reaches the archive.
+    std::int32_t first_given = 0;
 
     [[nodiscard]] bool enabled() const noexcept { return capacity_pages > 0; }
     // The host page an absolute page is kept at.
     [[nodiscard]] std::int32_t slot(std::int32_t absolute) const noexcept {
         return absolute % capacity_pages;
     }
-    // The first absolute page still kept once `used` pages have been written.
-    [[nodiscard]] std::int32_t first_held(std::int32_t used) const noexcept {
-        const std::int32_t first = used - capacity_pages;
-        return first > 0 ? first : 0;
+    // The first absolute page the ring still holds once `boundary` pages have been given to it --
+    // `boundary` is the count of the history's pages that left the window (KvWindow::
+    // first_recent_page of what has been written), not what has been written: a slot is reused when
+    // the page one capacity later *leaves* the window, so the retention is the archive's own last
+    // `capacity_pages` pages and not the history's.
+    [[nodiscard]] std::int32_t first_held(std::int32_t boundary) const noexcept {
+        const std::int32_t first = boundary - capacity_pages;
+        return first > first_given ? first : first_given;
     }
     // Whether the page is one the archive kept and has not overwritten: a page that left the
     // window less than `capacity_pages` pages ago.
-    [[nodiscard]] bool holds(std::int32_t absolute, std::int32_t used) const noexcept {
-        return enabled() && absolute >= first_held(used) && absolute < used;
+    [[nodiscard]] bool holds(std::int32_t absolute, std::int32_t boundary) const noexcept {
+        return enabled() && absolute >= first_held(boundary) && absolute < boundary;
+    }
+    // The absolute page a slot holds once `boundary` pages have been given to the archive, or -1
+    // when the ring holds none for it. The inverse of slot() over what it holds.
+    [[nodiscard]] std::int32_t absolute_page(std::int32_t absolute_slot,
+                                             std::int32_t boundary) const noexcept {
+        if (!enabled() || absolute_slot < 0 || absolute_slot >= capacity_pages) { return -1; }
+        const std::int32_t last = boundary - 1;
+        const std::int32_t back = (last - absolute_slot) % capacity_pages;
+        const std::int32_t page = last - (back < 0 ? back + capacity_pages : back);
+        return page >= first_held(boundary) ? page : -1;
     }
 };
 

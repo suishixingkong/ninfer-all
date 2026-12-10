@@ -118,6 +118,12 @@ struct ExecutorOptions {
     // Costs 22.0 KiB a position of the QSA layers' KV (docs/maintainer/qwen4-kvmem.md §12.1), and
     // it is per sequence.
     std::uint32_t kv_archive_positions = 0;
+    // The device pages a call may bring back from the archive (P4b's recall pool), whole 64-token
+    // pages: 0 recalls nothing and the selection stays inside the window. A recalled page takes a
+    // pool slot and its block table entry points there for as long as the call keeps it, so the
+    // attention reads it beside the window's own pages. Costs the QSA layers' KV on the device,
+    // per sequence. Needs kv_archive_positions.
+    std::uint32_t kv_recall_positions = 0;
     // Report each streamed layer's resolve counters (calls, lookups, copies, overflow of the pool)
     // when the executor is destroyed: a diagnostic run's arithmetic, off by default because every
     // readback waits for the device.
@@ -212,6 +218,11 @@ struct ExecutorMemory {
     std::uint32_t kv_archive_positions = 0;
     std::uint32_t kv_archive_pages     = 0;
     std::uint64_t kv_archive_bytes     = 0;
+    // The recall pool beside them (options.kv_recall_positions): the device pages a call brings
+    // archived pages back into, and the keys' ring rows the selection scores them from. Zero
+    // without one.
+    std::uint32_t kv_recall_positions = 0;
+    std::uint32_t kv_recall_pages     = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;

@@ -779,15 +779,15 @@ struct LayerState {
     DeviceBuffer history; // PLE
     // The host archive of the pages this layer's window dropped (KvArchive, an
     // ExecutorOptions::kv_archive_positions host ring a plane): `archive[i]` holds `archive_pages`
-    // pages of plane i at `slot(page)` and `pooled_archive` the same pages' pooled keys (the 16
-    // block rows of a page), so a page's keys and its KV are kept and dropped together. The copy
-    // runs before the append that reuses the ring slot (archive_evicted). `archive_page` records
-    // which page each slot was written for (so a slot taken over before its page should have gone
-    // is counted), and `archive_used` is how far the layer's history has been written. What the
-    // layer has copied is beside them, so the diagnostic's totals are per sequence rather than a
-    // run-wide sum. Empty without an archive.
+    // pages of plane i at `slot(page)`, copied before the append that reuses the ring slot
+    // (archive_evicted). The same pages' pooled keys go to the ring rows `pooled` keeps past the
+    // window's own (`archive_slots`), which is what a selection scores them from: the copy runs
+    // every step, so the keys live beside the scorer rather than in the host ring with the KV.
+    // `archive_page` records which page each slot was written for (so a slot taken over before its
+    // page should have gone is counted), and `archive_used` is how far the layer's history has been
+    // written. What the layer has copied is beside them, so the diagnostic's totals are per
+    // sequence rather than a run-wide sum. Empty without an archive.
     std::array<std::unique_ptr<PinnedHostBuffer>, 4> archive;
-    std::unique_ptr<PinnedHostBuffer> pooled_archive;
     std::vector<std::int32_t> archive_page;
     std::int32_t archive_used = 0;
     std::uint64_t archive_copied_pages = 0, archive_kv_bytes = 0, archive_key_bytes = 0,
@@ -901,7 +901,10 @@ struct RankState {
     cudaStream_t stream = nullptr;
     DeviceBuffer activations;
     std::unique_ptr<DeviceArena> workspace;
-    DeviceBuffer block_table;
+    // One block table per sequence: an absolute page's physical page, which a recall rewrites for
+    // the pages it brings back (the same base for every sequence, and a recall's own entries on
+    // top). Per sequence because the pool a recalled page takes is inside that sequence's KV.
+    std::vector<DeviceBuffer> block_tables;
     std::unique_ptr<PinnedHostBuffer> staging;
     cudaEvent_t staged = nullptr;
     cudaEvent_t done   = nullptr;
@@ -1254,6 +1257,12 @@ struct Executor::Impl {
     KvArchive kv_archive;
     PagedKVStorageLayout kv_layout;   // the planes of every sparse-attention layer's KV
     std::uint32_t pooled_slots   = 0; // indexer blocks per sequence and attention layer
+    // The recall pool's pages (options.kv_recall_positions) and the archive's key rows beside the
+    // ring's: `pooled` holds `pooled_slots` ring rows and then `archive_slots` rows, one per block
+    // of an archived page at its slot, which is what a selection scores the archive from. Zero
+    // without an archive or a pool.
+    std::uint32_t pool_pages    = 0;
+    std::uint32_t archive_slots = 0;
     // Streamed sparse-attention layers (options.kv_resident): each sequence's layer keeps
     // stream_slots pages of 4 positions on the device, from which calls of at most stream_width
     // tokens read; wider calls read the rank's staging copy. Zero: every layer resident. The
@@ -1576,7 +1585,7 @@ struct Executor::Impl {
                     std::to_string(std::uint64_t(kv_window.ring_pages()) * kPagedKVPageSize) +
                     " positions), or the archive overwrites pages the window still reads");
             }
-            kv_archive                  = KvArchive{capacity};
+            kv_archive                  = KvArchive{capacity, kv_window.sink_pages};
             memory.kv_archive_positions = options.kv_archive_positions;
             memory.kv_archive_pages     = std::uint32_t(capacity);
             // A page is taken out of the ring when a call enters it, which is a host decision about
@@ -1587,6 +1596,26 @@ struct Executor::Impl {
                     "qwen4_exp: the host archive is scheduled by the host, so it runs without CUDA "
                     "Graphs (--no-cuda-graph)");
             }
+        }
+        if (options.kv_recall_positions != 0) {
+            if (!kv_archive.enabled()) {
+                throw std::invalid_argument("qwen4_exp: --kvmem-recall needs an archive "
+                                            "(--kvmem-archive): it brings its pages back");
+            }
+            if (options.kv_recall_positions % kPagedKVPageSize != 0 ||
+                options.kv_recall_positions > options.max_context) {
+                throw std::invalid_argument("qwen4_exp: --kvmem-recall must be whole 64-token "
+                                            "pages of at most --max-context");
+            }
+            pool_pages = options.kv_recall_positions / kPagedKVPageSize;
+            memory.kv_recall_positions = options.kv_recall_positions;
+            memory.kv_recall_pages     = pool_pages;
+        }
+        // The archive's key rows beside the ring's in `pooled`: one row block per archived page,
+        // which is what a selection scores the archive from. Only with an archive.
+        if (kv_archive.enabled()) {
+            archive_slots =
+                std::uint32_t(kv_archive.capacity_pages) * (kPagedKVPageSize / config.indexer_compress_ratio);
         }
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
@@ -2850,8 +2879,11 @@ struct Executor::Impl {
                 table[p] = kv_window.enabled() ? kv_window.page(static_cast<std::int32_t>(p))
                                                : static_cast<std::int32_t>(p);
             }
-            rank.block_table = DeviceBuffer(std::size_t(reachable_pages) * 4);
-            rank.block_table.copy_from_host(table.data(), std::size_t(reachable_pages) * 4);
+            rank.block_tables.resize(options.sequences);
+            for (auto& block_table : rank.block_tables) {
+                block_table = DeviceBuffer(std::size_t(reachable_pages) * 4);
+                block_table.copy_from_host(table.data(), std::size_t(reachable_pages) * 4);
+            }
             std::vector<std::int32_t> identity(std::max<std::uint32_t>(pages, options.sequences));
             std::iota(identity.begin(), identity.end(), 0);
             rank.slot_ids = DeviceBuffer(std::size_t(options.sequences) * 4);
@@ -3164,7 +3196,9 @@ struct Executor::Impl {
             if (planes[i].first == 0) { continue; }
             KvPlane& plane = state.kv[i];
             plane.per_page = kv_plane_bytes(i, kPagedKVPageSize, 1, heads);
-            plane.bytes    = plane.per_page * pages;
+            // The ring's pages and the recall pool's: a recalled page takes a pool slot whose
+            // index the block table names, so the attention reads it beside the ring's.
+            plane.bytes    = plane.per_page * (pages + pool_pages);
             if (stream_slots != 0) {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
@@ -3179,8 +3213,10 @@ struct Executor::Impl {
             }
         }
         // The host archive of the pages this layer's window drops: a ring of `kv_archive` pages a
-        // plane and of their pooled keys, written before the append that overwrites a ring slot
-        // (archive_evicted).
+        // plane, written before the append that overwrites a ring slot (archive_evicted). The
+        // pages' pooled keys go to `pooled`'s own ring rows, and `archive_page_memory` is the
+        // device copy of which page each slot holds, which the scoring and the row-to-block step
+        // read.
         if (kv_archive.enabled()) {
             state.archive_page.assign(std::size_t(kv_archive.capacity_pages), -1);
             for (std::size_t i = 0; i < planes.size(); ++i) {
@@ -3190,11 +3226,6 @@ struct Executor::Impl {
                     std::make_unique<PinnedHostBuffer>(per_page * std::uint64_t(kv_archive.capacity_pages));
                 memory.kv_archive_bytes += state.archive[i]->size();
             }
-            // The same pages' pooled keys, kept with their KV so a recall finds both or neither.
-            const std::uint64_t key_page = pooled_page_bytes();
-            state.pooled_archive =
-                std::make_unique<PinnedHostBuffer>(key_page * std::uint64_t(kv_archive.capacity_pages));
-            memory.kv_archive_bytes += state.pooled_archive->size();
         }
         if (stream_slots != 0) {
             const auto blocks = static_cast<std::int32_t>(
@@ -3205,7 +3236,11 @@ struct Executor::Impl {
             state.map.pin_blocks = static_cast<std::int32_t>(stream_pin_blocks);
             bytes += state.map_memory.bytes;
         }
-        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
+        // The indexer's keys: the ring's blocks and, past them, the archived pages' blocks at
+        // their slots (one span per archived page), which is the domain a selection with a recall
+        // scores.
+        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
+                                    std::uint64_t(pooled_slots + archive_slots) * 4);
         state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
                                     (config.indexer_compress_ratio - 1) * 4);
         memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
@@ -3395,12 +3430,15 @@ struct Executor::Impl {
         if (gone.empty()) { return; }
         const cudaStream_t s = rank.stream;
         const std::uint64_t key_page = pooled_page_bytes();
+        // What the archive keeps is its own last pages: measured against the pages that left the
+        // window (the eviction boundary), not against what has been written.
+        const std::int32_t boundary = kv_window.first_recent_page(used);
         for (std::int32_t page = gone.first; page <= gone.last; ++page) {
             const auto slot = kv_archive.slot(page);
             const std::int32_t kept = state.archive_page[std::size_t(slot)];
             // A slot taken over while it still held a page the archive should keep means the host
             // ring is shorter than the history: the page is gone, and a recall would miss it.
-            if (kept >= 0 && kept != page && kv_archive.holds(kept, used)) {
+            if (kept >= 0 && kept != page && kv_archive.holds(kept, boundary)) {
                 ++state.archive_lost_pages;
             }
             state.archive_page[std::size_t(slot)] = page;
@@ -3416,15 +3454,16 @@ struct Executor::Impl {
                     per_page, cudaMemcpyDefault, s));
                 state.archive_kv_bytes += per_page;
             }
-            // The page's pooled keys: the rows kv_window.block() gave its blocks, kept with the KV
-            // so a recall finds both or neither.
-            if (state.pooled_archive != nullptr && state.pooled.p != nullptr) {
+            // The page's pooled keys: the rows kv_window.block() gave its blocks, copied within
+            // `pooled` to the archive's own rows at the same slot, which is the domain a selection
+            // scores the archive from.
+            if (state.pooled.p != nullptr && archive_slots != 0) {
+                auto* const keys = static_cast<std::byte*>(state.pooled.p);
+                const std::uint64_t row = std::uint64_t(config.indexer_head_dim) * 4;
                 CUDA_CHECK(cudaMemcpyAsync(
-                    static_cast<std::byte*>(state.pooled_archive->data()) +
-                        std::uint64_t(slot) * key_page,
-                    static_cast<const std::byte*>(state.pooled.p) +
-                        std::uint64_t(kv_window.page(page)) * key_page,
-                    key_page, cudaMemcpyDefault, s));
+                    keys + std::uint64_t(pooled_slots) * row + std::uint64_t(slot) * key_page,
+                    keys + std::uint64_t(kv_window.page(page)) * key_page, key_page,
+                    cudaMemcpyDeviceToDevice, s));
                 state.archive_key_bytes += key_page;
             }
             ++state.archive_copied_pages;
@@ -5363,11 +5402,13 @@ struct Executor::Impl {
         // at most stream_width tokens reads its device pool once kv_stream_resolve has made the
         // call's blocks resident there; a wider call (a prompt chunk) reads the rank's staging
         // copy, into which it appends as well, and then drops the blocks it wrote from the pool.
-        const auto paged_count = static_cast<std::int32_t>(pages);
+        // The storage is the ring's pages and the recall pool's, whose slots a recalled page takes.
+        const auto paged_count = static_cast<std::int32_t>(pages + pool_pages);
         const auto table_entries = static_cast<std::int32_t>(reachable_pages);
+        void* const block_table = rank.block_tables[part.sequence->slot].p;
         const PagedKVLayerView cache =
             kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize, paged_count,
-                    rank.block_table.p, table_entries, nk);
+                    block_table, table_entries, nk);
         const bool streamed = state.map.table != nullptr;
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
         const auto block       = [](std::uint32_t position) {
@@ -5394,7 +5435,7 @@ struct Executor::Impl {
                 } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
                     const PagedKVLayerView staged =
                         kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
-                                kPagedKVPageSize, paged_count, rank.block_table.p, table_entries);
+                                kPagedKVPageSize, paged_count, block_table, table_entries);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
@@ -5414,7 +5455,7 @@ struct Executor::Impl {
         } else if (streamed) {
             stage(state, rank, in.first);
             read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
-                           paged_count, rank.block_table.p, table_entries);
+                           paged_count, block_table, table_entries);
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }

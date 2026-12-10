@@ -630,6 +630,10 @@ struct KvmemOptions {
     // first; this is that host ring's length, whole 64-token pages. Qwen4's executor writes it
     // (docs/maintainer/qwen4-kvmem.md §12); a recall that reads it is the next step.
     std::uint32_t archive_tokens = 0;
+    // The device pages a call may bring archived pages back into (the recall pool): 0 recalls
+    // nothing and a selection stays inside the window. Whole 64-token pages, and the QSA layers'
+    // KV of those positions beside the ring's. Needs archive_tokens.
+    std::uint32_t recall_tokens = 0;
     // Whole-page rounding uses this backend's fixed 64-token page.
     // 0 selects unified symmetric auto for both sink and recent; positive values
     // round upward to whole 64-token pages. After normalization both hold the

@@ -489,6 +489,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Handed on even without a window, so that the executor refuses it with its own reason rather
     // than quietly archiving nothing.
     executor.kv_archive_positions = options.kvmem.archive_tokens;
+    executor.kv_recall_positions  = options.kvmem.recall_tokens;
     // A page leaves the ring when a call enters it, and the copy that saves it is scheduled by the
     // host, so a captured pass would replay the first call's addresses: an archiving run is eager.
     if (executor.kv_archive_positions != 0) { executor.cuda_graphs = false; }
@@ -693,14 +694,20 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                            memory.kv_window_sink_positions, memory.kv_window_storage_positions,
                            double(memory.kv_bytes) / 1048576.0);
     }
-    // The host archive: what the window drops is kept, and nothing recalls it yet.
+    // The host archive: what the window drops is kept there. Its pages are saved by the host, so
+    // the run is eager (no CUDA Graphs).
     if (const auto memory = instance->executor->memory(); memory.kv_archive_positions != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: KVMem archive of %u positions (%u pages) in host memory, %.0f MiB; "
-                           "no recall reads it yet, and its pages are saved by the host, so the run "
-                           "is eager (no CUDA Graphs)",
+                           "its pages are saved by the host, so the run is eager (no CUDA Graphs)",
                            family.c_str(), memory.kv_archive_positions, memory.kv_archive_pages,
                            double(memory.kv_archive_bytes) / 1048576.0);
+    }
+    if (const auto memory = instance->executor->memory(); memory.kv_recall_positions != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: KVMem recall pool of %u positions (%u pages) in device memory, "
+                           "beside the ring's",
+                           family.c_str(), memory.kv_recall_positions, memory.kv_recall_pages);
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =

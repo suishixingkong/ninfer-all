@@ -137,12 +137,18 @@ void check_archive(const KvWindow& window, const KvArchive& archive, std::int32_
         }
     }
     // What left it comes back from the host ring unchanged, for as long as the ring holds it: the
-    // KV span and the keys both, since a recall needs the keys to find the page at all.
+    // KV span and the keys both, since a recall needs the keys to find the page at all. What the
+    // ring holds is measured against the pages that left the window, not against what has been
+    // written: a slot is reused when the page one capacity later leaves.
+    const std::int32_t boundary = window.first_recent_page(used);
     std::int32_t checked = 0;
     for (std::int32_t page = window.sink_pages; page < used; ++page) {
-        if (page >= window.first_recent_page(used)) { continue; }
-        if (!archive.holds(page, used)) { continue; }
+        if (page >= boundary) { continue; }
+        if (!archive.holds(page, boundary)) { continue; }
         ++checked;
+        // The recall finds the page by its slot: the inverse names it back.
+        check(archive.absolute_page(archive.slot(page), boundary) == page,
+              "a slot names the page the archive holds");
         const auto slot = std::size_t(archive.slot(page)) * kPageBytes;
         for (std::int32_t i = 0; i < kPageTokens; ++i) {
             const std::int32_t position = page * kPageTokens + i;
@@ -169,11 +175,19 @@ void check_archive(const KvWindow& window, const KvArchive& archive, std::int32_
     }
     check(checked > 0, "a wrapped history leaves pages the archive keeps");
     // Every evicted page the host ring still covers was checked; the ones past its own wrap are
-    // gone, which is the archive's budget and not a mapping error.
-    const std::int32_t kept_from =
-        archive.first_held(used) > window.sink_pages ? archive.first_held(used) : window.sink_pages;
-    const std::int32_t expected = window.first_recent_page(used) - kept_from;
+    // gone, which is the archive's budget and not a mapping error. The expectation is the
+    // semantics rather than the function under test: the archive holds its own last
+    // `capacity_pages` pages of what left the window.
+    const std::int32_t left = boundary - window.sink_pages;
+    const std::int32_t expected =
+        left < archive.capacity_pages ? left : archive.capacity_pages;
     check(checked == expected, "the archive keeps exactly the pages its ring still covers");
+    // A slot past the ring's wrap names no page the archive holds.
+    for (std::int32_t s = 0; s < archive.capacity_pages; ++s) {
+        const std::int32_t page = archive.absolute_page(s, boundary);
+        check(page == -1 || archive.holds(page, boundary),
+              "a slot names only pages the archive holds");
+    }
 }
 
 } // namespace
@@ -337,14 +351,20 @@ int main() {    // A 256-page window keeping a 16-page prefix: the shape of a 16
     // A 240-page ring and 768 pages of history: one archive short of it, one long enough for all.
     const std::int32_t positions = 768 * kPageTokens;
     for (const std::int32_t chunk : {kPageTokens, 160, 2048}) {
-        check_archive(window, KvArchive{768}, chunk, positions); // every page that left is kept
-        check_archive(window, KvArchive{256}, chunk, positions); // the host ring wraps first
+        check_archive(window, KvArchive{768, window.sink_pages}, chunk, positions); // every page that left is kept
+        check_archive(window, KvArchive{256, window.sink_pages}, chunk, positions); // the host ring wraps first
     }
-    check(!KvArchive{0}.holds(1, 100), "an archive of no pages holds nothing");
-    check(KvArchive{768}.slot(0) == 0 && KvArchive{768}.slot(769) == 1,
+    check(!KvArchive{0, 0}.holds(1, 100), "an archive of no pages holds nothing");
+    check(KvArchive{768, 0}.slot(0) == 0 && KvArchive{768, 0}.slot(769) == 1,
           "an absolute page lands at its own slot of the host ring");
-    check(KvArchive{256}.first_held(100) == 0 && KvArchive{256}.first_held(300) == 44,
-          "the host ring holds the pages written less its own length");
+    check(KvArchive{256, 0}.first_held(100) == 0 && KvArchive{256, 0}.first_held(300) == 44,
+          "the host ring holds the pages left less its own length");
+    check(KvArchive{256, 0}.absolute_page(44, 300) == 44 &&
+              KvArchive{256, 0}.absolute_page(43, 300) == 299 &&
+              KvArchive{256, 0}.absolute_page(200, 50) == -1,
+          "a slot names the newest page of its residue the ring holds");
+    check(KvArchive{256, 16}.absolute_page(2, 30) == -1,
+          "a kept-prefix page never reached the archive, so its slot holds none of it");
 
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

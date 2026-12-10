@@ -231,6 +231,9 @@ std::string usage_text(const char* argv0) {
            "  --kvmem-archive N             positions of history kept in host memory after the\n"
            "                                window drops them (default 0, off); whole 64-token\n"
            "                                pages, at least the --kvmem-budget ring, needs a window\n"
+           "  --kvmem-recall N              device positions an archived page comes back to\n"
+           "                                (default 0, off); whole 64-token pages, needs an\n"
+           "                                archive\n"
            "  --max-context N               context ceiling in tokens (default 2048)\n"
            "  --prefill-chunk N             prefill tokens; align128, layerwise align64\n"
            "                                (default 1024; 4096 for native MoE experts\n"
@@ -563,6 +566,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         }
         if (arg == "--kvmem-archive") {
             options.kvmem.archive_tokens =
+                kvmem::CliOptions::integer(std::string(arg), value(arg), 0);
+            continue;
+        }
+        if (arg == "--kvmem-recall") {
+            options.kvmem.recall_tokens =
                 kvmem::CliOptions::integer(std::string(arg), value(arg), 0);
             continue;
         }
