@@ -827,11 +827,15 @@ struct SequenceState {
     // their index plus rope_delta.
     std::vector<std::int32_t> media_columns, media_rope;
     std::int32_t rope_delta = 0;
-    // The archived pages the recall pool holds for this call: `recall[slot]` is the page in the
-    // pool slot the block table names past the ring's pages. A call's slots accumulate over its
-    // layers (each names the pages its own selection picked) and are released before the next
-    // call's, since the table entries are per sequence and shared by its layers.
-    std::vector<std::int32_t> recall;
+    // The recall pool's residency (RecallPool): which archived pages hold the pool slots the block
+    // table names past the ring's pages, and how useful each has been to the selections. Pages
+    // stay across calls and are only displaced by a stronger demand, so the copy that brings a
+    // page back happens once per residency rather than every call that names it.
+    RecallPool recall;
+    // What each resident page has already been raised by this call (page -> weight applied), so
+    // a page named by every layer is worth one call's demand and not a dozen: LRFU's demand is
+    // per call. Cleared when the call's utilities decay.
+    std::vector<std::pair<std::int32_t, double>> recall_raised;
 };
 
 // The CUDA Graphs of one pass shape of a single sequence, which every sequence shares: a graph per
@@ -3809,23 +3813,36 @@ struct Executor::Impl {
     // The recall pool, which a call's selections fill: the archived pages the attention may read
     // beside the window's own, in pool slots the block table names past the ring's pages. The
     // pages a layer's selection names are brought back for every attention state at once, because
-    // the table is shared by them and a slot must hold the same page in each.
+    // the table is shared by them and a slot must hold the same page in each. The residency is
+    // LRFU across calls: a page keeps its slot until a stronger demand displaces it, so the copy
+    // that brings a page back happens once a residency rather than once a call.
+    //
+    // A page that leaves the pool (displaced, or the sequence restarting) takes its block table
+    // entry back to the window's mapping first: the entry names the pool slot whose KV is about
+    // to hold another page, and a later write of the old page number into the window would be
+    // read from there under its own positions.
+    void retire_page(SequenceState& sequence, std::int32_t page) {
+        for (auto& rank : ranks) {
+            RankBinding bind(device, rank.rank);
+            std::int32_t* table =
+                static_cast<std::int32_t*>(rank.block_tables[sequence.slot].p);
+            // A synchronous write of one entry: the value is a stack slot, which an
+            // asynchronous copy would outlive.
+            const std::int32_t base = kv_window.page(page);
+            CUDA_CHECK(cudaMemcpy(table + page, &base, 4, cudaMemcpyHostToDevice));
+        }
+    }
+
+    // The pool's full release (a sequence restarting): every resident page goes back to the
+    // window's mapping and the slots empty.
     void release_recall(SequenceState& sequence) {
         if (!kv_archive.enabled() || pool_pages == 0) { return; }
-        if (!sequence.recall.empty()) {
-            for (auto& rank : ranks) {
-                RankBinding bind(device, rank.rank);
-                std::int32_t* table =
-                    static_cast<std::int32_t*>(rank.block_tables[sequence.slot].p);
-                for (const std::int32_t page : sequence.recall) {
-                    // A synchronous write of one entry: the value is a stack slot, which an
-                    // asynchronous copy would outlive.
-                    const std::int32_t base = kv_window.page(page);
-                    CUDA_CHECK(cudaMemcpy(table + page, &base, 4, cudaMemcpyHostToDevice));
-                }
-            }
+        for (std::int32_t slot = 0; slot < sequence.recall.slots; ++slot) {
+            const std::int32_t page = sequence.recall.page[std::size_t(slot)];
+            if (page >= 0) { retire_page(sequence, page); }
         }
         sequence.recall.clear();
+        sequence.recall_raised.clear();
     }
 
     void recall_named(LayerState& state, SequenceState& sequence, RankState& rank,
@@ -3842,8 +3859,14 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(n, counts.data, std::size_t(tokens) * 4, cudaMemcpyDeviceToHost,
                                    rank.stream));
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        // The named rows a key-ring read-back checks, gathered first so the check waits once.
-        std::vector<std::int32_t> checked_rows, checked_pages;
+        // What the call demands of each named page: the weight of its best row in the call's
+        // best-first selections (rows come ordered by score), gathered per page so one page is
+        // admitted or raised once. What the pool does with the demands is LRFU's (RecallPool).
+        struct Named {
+            std::int32_t page, row;
+            double weight;
+        };
+        std::vector<Named> named;
         for (std::int32_t t = 0; t < tokens; ++t) {
             const std::int32_t count = n[t] < k ? n[t] : k;
             for (std::int32_t i = 0; i < count; ++i) {
@@ -3855,26 +3878,62 @@ struct Executor::Impl {
                                                          config.indexer_compress_ratio),
                                             boundary);
                 if (page < 0) { continue; }
-                if (std::find(sequence.recall.begin(), sequence.recall.end(), page) !=
-                    sequence.recall.end()) {
-                    continue;
+                const double weight = double(k - i) / double(k);
+                auto at            = std::find_if(named.begin(), named.end(),
+                                                  [&](const Named& d) { return d.page == page; });
+                if (at == named.end()) {
+                    named.push_back({page, row - ring_rows, weight});
+                } else if (weight > at->weight) {
+                    at->weight = weight;
+                    at->row    = row - ring_rows;
                 }
-                if (sequence.recall.size() >= std::size_t(pool_pages)) { continue; } // the pool is full
-                const auto slot = static_cast<std::int32_t>(sequence.recall.size());
-                sequence.recall.push_back(page);
-                bring_back(sequence, page, slot);
-                // The row that named this recall is read back against the slot's reference: if it
-                // does not hold the archived key, the score that recalled the page was computed
-                // against something else. Only the rows that recall are checked -- a prefill names
-                // up to 512 rows a query, and every one of them is an archive row.
-                if (options.kv_verify_transfers && !state.keyring_ref.empty()) {
-                    checked_rows.push_back(row - ring_rows);
-                    checked_pages.push_back(page);
+            }
+        }
+        // The strongest first, so pages competing for the last slot go in by merit.
+        std::sort(named.begin(), named.end(),
+                  [](const Named& a, const Named& b) { return a.weight > b.weight; });
+        // A resident page takes one raise a call -- its strongest demand across this call's
+        // layers, not one per layer. A pool whose utilities grow by the layer count freezes
+        // shut: once they pass what a single demand can reach, nothing new ever displaces them
+        // and the pages that happened to fill it first keep their slots for good.
+        const auto top_up = [&](std::int32_t page, std::int32_t slot, double weight) {
+            for (auto& [raised_page, applied] : sequence.recall_raised) {
+                if (raised_page != page) { continue; }
+                if (weight > applied) {
+                    sequence.recall.raise(slot, weight - applied);
+                    applied = weight;
                 }
-                if (options.kv_verify_transfers && tokens == 1) {
-                    std::fprintf(stderr, "KVMEM_RECALL decode page=%d slot=%d row=%d\n", page,
-                                 slot, row);
-                }
+                return;
+            }
+            sequence.recall.raise(slot, weight);
+            sequence.recall_raised.emplace_back(page, weight);
+        };
+        // The named rows a key-ring read-back checks, gathered first so the check waits once.
+        std::vector<std::int32_t> checked_rows, checked_pages;
+        for (const Named& d : named) {
+            if (const std::int32_t held = sequence.recall.slot_of(d.page); held >= 0) {
+                top_up(d.page, held, d.weight);
+                continue;
+            }
+            std::int32_t evicted = -1;
+            const auto slot      = sequence.recall.admit(d.page, d.weight, evicted);
+            if (slot < 0) { continue; } // a pool of stronger pages holds its slots
+            if (evicted >= 0) { retire_page(sequence, evicted); }
+            bring_back(sequence, d.page, slot);
+            // admit() applied this demand to the slot's utility; record it so a later layer's
+            // stronger demand tops the page up by the difference.
+            sequence.recall_raised.emplace_back(d.page, d.weight);
+            // The row that named this recall is read back against the slot's reference: if it
+            // does not hold the archived key, the score that recalled the page was computed
+            // against something else. Only the rows that recall are checked -- a prefill names
+            // up to 512 rows a query, and every one of them is an archive row.
+            if (options.kv_verify_transfers && !state.keyring_ref.empty()) {
+                checked_rows.push_back(d.row);
+                checked_pages.push_back(d.page);
+            }
+            if (options.kv_verify_transfers && tokens == 1) {
+                std::fprintf(stderr, "KVMEM_RECALL decode page=%d slot=%d row=%d%s\n", d.page,
+                             slot, d.row, evicted >= 0 ? " evicted" : "");
             }
         }
         if (!checked_rows.empty()) {
@@ -4036,7 +4095,8 @@ struct Executor::Impl {
         };
         for (std::uint32_t s = 0; s < options.sequences; ++s) {
             SequenceState sequence;
-            sequence.slot = s;
+            sequence.slot   = s;
+            sequence.recall = RecallPool(static_cast<std::int32_t>(pool_pages));
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 sequence.layers.push_back(layer_state(layers[i], i, s));
             }
@@ -4892,6 +4952,9 @@ struct Executor::Impl {
     void reset(std::uint32_t s) {
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
+        // The pool's pages were recalled under the old history: their table entries go back to
+        // the window's mapping before new pages of the same numbers are written into it.
+        release_recall(sequence);
         sequence.position = 0;
         sequence.context  = ngram.order != 0
                                 ? NgramContext::sequence_start(ngram, config.eos_token_id)
@@ -7542,9 +7605,20 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
             }
         }
-        // A call's recall pool holds the pages its own selections named: the table entries go back
-        // to the ring's mapping before this call's fill it again.
-        for (const Part& part : parts) { release_recall(*part.sequence); }
+        // The recall pool is LRFU: what earlier calls brought back stays resident, and its utility
+        // decays once a call so a page the selections stop naming gives its slot up. A pass with
+        // several parts of one sequence (the branch pass) is still one call's worth of decay.
+        if (kv_archive.enabled() && pool_pages != 0) {
+            std::vector<SequenceState*> settled;
+            for (const Part& part : parts) {
+                if (std::find(settled.begin(), settled.end(), part.sequence) != settled.end()) {
+                    continue;
+                }
+                settled.push_back(part.sequence);
+                part.sequence->recall.decay();
+                part.sequence->recall_raised.clear();
+            }
+        }
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();

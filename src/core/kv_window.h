@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
 #if defined(__CUDACC__)
 #    define NINFER_KV_WINDOW_HD __host__ __device__
@@ -153,9 +155,11 @@ struct KvArchive {
     // reaches the archive.
     std::int32_t first_given = 0;
 
-    [[nodiscard]] bool enabled() const noexcept { return capacity_pages > 0; }
+    [[nodiscard]] NINFER_KV_WINDOW_HD bool enabled() const noexcept {
+        return capacity_pages > 0;
+    }
     // The host page an absolute page is kept at.
-    [[nodiscard]] std::int32_t slot(std::int32_t absolute) const noexcept {
+    [[nodiscard]] NINFER_KV_WINDOW_HD std::int32_t slot(std::int32_t absolute) const noexcept {
         return absolute % capacity_pages;
     }
     // The first absolute page the ring still holds once `boundary` pages have been given to it --
@@ -163,24 +167,91 @@ struct KvArchive {
     // first_recent_page of what has been written), not what has been written: a slot is reused when
     // the page one capacity later *leaves* the window, so the retention is the archive's own last
     // `capacity_pages` pages and not the history's.
-    [[nodiscard]] std::int32_t first_held(std::int32_t boundary) const noexcept {
+    [[nodiscard]] NINFER_KV_WINDOW_HD std::int32_t first_held(std::int32_t boundary) const noexcept {
         const std::int32_t first = boundary - capacity_pages;
         return first > first_given ? first : first_given;
     }
     // Whether the page is one the archive kept and has not overwritten: a page that left the
     // window less than `capacity_pages` pages ago.
-    [[nodiscard]] bool holds(std::int32_t absolute, std::int32_t boundary) const noexcept {
+    [[nodiscard]] NINFER_KV_WINDOW_HD bool holds(std::int32_t absolute,
+                                          std::int32_t boundary) const noexcept {
         return enabled() && absolute >= first_held(boundary) && absolute < boundary;
     }
     // The absolute page a slot holds once `boundary` pages have been given to the archive, or -1
     // when the ring holds none for it. The inverse of slot() over what it holds.
-    [[nodiscard]] std::int32_t absolute_page(std::int32_t absolute_slot,
+    [[nodiscard]] NINFER_KV_WINDOW_HD std::int32_t absolute_page(std::int32_t absolute_slot,
                                              std::int32_t boundary) const noexcept {
         if (!enabled() || absolute_slot < 0 || absolute_slot >= capacity_pages) { return -1; }
         const std::int32_t last = boundary - 1;
         const std::int32_t back = (last - absolute_slot) % capacity_pages;
         const std::int32_t page = last - (back < 0 ? back + capacity_pages : back);
         return page >= first_held(boundary) ? page : -1;
+    }
+};
+
+// The recall pool's residency across calls (LRFU, the shape of libkvmem's lrfu.hpp): each slot
+// holds one archived page, and its utility is the demand the selections have shown -- raised by
+// the rank a call named the page at and decayed every call (`lambda`, the utility kept). A page
+// that arrives to a full pool takes the least useful slot only when its own demand is higher;
+// the caller then rewrites the evicted page's block table entry back to the window's mapping,
+// since the slot is about to hold the new page's KV. The slots are the indices the block table
+// names past the window's pages, so a page keeps its slot for as long as it is resident.
+struct RecallPool {
+    std::int32_t slots = 0;
+    double lambda      = 0.5; // utility kept per call (libkvmem's lrfu_lambda default)
+    std::vector<std::int32_t> page; // slot -> absolute page, -1 empty
+    std::vector<double> utility;    // slot -> decayed demand
+
+    RecallPool() = default;
+    explicit RecallPool(std::int32_t capacity, double decay = 0.5)
+        : slots(capacity > 0 ? capacity : 0),
+          lambda(decay),
+          page(std::size_t(slots), -1),
+          utility(std::size_t(slots), 0.0) {}
+
+    [[nodiscard]] std::int32_t slot_of(std::int32_t absolute) const noexcept {
+        for (std::int32_t s = 0; s < slots; ++s) {
+            if (page[std::size_t(s)] == absolute) { return s; }
+        }
+        return -1;
+    }
+    void raise(std::int32_t slot, double demand) { utility[std::size_t(slot)] += demand; }
+    void decay() noexcept {
+        for (double& u : utility) { u *= lambda; }
+    }
+    // The slot `absolute` takes: its own when it is already resident (raised by `demand`), an
+    // empty one, or the least useful one when `demand` is higher than what it holds. `evicted` is
+    // the page that slot held (-1 for an empty one); a full pool of stronger pages refuses with
+    // -1 and `evicted` left at -1.
+    std::int32_t admit(std::int32_t absolute, double demand, std::int32_t& evicted) {
+        evicted = -1;
+        if (slots <= 0) { return -1; }
+        if (const std::int32_t own = slot_of(absolute); own >= 0) {
+            raise(own, demand);
+            return own;
+        }
+        std::int32_t slot = -1;
+        for (std::int32_t s = 0; s < slots; ++s) {
+            if (page[std::size_t(s)] < 0) {
+                slot = s;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = 0;
+            for (std::int32_t s = 1; s < slots; ++s) {
+                if (utility[std::size_t(s)] < utility[std::size_t(slot)]) { slot = s; }
+            }
+            if (demand <= utility[std::size_t(slot)]) { return -1; }
+            evicted = page[std::size_t(slot)];
+        }
+        page[std::size_t(slot)]     = absolute;
+        utility[std::size_t(slot)]  = demand;
+        return slot;
+    }
+    void clear() noexcept {
+        std::fill(page.begin(), page.end(), -1);
+        std::fill(utility.begin(), utility.end(), 0.0);
     }
 };
 

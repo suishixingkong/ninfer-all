@@ -25,6 +25,7 @@ void check(bool condition, const char* message) {
 using ninfer::KvArchive;
 using ninfer::KvPageRange;
 using ninfer::KvWindow;
+using ninfer::RecallPool;
 
 constexpr std::int32_t kBlocksPerPage = 16;
 constexpr std::int32_t kPageTokens    = 64;
@@ -201,6 +202,41 @@ void check_archive(const KvWindow& window, const KvArchive& archive, std::int32_
 
 } // namespace
 
+// The recall pool's residency: pages keep their slots across calls, demand raises a slot's
+// utility, every call decays it, and a full pool only gives way to a stronger demand.
+void check_pool() {
+    RecallPool pool(3, 0.5);
+    check(pool.slot_of(10) == -1, "an empty pool holds nothing");
+    std::int32_t evicted = -99;
+    check(pool.admit(10, 1.0, evicted) == 0 && evicted == -1,
+          "the first page takes the first slot, empty");
+    check(pool.admit(20, 0.8, evicted) == 1 && evicted == -1, "pages fill the slots in order");
+    check(pool.admit(30, 0.6, evicted) == 2 && evicted == -1, "the last slot takes the last page");
+    check(pool.admit(10, 0.4, evicted) == 0 && evicted == -1,
+          "a resident page keeps its slot and is raised");
+    check(pool.admit(40, 0.1, evicted) == -1 && evicted == -1,
+          "a full pool refuses a demand below the least useful page");
+    check(pool.admit(40, 0.7, evicted) == 2 && evicted == 30,
+          "a stronger demand takes the least useful slot, evicting its page");
+    check(pool.slot_of(30) == -1 && pool.slot_of(40) == 2, "the slot names the new page");
+    // 10: 1.4 (raised twice), 20: 0.8, 40: 0.7. One call later at lambda 0.5: 0.7, 0.4, 0.35.
+    pool.decay();
+    check(pool.admit(50, 0.5, evicted) == 2 && evicted == 40,
+          "after the decay the weakest slot is the one a middling demand replaces");
+    check(pool.admit(10, 0.0, evicted) == 0, "a resident page is raised even by a demand of zero");
+    // 50: 0.5, 10: 0.7, 20: 0.4. Decay: 0.25, 0.35, 0.2 -- 20 has not been named for two calls
+    // and falls below 50, which arrived last call at a lower demand.
+    pool.decay();
+    check(pool.admit(60, 0.3, evicted) == 1 && evicted == 20,
+          "decay lets a freshly named page outrank a stronger one gone stale");
+    pool.clear();
+    check(pool.slot_of(10) == -1 && pool.slot_of(60) == -1, "a cleared pool holds nothing");
+    check(pool.admit(70, 0.1, evicted) == 0 && evicted == -1, "a cleared pool fills from slot 0");
+    // A zero-capacity pool refuses everything rather than touching a slot.
+    RecallPool empty(0);
+    check(empty.admit(1, 1.0, evicted) == -1 && evicted == -1, "a pool of no slots holds nothing");
+}
+
 int main() {    // A 256-page window keeping a 16-page prefix: the shape of a 16,384-position window.
     const KvWindow window{16, 256};
     check(window.enabled(), "a window with pages is enabled");
@@ -374,6 +410,8 @@ int main() {    // A 256-page window keeping a 16-page prefix: the shape of a 16
           "a slot names the newest page of its residue the ring holds");
     check(KvArchive{256, 16}.absolute_page(2, 30) == -1,
           "a kept-prefix page never reached the archive, so its slot holds none of it");
+
+    check_pool();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
