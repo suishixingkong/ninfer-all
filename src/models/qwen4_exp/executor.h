@@ -109,6 +109,15 @@ struct ExecutorOptions {
     // The window's kept prefix (KVMem's sink), whole pages: absolute pages [0, sink) never leave
     // the ring. Only read with kv_window_positions, and never the whole window.
     std::uint32_t kv_window_sink_positions = 0;
+    // Positions of a sequence's history the host keeps after the window drops them: 0 keeps
+    // nothing. A window is storage, not a cache, so a page leaves it for good unless the host
+    // archives it first (core/kv_window.h, KvArchive); this many positions of host memory hold the
+    // pages that left, whole 64-token pages, and nothing selects them yet -- P4a writes the
+    // archive, and a recall that reads it is the next step. Needs kv_window_positions, and at least
+    // the window's own ring, so a page the window still reads is never overwritten in the archive.
+    // Costs 22.0 KiB a position of the QSA layers' KV (docs/maintainer/qwen4-kvmem.md §12.1), and
+    // it is per sequence.
+    std::uint32_t kv_archive_positions = 0;
     // Report each streamed layer's resolve counters (calls, lookups, copies, overflow of the pool)
     // when the executor is destroyed: a diagnostic run's arithmetic, off by default because every
     // readback waits for the device.
@@ -197,6 +206,12 @@ struct ExecutorMemory {
     std::uint32_t kv_window_positions          = 0;
     std::uint32_t kv_window_sink_positions     = 0;
     std::uint32_t kv_window_storage_positions  = 0;
+    // The host archive beside the window (options.kv_archive_positions): the positions it keeps,
+    // the pages it is (whole pages), and the host bytes of the QSA layers' KV it holds, over every
+    // sequence. Zero without an archive.
+    std::uint32_t kv_archive_positions = 0;
+    std::uint32_t kv_archive_pages     = 0;
+    std::uint64_t kv_archive_bytes     = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;

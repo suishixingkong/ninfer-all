@@ -484,6 +484,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // window that does not fit streams (--kv-resident, or the automatic shortfall below).
     executor.kv_window_positions      = window;
     executor.kv_window_sink_positions = window != 0 ? kvmem_pin_positions(options.kvmem) : 0;
+    // The host archive beside the window: the pages the window drops, kept in host memory. Nothing
+    // selects from them yet, so an archiving run must answer exactly as the same run without one.
+    // Handed on even without a window, so that the executor refuses it with its own reason rather
+    // than quietly archiving nothing.
+    executor.kv_archive_positions = options.kvmem.archive_tokens;
+    // A page leaves the ring when a call enters it, and the copy that saves it is scheduled by the
+    // host, so a captured pass would replay the first call's addresses: an archiving run is eager.
+    if (executor.kv_archive_positions != 0) { executor.cuda_graphs = false; }
     executor.kv_resident = options.kv_resident_positions.value_or(0);
     executor.kv_resident_when_short =
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
@@ -684,6 +692,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                            family.c_str(), memory.kv_window_positions,
                            memory.kv_window_sink_positions, memory.kv_window_storage_positions,
                            double(memory.kv_bytes) / 1048576.0);
+    }
+    // The host archive: what the window drops is kept, and nothing recalls it yet.
+    if (const auto memory = instance->executor->memory(); memory.kv_archive_positions != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: KVMem archive of %u positions (%u pages) in host memory, %.0f MiB; "
+                           "no recall reads it yet, and its pages are saved by the host, so the run "
+                           "is eager (no CUDA Graphs)",
+                           family.c_str(), memory.kv_archive_positions, memory.kv_archive_pages,
+                           double(memory.kv_archive_bytes) / 1048576.0);
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =

@@ -10,6 +10,15 @@
 
 namespace ninfer {
 
+// An inclusive range of absolute pages; `last < first` is empty.
+struct KvPageRange {
+    std::int32_t first = 0;
+    std::int32_t last  = -1;
+
+    [[nodiscard]] bool empty() const noexcept { return last < first; }
+    [[nodiscard]] std::int32_t count() const noexcept { return empty() ? 0 : last - first + 1; }
+};
+
 /**
  * A windowed history's page mapping (Qwen4-35B-A3B: docs/maintainer/qwen4-kvmem.md §4).
  *
@@ -90,6 +99,27 @@ struct KvWindow {
     //
     // This is the gate a windowed selection applies: without it a query would score -- and the
     // attention would then read -- positions its chunk wrote after it.
+    //
+    // The absolute pages a call that writes `count` positions from `first_position` takes out of
+    // the ring: a ring slot is reused when the call writes the first position of the page landing
+    // in it, and the page it held was the one a ring earlier. A page entered by an earlier call
+    // was that call's to take out, so the range starts at the first page this call enters; the
+    // kept prefix never leaves, which bounds it below.
+    //
+    // `last < first` is an empty range (a call that fills no whole page, or one inside the prefix).
+    [[nodiscard]] KvPageRange evicted_pages(std::int32_t first_position, std::int32_t count,
+                                            std::int32_t page_tokens) const noexcept {
+        KvPageRange range{};
+        if (ring_pages() <= 0 || count <= 0 || page_tokens <= 0) { return range; }
+        const std::int32_t entered_first = (first_position + page_tokens - 1) / page_tokens;
+        const std::int32_t entered_last  = (first_position + count - 1) / page_tokens;
+        const std::int32_t evicted_first = entered_first - ring_pages();
+        range.first = evicted_first > sink_pages ? evicted_first : sink_pages;
+        range.last  = entered_last - ring_pages();
+        if (range.last < range.first) { range.last = range.first - 1; }
+        return range;
+    }
+
     [[nodiscard]] NINFER_KV_WINDOW_HD bool readable(std::int32_t physical, std::int32_t own,
                                                     std::int32_t written,
                                                     std::int32_t blocks_per_page) const noexcept {
@@ -101,6 +131,39 @@ struct KvWindow {
         std::int32_t distance = (physical - block(own, blocks_per_page)) % ring;
         if (distance < 0) { distance += ring; }
         return distance >= ahead;
+    }
+};
+
+/**
+ * The host copy of a windowed history's evicted pages (docs/maintainer/qwen4-kvmem.md §12).
+ *
+ * A window is storage, not a cache: the page a ring slot reuses is gone unless something else keeps
+ * it. This is that something -- a host ring of `capacity_pages` pages, one per plane, where the
+ * absolute page `p` lands at `slot(p) = p % capacity_pages`. It starts at the kept prefix, which
+ * never leaves the window, so only recent pages ever arrive.
+ *
+ * The archive asks nothing of the page's content: a caller copies the page's bytes out before the
+ * append that overwrites it (`KvWindow::evicted_pages` names which) and copies them back when a
+ * recall wants the page on the device again. Its ring is at least the window's, so that a page it
+ * holds is not overwritten by a page the window still reads.
+ */
+struct KvArchive {
+    std::int32_t capacity_pages = 0; // host pages, a ring over the absolute page number
+
+    [[nodiscard]] bool enabled() const noexcept { return capacity_pages > 0; }
+    // The host page an absolute page is kept at.
+    [[nodiscard]] std::int32_t slot(std::int32_t absolute) const noexcept {
+        return absolute % capacity_pages;
+    }
+    // The first absolute page still kept once `used` pages have been written.
+    [[nodiscard]] std::int32_t first_held(std::int32_t used) const noexcept {
+        const std::int32_t first = used - capacity_pages;
+        return first > 0 ? first : 0;
+    }
+    // Whether the page is one the archive kept and has not overwritten: a page that left the
+    // window less than `capacity_pages` pages ago.
+    [[nodiscard]] bool holds(std::int32_t absolute, std::int32_t used) const noexcept {
+        return enabled() && absolute >= first_held(used) && absolute < used;
     }
 };
 

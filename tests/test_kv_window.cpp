@@ -1,11 +1,14 @@
 // The windowed KV page mapping (core/kv_window.h): identity before the history overflows, a
 // bijection between the visible absolute pages and the physical pages after, the kept prefix never
-// reused, and the window sliding in whole pages.
+// reused, and the window sliding in whole pages. Then the archive beside it: which pages a call
+// takes out of the ring, and whether the bytes a page had when it left come back from the host
+// ring unchanged.
 
 #include "core/kv_window.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -19,9 +22,12 @@ void check(bool condition, const char* message) {
     }
 }
 
+using ninfer::KvArchive;
+using ninfer::KvPageRange;
 using ninfer::KvWindow;
 
 constexpr std::int32_t kBlocksPerPage = 16;
+constexpr std::int32_t kPageTokens    = 64;
 
 // `used` pages written: every page the window still holds must be reachable at its own physical
 // page, and the physical pages of the ring must be exactly the ring.
@@ -54,10 +60,119 @@ void check_window(const KvWindow& window, std::int32_t used) {
     }
 }
 
+// The history as a log: each position's bytes are `byte_of`, and a page's storage holds the 64
+// positions it covers, `kPlanes` bytes wide, and their pooled keys -- one `kKeyRow`-byte row per
+// 4-position block, `kKeyBlocks` of them. Calls of `chunk` positions write it in order; before a
+// call appends, it takes the pages it enters out of the ring into the host archive
+// (KvWindow::evicted_pages, KvArchive::slot), the KV span and the keys as the executor's two copies
+// are. Afterwards every page the window still holds must be
+// in the storage where the mapping says, and every page that left it must come back from the host
+// ring byte for byte -- except the ones the host ring itself has wrapped past.
+void check_archive(const KvWindow& window, const KvArchive& archive, std::int32_t chunk,
+                   std::int32_t positions) {
+    constexpr std::int32_t kPlanes     = 4;
+    constexpr std::int32_t kPlaneBytes = kPageTokens; // one byte a position a plane
+    constexpr std::int32_t kKeyBlocks  = kPageTokens / 4;
+    constexpr std::int32_t kKeyRow     = 8;
+    constexpr std::int32_t kKvBytes    = kPlanes * kPlaneBytes;
+    constexpr std::int32_t kPageBytes  = kKvBytes + kKeyBlocks * kKeyRow;
+    const auto byte_of = [](std::int32_t position, std::int32_t plane) {
+        return static_cast<std::uint8_t>((position * 7 + plane * 31 + 1) & 0xff);
+    };
+    const auto key_of = [](std::int32_t block, std::int32_t column) {
+        return static_cast<std::uint8_t>((block * 13 + column * 5 + 2) & 0xff);
+    };
+    const auto page_of = [](std::int32_t position) { return position / kPageTokens; };
+    std::vector<std::uint8_t> log(std::size_t(positions) * kPlanes, 0);
+    std::vector<std::uint8_t> storage(std::size_t(window.capacity_pages) * kPageBytes, 0xee);
+    std::vector<std::uint8_t> host(std::size_t(archive.capacity_pages) * kPageBytes, 0xdd);
+    std::int32_t used = 0;
+    for (std::int32_t first = 0; first < positions; first += chunk) {
+        const std::int32_t count = (positions - first < chunk) ? positions - first : chunk;
+        const KvPageRange gone   = window.evicted_pages(first, count, kPageTokens);
+        for (std::int32_t page = gone.first; page <= gone.last; ++page) {
+            if (page < window.sink_pages) { check(false, "the kept prefix never leaves the ring"); }
+            const auto slot = std::size_t(archive.slot(page)) * kPageBytes;
+            const auto from = std::size_t(window.page(page)) * kPageBytes;
+            std::memcpy(host.data() + slot, storage.data() + from, kKvBytes);
+            std::memcpy(host.data() + slot + kKvBytes, storage.data() + from + kKvBytes,
+                        kKeyBlocks * kKeyRow);
+        }
+        for (std::int32_t i = 0; i < count; ++i) {
+            const std::int32_t position = first + i;
+            for (std::int32_t b = 0; b < kPlanes; ++b) {
+                log[std::size_t(position) * kPlanes + b] = byte_of(position, b);
+                storage[std::size_t(window.page(page_of(position))) * kPageBytes + b * kPlaneBytes +
+                        position % kPageTokens] = byte_of(position, b);
+            }
+            // The block's key rows, whenever one of its positions is written.
+            const std::int32_t block = position / 4;
+            for (std::int32_t j = 0; j < kKeyRow; ++j) {
+                storage[std::size_t(window.page(page_of(position))) * kPageBytes + kKvBytes +
+                        (block % kKeyBlocks) * kKeyRow + j] = key_of(block, j);
+            }
+        }
+        used = (first + count + kPageTokens - 1) / kPageTokens;
+    }
+
+    // What the window still holds is where the mapping put it, with the bytes most recently written
+    // there: a slot reused by a page the window keeps would show an older page's bytes.
+    for (std::int32_t position = 0; position < positions; ++position) {
+        const std::int32_t page = page_of(position);
+        if (page >= used) { continue; }
+        if (page >= window.sink_pages && page < window.first_recent_page(used)) { continue; }
+        for (std::int32_t b = 0; b < kPlanes; ++b) {
+            const auto kept = storage[std::size_t(window.page(page)) * kPageBytes +
+                                      b * kPlaneBytes + position % kPageTokens];
+            if (kept != byte_of(position, b)) {
+                check(false, "a page the window holds keeps the bytes written to it");
+                break;
+            }
+        }
+    }
+    // What left it comes back from the host ring unchanged, for as long as the ring holds it: the
+    // KV span and the keys both, since a recall needs the keys to find the page at all.
+    std::int32_t checked = 0;
+    for (std::int32_t page = window.sink_pages; page < used; ++page) {
+        if (page >= window.first_recent_page(used)) { continue; }
+        if (!archive.holds(page, used)) { continue; }
+        ++checked;
+        const auto slot = std::size_t(archive.slot(page)) * kPageBytes;
+        for (std::int32_t i = 0; i < kPageTokens; ++i) {
+            const std::int32_t position = page * kPageTokens + i;
+            if (position >= positions) { break; }
+            for (std::int32_t b = 0; b < kPlanes; ++b) {
+                const auto back = host[slot + b * kPlaneBytes + i];
+                if (back != byte_of(position, b)) {
+                    check(false, "a page that left the window comes back from the archive");
+                    break;
+                }
+            }
+        }
+        for (std::int32_t blk = 0; blk < kKeyBlocks; ++blk) {
+            const std::int32_t block = page * kKeyBlocks + blk;
+            if (block * 4 >= positions) { break; }
+            for (std::int32_t j = 0; j < kKeyRow; ++j) {
+                const auto back = host[slot + kKvBytes + blk * kKeyRow + j];
+                if (back != key_of(block, j)) {
+                    check(false, "a page's pooled keys come back from the archive");
+                    break;
+                }
+            }
+        }
+    }
+    check(checked > 0, "a wrapped history leaves pages the archive keeps");
+    // Every evicted page the host ring still covers was checked; the ones past its own wrap are
+    // gone, which is the archive's budget and not a mapping error.
+    const std::int32_t kept_from =
+        archive.first_held(used) > window.sink_pages ? archive.first_held(used) : window.sink_pages;
+    const std::int32_t expected = window.first_recent_page(used) - kept_from;
+    check(checked == expected, "the archive keeps exactly the pages its ring still covers");
+}
+
 } // namespace
 
-int main() {
-    // A 256-page window keeping a 16-page prefix: the shape of a 16,384-position window.
+int main() {    // A 256-page window keeping a 16-page prefix: the shape of a 16,384-position window.
     const KvWindow window{16, 256};
     check(window.enabled(), "a window with pages is enabled");
     check(window.ring_pages() == 240, "the ring is the capacity beside the sink");
@@ -193,6 +308,37 @@ int main() {
     // Without a window the gate is the plain visible bound.
     check(none.readable(0, 1, 1, kBlocksPerPage) && !none.readable(1, 1, 1, kBlocksPerPage),
           "an unwindowed gate is the visible block count");
+
+    // The archive beside the window. A call takes out the pages it enters, whichever page of the
+    // call they belong to: the first page's only when the call starts on its boundary. The ring
+    // starts at the kept prefix, so the first page a call takes out is page 16, when page 256
+    // lands in the slot it held.
+    const auto gone = [](const KvWindow& w, std::int32_t first, std::int32_t count) {
+        return w.evicted_pages(first, count, kPageTokens);
+    };
+    check(gone(window, 0, 64).empty(), "a call inside the ring takes nothing out");
+    check(gone(window, 255 * kPageTokens, 64).empty(), "the last page before the wrap takes nothing");
+    check(gone(window, 256 * kPageTokens, 64).count() == 1 &&
+              gone(window, 256 * kPageTokens, 64).first == 16,
+          "a call that enters the first wrapping page takes out the page it lands over");
+    // Starting mid-page: the page it starts in was entered by the call before it, so only the pages
+    // after it are this call's to take out.
+    const KvPageRange mid = gone(window, 256 * kPageTokens + 100, 200); // pages 258..260 entered
+    check(mid.first == 18 && mid.last == 20, "a call from mid-page takes out the pages after it");
+    check(gone(window, 256 * kPageTokens, 160).count() == 3,
+          "a call of two and a half pages takes three out");
+
+    // A 240-page ring and 768 pages of history: one archive short of it, one long enough for all.
+    const std::int32_t positions = 768 * kPageTokens;
+    for (const std::int32_t chunk : {kPageTokens, 160, 2048}) {
+        check_archive(window, KvArchive{768}, chunk, positions); // every page that left is kept
+        check_archive(window, KvArchive{256}, chunk, positions); // the host ring wraps first
+    }
+    check(!KvArchive{0}.holds(1, 100), "an archive of no pages holds nothing");
+    check(KvArchive{768}.slot(0) == 0 && KvArchive{768}.slot(769) == 1,
+          "an absolute page lands at its own slot of the host ring");
+    check(KvArchive{256}.first_held(100) == 0 && KvArchive{256}.first_held(300) == 44,
+          "the host ring holds the pages written less its own length");
 
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

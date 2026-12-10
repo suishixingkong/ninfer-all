@@ -492,8 +492,9 @@ A 档的天花板是窗口，这是语义而不是缺陷。B 的回答是：**�
 1. **归档写入**（`executor.cpp`，`kv_cache_append` 之前）：页 `q` 落进环槽时，槽里原来是 `q - ring`；
    若 `q - ring ≥ sink` 且 `< first_recent`，先把该槽 22 KiB × 10 层拷进主机环 `slot = (q - ring) mod H`。
    触发点与 `stage()` 同构，只是方向相反；`--kvmem-verify-transfers` 的计数器加 `archived_bytes`。
-2. **归档键**（`qsa_indexer`）：`pooled` 只有环行，归档块要有自己的 key 数组 `pooled_archive[128, H*16]`，
-   `qsa_pool_kernel` 同时写两处（环行 + 归档行）。这一步不影响选择，先做可以先量键的开销。
+2. **归档键**（`qsa_indexer`）：`pooled` 只有环行，归档块要有自己的 key 数组 `pooled_archive[128, H*16]`。
+   草案是 `qsa_pool_kernel` 同时写两处；**落地改成离开环时随 KV 平面一起拷**（§12.5，键与 KV 共用
+   保留窗口）。这一步不影响选择，先做可以先量键的开销。
 3. **选择域扩到归档**（`qsa_indexer_select`）：扫环行 + 归档行，输出仍是绝对 block 号；需要一个
    `keys_block[row]` 侧表把"环行/归档行"翻译回绝对 block（设计 §6.3 已记）。归档块的 key 在主机，
    打分前要拷进器件 —— 按块预算分块拷，否则 1.25 GiB 一次进门。
@@ -520,3 +521,51 @@ A 档的天花板是窗口，这是语义而不是缺陷。B 的回答是：**�
   `--kvmem-lrfu`）。倾向先用 top-R（简单、可测）。
 
 拍板后按 P4a → P4b → P4c 推进；每一步都跑上表的验收命令，不做"感觉能跑"的结论。
+
+D4/D5/D6 已按倾向拍板：**D4 = 0**（默认关）、**D5 = 256 页**、**D6 = 只按本步 top-R**。P4a 已落地（下节）。
+
+### 12.5 P4a 落地：主机环 + 归档键（2026-12-10）
+
+**改了什么。** `src/core/kv_window.h` 加 `KvPageRange`/`KvArchive`（`evicted_pages`/`slot`/`holds`/`first_held`），
+即"哪些页离开窗口"与"主机环保留哪一段"的判定，执行器和单测用同一份代码。`executor.cpp` 的
+`archive_evicted` 在 `kv_cache_append` **之前**（同一 stream，copy 排在 append 前）把离开环的页的 KV
+平面和 `pooled` 键行一起拷进 `PinnedHostBuffer` 主机环 `slot = page % capacity_pages`。`executor.h` 加
+`--kvmem-archive`（位置数，默认 0）；`qwen4_exp_core.cpp` 接线并报内存。归档运行 **eager**（主机存页，
+不用 CUDA Graphs）——P4c 的性能项。
+
+**与 §12.2 草案的两处出入（都不是省事，是更严）：**
+
+1. §12.2 第 2 条写的是"`qsa_pool_kernel` 同时写两处"。落地改成**离开环时随 KV 平面一起拷**。原因：
+   内核双写会让一页的键在 `pool(p + capacity)` 时就被覆盖，而它的 KV 在 `evict(p + capacity)` 时才被
+   覆盖——键比 KV 早死一个环。而"离开环时一起拷"让键和 KV **共用同一个保留窗口**，召回要么两者都在、
+   要么都不在（`check_archive` 的断言就是这么写的）。
+2. 计数器从全局挪到 `LayerState`（`archive_copied_pages`/`archive_kv_bytes`/`archive_key_bytes`/
+   `archive_lost_pages`），诊断按序列汇总，且清点**所有归档的注意力状态**：10 个 QSA 层 + MTP 头 +
+   TP 兄弟（它们读同一个窗口，也都在归档）。早先的 `held=640` 是只数了主层的口径，实际是 11 份。
+   诊断行的 `positions_written` 原来报的是**页数**，改名 `write_pages` 并在每次 append 更新（不再只在
+   淘汰时），否则短历史会报 0。
+
+**实测**（V100-SXM2-16GB，UD-IQ1_S，temp=0，`--kvmem-budget 4096`，prefill chunk 1024 ⇒ 环 80 页，
+11 个注意力状态）：
+
+| 组 | prompt | write_pages | pages_copied | held_slots | kv_bytes | key_bytes | lost |
+|---|---|---|---|---|---|---|---|
+| a_off | 12,130 | — | — | — | — | — | — |
+| b_4k（归档 4K） | 12,130 | 191 | 1,221 | 704 = 11×64 | 160,038,912 | 10,002,432 | 0 |
+| c_12k（归档 12K） | 12,130 | 191 | 1,221 | 1,221 = 11×111 | 160,038,912 | 10,002,432 | 0 |
+| d_24k（归档 12K） | 24,320 | 382 | 3,323 | 2,112 = 11×192 | 435,552,256 | 27,222,016 | 0 |
+
+- **字节逐位相同**：`check_archive` 按"KV 平面跨度 + 键跨度"两段分别拷、分别回读（键按 block 粒度），
+  逐字节比对；变异测试三轮都抓到（少归档一页 / 起始页多算一页 / 键回读错一行）。
+- **与位置线性**：`kv_bytes / pages_copied = 131,072`（128 KiB/页/层）恒定，`key_bytes / pages_copied
+  = 8,192`（16 块 × 512 B）恒定；`pages_copied` 随历史页数线性（191 页历史 → 111 淘汰页，382 → 302）。
+- **两路对账**（分配 vs 拷贝，互相独立）：内存行报 94 MiB = 64 页 × 139,264 B × 11 态；拷贝侧
+  每页每层 = 131,072 + 8,192 = 139,264 B。宽度错一个平面就对不上。
+- **A 档输出位一致**：`a_off`/`b_4k`/`c_12k` 三档生成 md5 全同（`601e76ef…`），且都答对窗口内针 418273。
+  注意这三档跑在**不同执行路径**上（off 有 CUDA Graphs，开归档是 eager），一致的说服力更强。
+- **窗口外针仍 MISS**（P4a 不做召回）：`depot 91` 的针在归档开/关下都答"文本里没有"。
+- **拒绝路径**：归档小于环、无窗口，都在构造期报错并说明理由。
+- `lost_pages = 0`：主机环没在保留窗口内丢过页（容量 64 < 111 淘汰页时，被覆盖的都是环自己已过期的）。
+
+**下一步 P4b 的抓手**：`archive_page[slot]` 记着每槽是哪一页（`holds()` 给保留策略），`pooled_archive`
+存着召回要用的键，两者保留窗口一致。P4b 要动的是选择域 + `block_table` 运行期改写（§12.2 第 3、4 条）。

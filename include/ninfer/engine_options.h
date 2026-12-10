@@ -625,6 +625,11 @@ struct KvmemOptions {
     double graph_alpha = 0.2;
     std::uint32_t selected_tokens = 0; // B; zero disables KVMem
     std::uint32_t reserve_tokens = 0;  // R; also covers each prefill chunk
+    // Positions of a windowed history the host keeps after the window drops them: 0 keeps nothing.
+    // The window is storage, not a cache, so a page leaves it for good unless the host archives it
+    // first; this is that host ring's length, whole 64-token pages. Qwen4's executor writes it
+    // (docs/maintainer/qwen4-kvmem.md §12); a recall that reads it is the next step.
+    std::uint32_t archive_tokens = 0;
     // Whole-page rounding uses this backend's fixed 64-token page.
     // 0 selects unified symmetric auto for both sink and recent; positive values
     // round upward to whole 64-token pages. After normalization both hold the

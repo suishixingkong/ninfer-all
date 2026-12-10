@@ -228,6 +228,9 @@ std::string usage_text(const char* argv0) {
            "  --kvmem-query-begin N         original token Query begin; requires --kvmem-query-end\n"
            "  --kvmem-query-end N           original token Query end, exclusive\n"
            "  --kvmem-verify-transfers      native transfer correctness diagnostics\n"
+           "  --kvmem-archive N             positions of history kept in host memory after the\n"
+           "                                window drops them (default 0, off); whole 64-token\n"
+           "                                pages, at least the --kvmem-budget ring, needs a window\n"
            "  --max-context N               context ceiling in tokens (default 2048)\n"
            "  --prefill-chunk N             prefill tokens; align128, layerwise align64\n"
            "                                (default 1024; 4096 for native MoE experts\n"
@@ -556,6 +559,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         }
         if (arg == "--kvmem-verify-transfers") {
             options.kvmem.verify_transfers=true;
+            continue;
+        }
+        if (arg == "--kvmem-archive") {
+            options.kvmem.archive_tokens =
+                kvmem::CliOptions::integer(std::string(arg), value(arg), 0);
             continue;
         }
 
