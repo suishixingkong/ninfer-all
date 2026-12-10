@@ -144,6 +144,8 @@ def run_cell(args, cell):
                 command += ["--kvmem-archive", str(args.archive)]
             if args.recall:
                 command += ["--kvmem-recall", str(args.recall)]
+        if args.verify:
+            command += ["--kvmem-verify-transfers"]
         started = time.time()
         try:
             done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
@@ -166,7 +168,22 @@ def run_cell(args, cell):
             found = pattern.match(line)
             if found:
                 summary[name] = found.group(1) if not found.groups()[1:] else "".join(found.groups())
+    keyring = {"checked": 0, "bad": 0, "mismatches": []}
+    for line in output.splitlines():
+        if line.startswith("KVMEM_KEYRING_MISMATCH"):
+            keyring["mismatches"].append(line.strip())
+        found = re.match(
+            r"KVMEM_ARCHIVE .*keyring_copy=(\d+) keyring_use=(\d+) keyring_sweep=(\d+) "
+            r"keyring_checked=(\d+) keyring_bad=(\d+)", line)
+        if found:
+            keyring["copy"] = keyring.get("copy", 0) + int(found.group(1))
+            keyring["use"] = keyring.get("use", 0) + int(found.group(2))
+            keyring["sweep"] = keyring.get("sweep", 0) + int(found.group(3))
+            keyring["checked"] += int(found.group(4))
+            keyring["bad"] += int(found.group(5))
     answer = "\n".join(line for line in output.splitlines() if not LOG_LINE.match(line)).strip()
+    # A diagnostic line can end up glued into a generated line; it is not part of the answer.
+    answer = re.sub(r"KVMEM_\w+ \w+ [^\s]+ [^\s]+ [^\s]+", "", answer)
     plain = output.replace(",", " ").replace(".", " ")
     recalled = code in plain
     behind = int(round((1.0 - depth) * int(summary.get("prompt tokens", 0) or 0)))
@@ -175,6 +192,7 @@ def run_cell(args, cell):
             "prompt_tokens": int(summary.get("prompt tokens", 0) or 0),
             "max_context": int(summary.get("max context", 0) or 0),
             "prefill": summary.get("prefill", ""), "lines": lines, "wall_s": round(wall, 1),
+            "keyring": keyring,
             "answer": " ".join(answer.split())[:400]}
 
 
@@ -199,6 +217,8 @@ def main():
                         help="--kvmem-archive positions (0: off); needs a window")
     parser.add_argument("--recall", type=int, default=0,
                         help="--kvmem-recall positions (0: off); needs an archive")
+    parser.add_argument("--verify", action="store_true",
+                        help="pass --kvmem-verify-transfers and report key-ring read-backs")
     parser.add_argument("--max-new", type=int, default=160, help="generated tokens a cell")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=5400, help="per-cell seconds")
@@ -232,6 +252,14 @@ def main():
                  result["answer"][:96]), flush=True)
         if result["rc"] != 0:
             print("    rc=%d: %s" % (result["rc"], result["answer"].splitlines()[-1:]), flush=True)
+        if result.get("keyring"):
+            keyring = result["keyring"]
+            if keyring["checked"] or keyring["mismatches"]:
+                print("    keyring read-back: %d checked (copy %d / use %d / sweep %d), %d bad"
+                      % (keyring["checked"], keyring.get("copy", 0), keyring.get("use", 0),
+                         keyring.get("sweep", 0), keyring["bad"]), flush=True)
+            for line in keyring["mismatches"][:8]:
+                print("    %s" % line, flush=True)
 
     print("", flush=True)
     print("\"behind\" is how far the needle sits before the last position, which is what a window "

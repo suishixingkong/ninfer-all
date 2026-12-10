@@ -48,6 +48,15 @@ void check_window(const KvWindow& window, std::int32_t used) {
         check(window.page(p) >= 0 && window.page(p) < window.capacity_pages,
               "a page maps inside the window's storage");
     }
+    // A page's blocks sit at its own rows: `block(p * bpp + i)` is the page's first row plus the
+    // block's offset. The archive's key copy takes the page's span at `page(p)`, which is the
+    // block's row mapping -- the append writes there -- only by this.
+    for (std::int32_t p = 0; p < used; ++p) {
+        for (std::int32_t i = 0; i < 16; ++i) {
+            check(window.block(p * 16 + i, 16) == window.page(p) * 16 + i,
+                  "a page's blocks are the rows of its own physical page");
+        }
+    }
     // The recent span is a bijection onto the ring.
     std::vector<int> taken(static_cast<std::size_t>(window.capacity_pages), 0);
     for (std::int32_t p = first; p < used; ++p) {

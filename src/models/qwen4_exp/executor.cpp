@@ -792,6 +792,13 @@ struct LayerState {
     std::int32_t archive_used = 0;
     std::uint64_t archive_copied_pages = 0, archive_kv_bytes = 0, archive_key_bytes = 0,
                   archive_lost_pages = 0;
+    // Under ExecutorOptions::kv_verify_transfers: each archive slot's key rows as the eviction
+    // copied them, so a read-back at the point of use can say whether the ring still holds what
+    // was archived there. `keyring_ref_page` names the page each reference was taken for.
+    std::vector<std::byte> keyring_ref;
+    std::vector<std::int32_t> keyring_ref_page;
+    std::uint64_t keyring_copy_checked = 0, keyring_use_checked = 0, keyring_sweep_checked = 0,
+                  keyring_bad = 0;
 };
 
 struct SequenceState {
@@ -3221,9 +3228,8 @@ struct Executor::Impl {
         }
         // The host archive of the pages this layer's window drops: a ring of `kv_archive` pages a
         // plane, written before the append that overwrites a ring slot (archive_evicted). The
-        // pages' pooled keys go to `pooled`'s own ring rows, and `archive_page_memory` is the
-        // device copy of which page each slot holds, which the scoring and the row-to-block step
-        // read.
+        // pages' pooled keys go to `pooled`'s own ring rows, which the scoring reads by the
+        // archive's slot, and `archive_page` names the page each slot holds.
         if (kv_archive.enabled()) {
             state.archive_page.assign(std::size_t(kv_archive.capacity_pages), -1);
             for (std::size_t i = 0; i < planes.size(); ++i) {
@@ -3232,6 +3238,11 @@ struct Executor::Impl {
                 state.archive[i] =
                     std::make_unique<PinnedHostBuffer>(per_page * std::uint64_t(kv_archive.capacity_pages));
                 memory.kv_archive_bytes += state.archive[i]->size();
+            }
+            if (options.kv_verify_transfers) {
+                const std::uint64_t key_page = pooled_page_bytes();
+                state.keyring_ref.resize(key_page * std::uint64_t(kv_archive.capacity_pages));
+                state.keyring_ref_page.assign(std::size_t(kv_archive.capacity_pages), -1);
             }
         }
         if (stream_slots != 0) {
@@ -3319,18 +3330,49 @@ struct Executor::Impl {
     // where the sequence's position stands, and any slot taken over while it still held a page the
     // archive should have kept (a host ring shorter than the history, which loses pages a recall
     // would want). One line per sequence, zero pages and all when nothing was archived.
+    // Under kv_verify_transfers: every slot of a layer's key ring is read back and compared
+    // against the reference its eviction kept -- including the pages a selection never named.
+    // Runs from the diagnostic report, when the streams are idle.
+    void verify_keyring_sweep(LayerState& state) {
+        const std::uint64_t row     = std::uint64_t(config.indexer_head_dim) * 4;
+        const std::uint64_t key_page = pooled_page_bytes();
+        std::vector<std::byte> live(state.keyring_ref.size());
+        CUDA_CHECK(cudaMemcpy(live.data(),
+                              static_cast<const std::byte*>(state.pooled.p) +
+                                  std::uint64_t(pooled_slots) * row,
+                              live.size(), cudaMemcpyDeviceToHost));
+        for (std::size_t slot = 0; slot < state.keyring_ref_page.size(); ++slot) {
+            const std::int32_t page = state.keyring_ref_page[slot];
+            if (page < 0) { continue; }
+            const std::byte* ref = state.keyring_ref.data() + std::uint64_t(slot) * key_page;
+            const std::byte* got = live.data() + std::uint64_t(slot) * key_page;
+            if (std::memcmp(ref, got, key_page) != 0) {
+                ++state.keyring_bad;
+                std::fprintf(stderr, "KVMEM_KEYRING_MISMATCH sweep page=%d slot=%zu\n", page,
+                             slot);
+            } else {
+                ++state.keyring_sweep_checked;
+            }
+        }
+    }
+
     void report_archive() {
         if (!kv_archive.enabled()) { return; }
         for (std::size_t i = 0; i < sequences.size(); ++i) {
             std::uint64_t held = 0, copied = 0, kv_bytes = 0, key_bytes = 0, lost = 0;
+            std::uint64_t checked = 0, bad = 0, copy_checked = 0, use_checked = 0,
+                          sweep_checked = 0;
             std::int32_t written = 0;
             std::size_t states   = 0;
             // Every attention state that archives: the sparse-attention layers, their
             // tensor-parallel peers and the MTP head, which reads the same window. Summing all of
             // them keeps `held_slots` divisible by `layers` only while they agree, which is the
             // point: a shortfall is a layer whose archive is behind.
-            const auto tally = [&](const LayerState& state) {
+            const auto tally = [&](LayerState& state) {
                 if (state.archive[0] == nullptr) { return; }
+                if (options.kv_verify_transfers && !state.keyring_ref.empty()) {
+                    verify_keyring_sweep(state);
+                }
                 ++states;
                 for (const std::int32_t page : state.archive_page) {
                     if (page >= 0) { ++held; }
@@ -3340,23 +3382,36 @@ struct Executor::Impl {
                 kv_bytes += state.archive_kv_bytes;
                 key_bytes += state.archive_key_bytes;
                 lost += state.archive_lost_pages;
+                copy_checked += state.keyring_copy_checked;
+                use_checked += state.keyring_use_checked;
+                sweep_checked += state.keyring_sweep_checked;
+                checked += state.keyring_copy_checked + state.keyring_use_checked +
+                           state.keyring_sweep_checked;
+                bad += state.keyring_bad;
             };
-            for (const LayerState& state : sequences[i].layers) { tally(state); }
-            for (const auto& rank : sequences[i].rank_layers) {
-                for (const LayerState& state : rank) { tally(state); }
+            for (LayerState& state : sequences[i].layers) { tally(state); }
+            for (auto& rank : sequences[i].rank_layers) {
+                for (LayerState& state : rank) { tally(state); }
             }
             if (mtp) { tally(sequences[i].mtp); }
             std::fprintf(stderr,
                          "KVMEM_ARCHIVE seq=%zu window_positions=%u capacity_positions=%u "
                          "capacity_pages=%u held_slots=%llu layers=%zu write_pages=%d "
-                         "pages_copied=%llu kv_bytes=%llu key_bytes=%llu lost_pages=%llu\n",
+                         "pages_copied=%llu kv_bytes=%llu key_bytes=%llu lost_pages=%llu "
+                         "keyring_copy=%llu keyring_use=%llu keyring_sweep=%llu "
+                         "keyring_checked=%llu keyring_bad=%llu\n",
                          i, options.kv_window_positions, options.kv_archive_positions,
                          unsigned(kv_archive.capacity_pages),
                          static_cast<unsigned long long>(held), states, written,
                          static_cast<unsigned long long>(copied),
                          static_cast<unsigned long long>(kv_bytes),
                          static_cast<unsigned long long>(key_bytes),
-                         static_cast<unsigned long long>(lost));
+                         static_cast<unsigned long long>(lost),
+                         static_cast<unsigned long long>(copy_checked),
+                         static_cast<unsigned long long>(use_checked),
+                         static_cast<unsigned long long>(sweep_checked),
+                         static_cast<unsigned long long>(checked),
+                         static_cast<unsigned long long>(bad));
         }
     }
 
@@ -3475,6 +3530,94 @@ struct Executor::Impl {
             }
             ++state.archive_copied_pages;
         }
+        if (options.kv_verify_transfers && !state.keyring_ref.empty()) {
+            verify_keyring_copies(state, rank, gone, key_page);
+        }
+    }
+
+    // Under kv_verify_transfers: every key-ring copy of a call is read back at both ends and
+    // compared, and the source rows are kept as the slot's reference for a read-back where a
+    // selection consumes them. A mismatch means the copy moved something other than the page's own
+    // key rows; the reference is what the point-of-use check compares the live rows against. The
+    // reads are queued together and waited once -- a per-page wait drains the pipeline per page.
+    void verify_keyring_copies(LayerState& state, RankState& rank, const KvPageRange& gone,
+                               std::uint64_t key_page) {
+        const std::uint64_t row = std::uint64_t(config.indexer_head_dim) * 4;
+        const auto* const keys  = static_cast<const std::byte*>(state.pooled.p);
+        const std::size_t pages = std::size_t(gone.count());
+        std::vector<std::byte> at_source(key_page * pages), at_slot(key_page * pages);
+        for (std::size_t i = 0; i < pages; ++i) {
+            const std::int32_t page = gone.first + std::int32_t(i);
+            const auto slot         = kv_archive.slot(page);
+            CUDA_CHECK(cudaMemcpyAsync(
+                at_source.data() + std::uint64_t(i) * key_page,
+                keys + std::uint64_t(kv_window.page(page)) * key_page, key_page,
+                cudaMemcpyDeviceToHost, rank.stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                at_slot.data() + std::uint64_t(i) * key_page,
+                keys + std::uint64_t(pooled_slots) * row + std::uint64_t(slot) * key_page,
+                key_page, cudaMemcpyDeviceToHost, rank.stream));
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        for (std::size_t i = 0; i < pages; ++i) {
+            const std::int32_t page = gone.first + std::int32_t(i);
+            const auto slot         = kv_archive.slot(page);
+            const std::byte* src    = at_source.data() + std::uint64_t(i) * key_page;
+            const std::byte* dst    = at_slot.data() + std::uint64_t(i) * key_page;
+            auto* const ref = state.keyring_ref.data() + std::uint64_t(slot) * key_page;
+            if (std::memcmp(src, dst, key_page) != 0) {
+                ++state.keyring_bad;
+                std::size_t bad = 0;
+                for (std::size_t r = 0; r < key_page / row; ++r) {
+                    if (std::memcmp(src + r * row, dst + r * row, row) != 0) {
+                        bad = r;
+                        break;
+                    }
+                }
+                std::fprintf(stderr, "KVMEM_KEYRING_MISMATCH copy page=%d slot=%d row=%zu\n",
+                             page, slot, bad);
+            }
+            std::memcpy(ref, src, key_page);
+            state.keyring_ref_page[std::size_t(slot)] = page;
+            ++state.keyring_copy_checked;
+        }
+    }
+
+    // Under kv_verify_transfers: the key rows a selection just scored are read back and compared
+    // against the slots' references -- the rows the eviction copied for those pages. This is where
+    // a wrong copy, a row that drifted since, or a row-to-slot map that names the wrong page shows
+    // up as a selection that ranked something other than the archived key.
+    void verify_keyring_use(LayerState& state, RankState& rank,
+                            const std::vector<std::int32_t>& archive_rows,
+                            const std::vector<std::int32_t>& pages, std::uint64_t key_page) {
+        const std::uint64_t row = std::uint64_t(config.indexer_head_dim) * 4;
+        const auto per_page =
+            static_cast<std::int32_t>(kPagedKVPageSize / config.indexer_compress_ratio);
+        std::vector<std::byte> live(row * archive_rows.size());
+        for (std::size_t i = 0; i < archive_rows.size(); ++i) {
+            const std::byte* at = static_cast<const std::byte*>(state.pooled.p) +
+                                  (std::uint64_t(pooled_slots) + std::uint64_t(archive_rows[i])) *
+                                      row;
+            CUDA_CHECK(cudaMemcpyAsync(live.data() + std::uint64_t(i) * row, at, row,
+                                       cudaMemcpyDeviceToHost, rank.stream));
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        for (std::size_t i = 0; i < archive_rows.size(); ++i) {
+            const std::int32_t archive_row = archive_rows[i];
+            const std::int32_t page        = pages[i];
+            const std::size_t slot         = std::size_t(archive_row / per_page);
+            const std::size_t blk          = std::size_t(archive_row % per_page);
+            ++state.keyring_use_checked;
+            const std::byte* ref = state.keyring_ref.data() + std::uint64_t(slot) * key_page +
+                                   std::uint64_t(blk) * row;
+            const std::byte* got = live.data() + std::uint64_t(i) * row;
+            if (state.keyring_ref_page[slot] != page || std::memcmp(got, ref, row) != 0) {
+                ++state.keyring_bad;
+                std::fprintf(stderr,
+                             "KVMEM_KEYRING_MISMATCH use page=%d slot=%zu row=%d ref_page=%d\n",
+                             page, slot, archive_row, state.keyring_ref_page[slot]);
+            }
+        }
     }
 
     // The recall pool, which a call's selections fill: the archived pages the attention may read
@@ -3499,9 +3642,9 @@ struct Executor::Impl {
         sequence.recall.clear();
     }
 
-    void recall_named(SequenceState& sequence, RankState& rank, const Tensor& selected,
-                      const Tensor& counts, std::int32_t tokens, std::int32_t boundary,
-                      std::int32_t ring_rows) {
+    void recall_named(LayerState& state, SequenceState& sequence, RankState& rank,
+                      const Tensor& selected, const Tensor& counts, std::int32_t tokens,
+                      std::int32_t boundary, std::int32_t ring_rows) {
         if (!kv_archive.enabled() || pool_pages == 0) { return; }
         const auto rows      = static_cast<const std::int32_t*>(selected.data);
         const std::int32_t k = static_cast<std::int32_t>(config.indexer_block_budget());
@@ -3513,6 +3656,8 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(n, counts.data, std::size_t(tokens) * 4, cudaMemcpyDeviceToHost,
                                    rank.stream));
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        // The named rows a key-ring read-back checks, gathered first so the check waits once.
+        std::vector<std::int32_t> checked_rows, checked_pages;
         for (std::int32_t t = 0; t < tokens; ++t) {
             const std::int32_t count = n[t] < k ? n[t] : k;
             for (std::int32_t i = 0; i < count; ++i) {
@@ -3532,11 +3677,22 @@ struct Executor::Impl {
                 const auto slot = static_cast<std::int32_t>(sequence.recall.size());
                 sequence.recall.push_back(page);
                 bring_back(sequence, page, slot);
+                // The row that named this recall is read back against the slot's reference: if it
+                // does not hold the archived key, the score that recalled the page was computed
+                // against something else. Only the rows that recall are checked -- a prefill names
+                // up to 512 rows a query, and every one of them is an archive row.
+                if (options.kv_verify_transfers && !state.keyring_ref.empty()) {
+                    checked_rows.push_back(row - ring_rows);
+                    checked_pages.push_back(page);
+                }
                 if (options.kv_verify_transfers && tokens == 1) {
                     std::fprintf(stderr, "KVMEM_RECALL decode page=%d slot=%d row=%d\n", page,
                                  slot, row);
                 }
             }
+        }
+        if (!checked_rows.empty()) {
+            verify_keyring_use(state, rank, checked_rows, checked_pages, pooled_page_bytes());
         }
     }
 
@@ -5584,7 +5740,7 @@ struct Executor::Impl {
                                          ws, selected, counts, s, select_key_bytes, kv_window,
                                          kv_archive, nullptr, 0);
         }
-        recall_named(*part.sequence, rank, selected, counts, n,
+        recall_named(state, *part.sequence, rank, selected, counts, n,
                      kv_window.first_recent_page((static_cast<std::int32_t>(in.first) + n +
                                                   kPagedKVPageSize - 1) /
                                                  kPagedKVPageSize),

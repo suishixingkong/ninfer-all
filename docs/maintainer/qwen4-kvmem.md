@@ -633,3 +633,42 @@ kv_window.page(p)`（无窗口时恒等），长度 `reachable_pages`（位置�
 - 召回 copy 与归档 copy 同类 ⇒ **P4b 维持 eager 约束**最省事；要开图得先把两类 copy 都挪出捕获
   （`archive_evicted` 的调用点上移），那是 P4c 的性能项，不是 P4b 的正确性项。
 - **开工顺序**：先修 #4（镜像几何）与 #3 的断言，再做召回——P4b 改的是同一块几何，分开做会返工。
+
+### 12.7 键环内容回读（P4b 验收未达成的证伪实验，2026-12-10）
+
+P4b 的召回跑起来了（会点名归档页、回灌池槽、改写表），但窗口外针仍 MISS。两个候选病因：
+**键环内容不对**（拷错行 / 被覆盖 / 行→槽映射错），或**打分在长距离上点不到针的块**（P4c 的
+`--kvmem-re-rope`、LRFU 本要打的地方）。`--kvmem-verify-transfers` 下加了三类回读比对，把前者证掉。
+
+**比对的三条链**（`executor.cpp`：`verify_keyring_copies` / `verify_keyring_use` /
+`verify_keyring_sweep`）：
+
+| 链 | 比什么 | 抓什么 |
+|---|---|---|
+| 拷贝时（copy） | 归档 copy 的**两端**回读逐字节比 | 拷错行、拷错偏移、源/目标跨度错 |
+| 用点（use） | 触发召回的那一行 vs 归档时捕获的参考 | 稳定性、行→槽→页映射错（`ref_page` 一并比） |
+| 收尾（sweep） | 全环每个槽 vs 参考（含从未被点名的页） | 归档后被改写、针页这类没进 top 的行 |
+
+参考（`keyring_ref`）在归档拷贝时取自**源行**。仅靠三者还留一条缝："源行在拷贝时是否已持有该页的
+键"——由三件既有事实合拢：
+
+1. **行布局恒等式**（已钉进 `test_kv_window.cpp`）：`block(p*16+i) = page(p)*16 + i` —— copy 的源跨度
+   正是 append 写该页各块的行；
+2. **append 写在哪** 由窗口内针的端到端命中背书（打分读那些行、选块、注意力读对 KV ⇒ 答对）；
+3. **同流时序**：`archive_evicted` 的 copy 与 `qsa_indexer_append` 同在 `rank.stream`，copy 先入队
+   ⇒ 源行在拷贝时不可能已被本 call 的新块覆盖；而 `KvWindow::evicted_pages` 恰在"进入下一页"的
+   call 上触发，覆盖者只可能是该 call 自己的 append。
+
+**实测**（`tools/kvmem_needle_probe.py --verify`，16K 上下文 / 4K 窗口 / 16K 归档 / 4K 召回池，
+针在 10,100 位置外）：
+
+```
+keyring read-back: 4514 checked (copy 1814 / use 896 / sweep 1804), 0 bad
+```
+
+**结论：键环内容无罪。** 拷贝忠实、内容到用点为止未漂移、行→槽→页映射正确、全环（含从未被点名的
+针页所在槽）与归档时一致。窗口外针 MISS 的病因收敛到**选择/打分侧**：top-512 在该距离点不到针的块
+（9,100 位置外的近深度探针曾"吐出针的措辞但编造数字"——"is"与数字被块边界劈开的形态），属 P4c
+打分工作（`--kvmem-re-rope`、LRFU）的范畴。下一步可加"针块的打分排名"诊断直接看它排第几。
+
+比对全部在 `--kvmem-verify-transfers` 后面；未开时答案 md5 与 P4a 逐位一致（`601e76ef…`）。
