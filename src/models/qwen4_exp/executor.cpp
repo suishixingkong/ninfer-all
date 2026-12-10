@@ -850,6 +850,9 @@ struct PassGraphs {
     std::vector<DecodeGraphExecutable> graphs;
     const SequenceState* sequence = nullptr; // the sequence the graphs run
     std::uint32_t runs            = 0;
+    // Whether the captured body leaves pass 1 out (recall_pool_full at capture): a pool that
+    // has no free slot needs no names, and the graph must re-capture when that gate flips.
+    bool pass1_gated = false;
 };
 
 // Consecutive layers on one rank, in pass order. The first segment also embeds the tokens, the
@@ -6175,12 +6178,19 @@ struct Executor::Impl {
         const std::int32_t boundary = kv_window.first_recent_page(used);
         {
             auto scope = ws.scope();
-            // Two passes. The first scores only the archive's rows, so the pages worth recalling
-            // are named among themselves rather than crowded out by the window's nearer rows; the
+            // The first pass scores only the archive's rows, so the pages worth recalling are
+            // named among themselves rather than crowded out by the window's nearer rows; the
             // second scores the window's rows and the ones a recall brought back, which is what
             // the attention can read. Without a recall pool there is nothing to name, and the
-            // first pass would score an empty domain.
-            if (pool_pages != 0) {
+            // first pass would score an empty domain. A full pool's single-token calls skip it:
+            // their next name could at best displace a resident (RecallPool::admit refuses weaker
+            // demands), and the scoring would only re-raise pages already held. A wider call --
+            // a prompt chunk or a verification -- still names: a strong new page must reach the
+            // pool through the eviction LRFU keeps, and a draft's accept/reject reads what its
+            // own selection named.
+            const bool name_pages =
+                pool_pages != 0 && !(n == 1 && part.sequence->recall.full());
+            if (name_pages) {
                 const Tensor archived(
                     static_cast<std::byte*>(state.pooled.p) +
                         std::uint64_t(pooled_slots) * std::uint64_t(config.indexer_head_dim) * 4,
@@ -6191,13 +6201,13 @@ struct Executor::Impl {
                     track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
                     /*best_first=*/true);
             }
-        }
-        if (pool_pages != 0 && !graph_body) {
-            recall_named(state, *part.sequence, rank, named, named_counts, n, boundary, 0);
-        }
-        if (track && pool_pages != 0) {
-            report_ranks(rank, 1, in.first, n, static_cast<std::int32_t>(archive_slots), boundary,
-                         used);
+            if (name_pages && !graph_body) {
+                recall_named(state, *part.sequence, rank, named, named_counts, n, boundary, 0);
+            }
+            if (track && name_pages) {
+                report_ranks(rank, 1, in.first, n, static_cast<std::int32_t>(archive_slots),
+                             boundary, used);
+            }
         }
         {
             auto scope = ws.scope();
@@ -7673,9 +7683,15 @@ struct Executor::Impl {
     // Whether a pass over one part of `t` tokens of `sequence` (a decode step, or a verification
     // while `verifying`) runs from the graphs of `shape`, a graph per segment: false at the
     // shape's first run, else they are captured, or updated, for the sequence (PassGraphs).
-    bool bind_segments(PassGraphs& shape, SequenceState& sequence, std::int32_t t) {
+    // `pass1_gated`: whether the pool has no free slot and the body leaves pass 1 out -- the
+    // graph re-captures when that gate flips, so a pool that frees a slot gets its names back.
+    bool bind_segments(PassGraphs& shape, SequenceState& sequence, std::int32_t t,
+                       bool pass1_gated) {
         if (shape.graphs.empty() && shape.runs++ == 0) { return false; }
-        if (!shape.graphs.empty() && shape.sequence == &sequence) { return true; }
+        if (!shape.graphs.empty() && shape.sequence == &sequence &&
+            shape.pass1_gated == pass1_gated) {
+            return true;
+        }
         shape.graphs.resize(segments.size());
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
@@ -7692,7 +7708,8 @@ struct Executor::Impl {
                 shape.graphs[i].instantiate(definition);
             }
         }
-        shape.sequence = &sequence;
+        shape.sequence    = &sequence;
+        shape.pass1_gated = pass1_gated;
         return true;
     }
 
@@ -7782,9 +7799,14 @@ struct Executor::Impl {
         // The body a capture records or a graph replays: its host-scheduled transfers run outside
         // it (archive_prologue below, recall_epilogue after the loop), and qsa_part parks the
         // first selection's names for the epilogue instead of reading them back mid-layer.
+        // A pool with no free slot needs no names: pass 1 scores the archive only to fill slots,
+        // and a full pool's next name could at best displace a resident (LRFU refuses weaker
+        // demands). The gate is per sequence, checked live on the eager path and baked into the
+        // graph at capture (bind_segments re-captures when it flips).
+        const bool pass1_gated = pool_pages != 0 && first.recall.full();
         graph_body = shape != nullptr;
         if (graph_body) { archive_prologue(parts); }
-        const bool replay = shape != nullptr && bind_segments(*shape, first, t);
+        const bool replay = shape != nullptr && bind_segments(*shape, first, t, pass1_gated);
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
             if (i > 0 && segments[i - 1].rank != segment.rank) {
@@ -7810,9 +7832,9 @@ struct Executor::Impl {
         }
         // The names the body parked, recalled here so the copies and the block table's writes
         // stay outside a capture. Before the position advance: a name's absolute page is the one
-        // the body scored it at.
+        // the body scored it at. Skipped when pass 1 was gated -- the body parked no names.
         if (graph_body) {
-            recall_epilogue(parts);
+            if (!pass1_gated) { recall_epilogue(parts); }
             graph_body = false;
         }
         // A verification commits its positions later (commit()).

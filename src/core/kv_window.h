@@ -215,6 +215,14 @@ struct RecallPool {
         }
         return -1;
     }
+    // Whether every slot holds a page: a full pool's next name can only displace a resident
+    // (admit), so a caller that fills free slots may skip the scoring that names pages.
+    [[nodiscard]] bool full() const noexcept {
+        for (std::int32_t s = 0; s < slots; ++s) {
+            if (page[std::size_t(s)] < 0) { return false; }
+        }
+        return true;
+    }
     void raise(std::int32_t slot, double demand) { utility[std::size_t(slot)] += demand; }
     void decay() noexcept {
         for (double& u : utility) { u *= lambda; }
