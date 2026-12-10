@@ -204,11 +204,17 @@ def run_cell(args, cell):
     # A diagnostic line can end up glued into a generated line; it is not part of the answer.
     answer = re.sub(r"KVMEM_[A-Z]+[^\n]*", "", answer)
     # The answer only: diagnostics carry the code too (the locator prints it) and must not count.
-    plain = answer.replace(",", " ").replace(".", " ")
-    recalled = code in plain
+    # The model quotes the needle with token-level spacing ("9 9 5 9 1 2", "IMPORTANT :"), so the
+    # code's digits may carry whitespace between them; punctuation breaks the match, and a digit
+    # on either side means the match sits inside a longer number rather than naming the code.
+    recalled = re.search(r"(?<!\d)" + r"\s*".join(code) + r"(?!\d)", answer) is not None
+    generated = int(summary.get("generated", 0) or 0)
+    # A budget that ends the answer mid-quote is not a miss: the model was on its way to the code.
+    truncated = not recalled and generated >= args.max_new
     behind = int(round((1.0 - depth) * int(summary.get("prompt tokens", 0) or 0)))
     return {"tokens": tokens, "window": window, "depth": depth, "started": True,
-            "rc": done.returncode, "code": code, "recalled": recalled, "behind": behind,
+            "rc": done.returncode, "code": code, "recalled": recalled,
+            "truncated": truncated, "generated": generated, "behind": behind,
             "prompt_tokens": int(summary.get("prompt tokens", 0) or 0),
             "max_context": int(summary.get("max context", 0) or 0),
             "prefill": summary.get("prefill", ""), "lines": lines, "wall_s": round(wall, 1),
@@ -268,10 +274,14 @@ def main():
         if not result["started"]:
             print("%s  FAILED to start: %s" % (describe(cell), result["error"]), flush=True)
             continue
-        print("%s  prompt %6d tok  %5d behind  prefill %-6s %3.0f s  %-4s  %s"
+        verdict = ("HIT" if result["recalled"] else
+                   "TRUNC" if result["truncated"] else "MISS")
+        print("%s  prompt %6d tok  %5d behind  prefill %-6s %3.0f s  %-5s  %s"
               % (describe(cell), result["prompt_tokens"], result["behind"], result["prefill"],
-                 result["wall_s"], "HIT" if result["recalled"] else "MISS",
-                 result["answer"][:96]), flush=True)
+                 result["wall_s"], verdict, result["answer"][:96]), flush=True)
+        if result["truncated"]:
+            print("    the %d-token budget cut the answer off; rerun with more --max-new"
+                  % args.max_new, flush=True)
         if result["rc"] != 0:
             print("    rc=%d: %s" % (result["rc"], result["answer"].splitlines()[-1:]), flush=True)
         if result.get("ranks"):
@@ -312,7 +322,9 @@ def main():
 
     print("", flush=True)
     print("\"behind\" is how far the needle sits before the last position, which is what a window "
-          "keeps;\nMISS is the model reporting the text has no such code", flush=True)
+          "keeps;\nMISS is the model reporting the text has no such code; TRUNC is the token "
+          "budget\nending the answer first (often mid-quote of the needle), which says nothing "
+          "about the recall", flush=True)
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as out:
             json.dump({"cells": results, "args": vars(args)}, out, indent=1)
