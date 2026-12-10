@@ -569,3 +569,67 @@ D4/D5/D6 已按倾向拍板：**D4 = 0**（默认关）、**D5 = 256 页**、**D
 
 **下一步 P4b 的抓手**：`archive_page[slot]` 记着每槽是哪一页（`holds()` 给保留策略），`pooled_archive`
 存着召回要用的键，两者保留窗口一致。P4b 要动的是选择域 + `block_table` 运行期改写（§12.2 第 3、4 条）。
+
+### 12.6 `block_table` 静态性复核（P4b 开工前，2026-12-10）
+
+**今天它是什么。** 构造期一次 `copy_from_host`（`executor.cpp` 的 `allocate`）：`table[p] =
+kv_window.page(p)`（无窗口时恒等），长度 `reachable_pages`（位置可达的页数，**不是**窗口存的页数），
+**每 rank 一份、全序列共享**。读它的只有 `kv_view` → append/attention 内核的
+`paged_kv_physical_page(table, position)`。
+
+**关键性质**：窗口映射 `page(p) = p < sink ? p : sink + (p - sink) % ring` 是**纯函数**，不依赖已写页数。
+所以今天这张表永不过期、从不需要改写——"静态"是这个纯函数的结果，不是有人要求它静态。
+**召回打破它**：被召回的页不在环里，在召回池里，`table[p]` 要指向池槽，而每步的召回集合不同。
+
+**五条依赖它静态性的路径**（逐条复核）：
+
+| # | 路径 | 现状 | 表可写后 | 风险 |
+|---|---|---|---|---|
+| 1 | CUDA Graphs | 表**被读**进捕获：指针在捕获时定，**内容在重放时读** | 改写排在捕获之外即安全 | 低（且被 #2 盖住） |
+| 2 | 归档 copy 在捕获里 | `qsa_part → archive_evicted → cudaMemcpyAsync` 的源/宿地址按步变 | 捕获后重放会重复第一次的地址 | **已挡住**（P4a 强制 eager） |
+| 3 | 快照/恢复 | `copy_state` **明确跳过 KV 与 pooled**（"序列只写自己位置之后的"） | 环复用打破该前提 | 中（回滚跨度） |
+| 4 | 序列镜像（上下文缓存） | `image_regions` 取物理页**线性前缀** `plane.bytes / pages * used` | 窗口下 `used > pages` | 中：几何缺陷，今天被入口守卫挡住 |
+| 5 | 多序列批解码 | `decode(batch, tokens)` 把 N 个序列塞进一次 pass；`qsa_part` **按 part 调**（各自 KV 平面），但表传共享的 `rank.block_table.p` | 召回集合是每序列的 | 中：表按序列拆（内存可忽略） |
+
+**逐条展开**
+
+1. **图捕获**（`bind_segments`）：图绑定到一个序列（`shape.sequence == &sequence`），换序列就重捕获。
+   `decode_graph` 只在 `t == 1`、`verify_graph` 只在 `parts.size() == 1` —— **图从不批处理多序列**。
+   表的指针进图、内容不进图。所以"表内容可写"本身不破坏图；破坏图的是 #2 的地址。
+2. **归档 copy**：`archive_evicted` 在 `qsa_part` 里，而 `qsa_part` 在捕获区间内。copy 的地址按被淘汰的
+   页变 ⇒ 捕获后重放会重复第一次的地址。这正是 P4a 构造期 `if (options.cuda_graphs) throw` 的理由。
+   P4b 的召回 copy（主机环 → 器件池）同类，地址也按步变。**结论：归档与召回都是"主机调度的传输"，
+   要一起留在捕获外；沿用 P4a 的 eager 约束则 #1 不存在。**
+3. **快照**：`copy_state` 注释明说"paged KV 与 pooled keys 原地不动，因为序列只写自己位置之后的"。
+   窗口下环槽会复用：回滚跨度 ≥ `ring_pages` 页（4K 窗口 = 5,120 位置；32K 默认 ≈ 33,792 位置）就会让
+   快照点之前的页被覆盖，`restore` 后读到别的页。**实际影响**：`forward_branches`/草稿回滚都是几个
+   token，远小于环；但 `forward_branches` 的 `lengths` 若出现长分支就会踩到。**处置**：`restore` 加
+   "回滚跨度 < 环"断言，或让 `copy_state` 一并带上 KV。
+4. **序列镜像（几何缺陷，今天到不了；P4b 前修）**：`image_regions` 的 `attention` lambda 推 `plane.p` 与
+   `plane.bytes / pages * used` —— 物理页的**线性前缀**。窗口下 `used`（历史页数，12K prompt = 190）
+   远超 `pages`（环，4K 窗口 = 80）⇒ 拷贝长度会**超过平面大小**；即使不越界，物理序 ≠ 绝对序，导出的
+   是乱序页。`pooled` 同理（环行的线性前缀）。`image_bytes()` 用同一式子算大小，1M 上下文会报 22 GiB
+   的错误数字。无窗口时 `pages == reachable_pages`、物理序即绝对序，所以这一段只在窗口下坏。
+   **今天到不了**：两个入口都有互斥 —— CLI 抛错（`apps/cli/options.cpp:962` "KVMem owns sparse history
+   and cannot use hybrid prefix caching"，连 `--cuda-memory-policy strict/mixed` 一起拒），
+   serve 直接关掉缓存（`src/serve/serve_options.cpp:2557` `context_cache.enabled = false`）。
+   **但守卫在两处选项解析里，执行器自己没有**：`image_bytes`/`save_image` 一旦被库嵌入方在窗口 +
+   `context_cache.enabled` 下调用就是器件越界读。**处置**：执行器按绝对页序 `kv_window.page(p)` 逐页
+   导出（pooled 逐行 `kv_window.block(b)`），或在窗口下直接拒绝 `save_image`。P4b 会改同一块几何，
+   一起做。
+5. **多序列**：`run_mixer` 按 part 调 `qsa_part`，每 part 自己的 `state`/KV 平面；表却传共享的
+   `rank.block_table.p`。今天共享是对的（纯函数）；召回后每序列的召回集合不同 ⇒ 表要按序列拆。
+   内存 `reachable_pages × 4 B` × 序列数 = 1M 位置下 **62.5 KB/序列**，可忽略。TP 下每 rank 同样一份、
+   同样改写。**先例**：流式层的 `state.map.table` 就是每序列每层、每步由 `kv_stream_resolve` 改写的表
+   —— §12.2 第 4 条说的"沿用 kv_stream 的形态"指的就是它。
+
+**对 P4b 的结论**
+
+- 表改成**每序列**（`sequence.block_table`，或按 part 传），内容按步改写为召回集合；改写排在 pass
+  之前、捕获之外。
+- 召回池建议**接在每序列 KV 平面的尾部**（物理下标 `pages + slot`），这样表仍只是"绝对页 → 物理页
+  下标"的纯下标，注意力/append 内核**零改动**；否则要给内核加"这页在池里"的旁表。代价：`plane.bytes /
+  pages` 的三处（`image_regions`、`archive_evicted`、`kv_view`）要改成显式 `per_page`。
+- 召回 copy 与归档 copy 同类 ⇒ **P4b 维持 eager 约束**最省事；要开图得先把两类 copy 都挪出捕获
+  （`archive_evicted` 的调用点上移），那是 P4c 的性能项，不是 P4b 的正确性项。
+- **开工顺序**：先修 #4（镜像几何）与 #3 的断言，再做召回——P4b 改的是同一块几何，分开做会返工。
