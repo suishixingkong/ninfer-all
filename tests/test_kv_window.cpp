@@ -42,6 +42,12 @@ void check_window(const KvWindow& window, std::int32_t used) {
     for (std::int32_t p = 0; p < window.sink_pages; ++p) {
         check(window.page(p) == p, "a kept prefix page keeps its physical page");
     }
+    // Every absolute page maps inside the storage. The sequence image takes one region per
+    // resident page at `page(p) * per_page`, which is bounded only by this.
+    for (std::int32_t p = 0; p < used; ++p) {
+        check(window.page(p) >= 0 && window.page(p) < window.capacity_pages,
+              "a page maps inside the window's storage");
+    }
     // The recent span is a bijection onto the ring.
     std::vector<int> taken(static_cast<std::size_t>(window.capacity_pages), 0);
     for (std::int32_t p = first; p < used; ++p) {

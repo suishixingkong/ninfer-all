@@ -761,6 +761,9 @@ struct KvPlane {
     std::unique_ptr<PinnedHostBuffer> host;
     void* p             = nullptr;
     std::uint64_t bytes = 0;
+    // One page's bytes of this plane. `bytes` is the whole storage, which a windowed history may
+    // extend past its ring (the recall pool, P4b), so nothing divides `bytes` by the page count.
+    std::uint64_t per_page = 0;
 };
 
 // One sequence's mutable state of one layer, on that layer's device.
@@ -3160,7 +3163,8 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < planes.size(); ++i) {
             if (planes[i].first == 0) { continue; }
             KvPlane& plane = state.kv[i];
-            plane.bytes    = kv_plane_bytes(i, kPagedKVPageSize, pages, heads);
+            plane.per_page = kv_plane_bytes(i, kPagedKVPageSize, 1, heads);
+            plane.bytes    = plane.per_page * pages;
             if (stream_slots != 0) {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
@@ -3357,7 +3361,7 @@ struct Executor::Impl {
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 const KvPlane& plane = state.kv[i];
                 if (plane.p == nullptr) { continue; }
-                const std::uint64_t per_page = plane.bytes / pages;
+                const std::uint64_t per_page = plane.per_page;
                 CUDA_CHECK(cudaMemcpyAsync(
                     static_cast<std::byte*>(rank.kv_staging[i].p) + from * per_page,
                     static_cast<const std::byte*>(plane.p) + from * per_page, (to - from) * per_page,
@@ -3403,7 +3407,7 @@ struct Executor::Impl {
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 const KvPlane& plane = state.kv[i];
                 if (plane.p == nullptr || state.archive[i] == nullptr) { continue; }
-                const std::uint64_t per_page = plane.bytes / pages;
+                const std::uint64_t per_page = plane.per_page;
                 CUDA_CHECK(cudaMemcpyAsync(
                     static_cast<std::byte*>(state.archive[i]->data()) +
                         std::uint64_t(slot) * per_page,
@@ -9423,6 +9427,21 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp restore: the snapshot holds no state");
         }
         SequenceState& sequence = sequences.at(s);
+        // A snapshot keeps the recurrent state and not the paged KV, because a sequence only
+        // writes at or past its own position. A window's ring reuses slots, so that holds only
+        // while the sequence has not advanced a whole ring since the snapshot: past that the pages
+        // the snapshot reads are gone, and a restore would read newer pages under older positions.
+        if (kv_window.enabled() && sequence.position > from.position) {
+            const std::uint64_t span = sequence.position - from.position;
+            const std::uint64_t ring =
+                std::uint64_t(kv_window.ring_pages()) * kPagedKVPageSize;
+            if (span >= ring) {
+                throw std::invalid_argument(
+                    "qwen4_exp restore: a rollback of " + std::to_string(span) +
+                    " positions spans a windowed ring of " + std::to_string(ring) +
+                    ", and the snapshot keeps no KV");
+            }
+        }
         copy_state(sequence, const_cast<SequenceSnapshot&>(from), false);
         sequence.position = from.position;
         sequence.context  = from.context;
@@ -9456,13 +9475,48 @@ struct Executor::Impl {
         const std::uint64_t used =
             (std::uint64_t(position) + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::uint64_t blocks = position / config.indexer_compress_ratio;
-        const auto attention       = [&](const LayerState& state, std::size_t rank) {
+        // The absolute pages the history still holds, in order. Without a window that is every
+        // page below `used` and they are in order in the buffer; with one it is the kept prefix
+        // plus the recent span, and the buffer holds them wherever the ring maps them.
+        std::vector<std::int32_t> resident;
+        resident.reserve(std::size_t(used));
+        {
+            const auto first = kv_window.enabled()
+                                   ? kv_window.first_recent_page(static_cast<std::int32_t>(used))
+                                   : static_cast<std::int32_t>(used);
+            for (std::int32_t p = 0; p < static_cast<std::int32_t>(used); ++p) {
+                if (p < kv_window.sink_pages || p >= first) { resident.push_back(p); }
+            }
+        }
+        const auto attention = [&](const LayerState& state, std::size_t rank) {
+            if (!kv_window.enabled()) {
+                for (const KvPlane& plane : state.kv) {
+                    if (plane.p == nullptr) { continue; }
+                    out.push_back({plane.p, std::size_t(plane.per_page * used), rank});
+                }
+                out.push_back(
+                    {state.pooled.p, std::size_t(config.indexer_head_dim) * 4 * blocks, rank});
+                return;
+            }
+            // A windowed history is not in absolute order in its buffer, and the pages the ring
+            // has wrapped past are not there at all (the host archive has them, and an image does
+            // not carry it): the image is the resident pages in absolute order, one region each.
             for (const KvPlane& plane : state.kv) {
                 if (plane.p == nullptr) { continue; }
-                out.push_back({plane.p, std::size_t(plane.bytes / pages * used), rank});
+                for (const std::int32_t p : resident) {
+                    out.push_back({static_cast<std::byte*>(plane.p) +
+                                       std::uint64_t(kv_window.page(p)) * plane.per_page,
+                                   std::size_t(plane.per_page), rank});
+                }
             }
-            out.push_back(
-                {state.pooled.p, std::size_t(config.indexer_head_dim) * 4 * blocks, rank});
+            const std::uint64_t key_page =
+                std::uint64_t(config.indexer_head_dim) * 4 *
+                (kPagedKVPageSize / config.indexer_compress_ratio);
+            for (const std::int32_t p : resident) {
+                out.push_back({static_cast<std::byte*>(state.pooled.p) +
+                                   std::uint64_t(kv_window.page(p)) * key_page,
+                               std::size_t(key_page), rank});
+            }
         };
         std::size_t kept = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -9644,7 +9698,9 @@ struct Executor::Impl {
 
     // Copies the recurrent state between a sequence and a snapshot on the layers' streams, and
     // waits for the copies: the paged KV and the indexer's pooled keys stay where they are, since
-    // a sequence only writes positions at or past its own. The MTP block's tail and kept stack
+    // a sequence only writes positions at or past its own. A window's ring reuses slots, so a
+    // restore is only sound while the sequence has not advanced a whole ring since the snapshot
+    // (restore checks). The MTP block's tail and kept stack
     // go with them.
     void copy_state(SequenceState& sequence, SequenceSnapshot& snapshot, bool save) {
         const auto copy = [&](void* live, DeviceBuffer& kept, cudaStream_t stream) {
