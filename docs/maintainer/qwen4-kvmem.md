@@ -751,3 +751,41 @@ pass2 2579/3608——与 per-call 重灌时代的 2611/4936、2608/3608 对齐�
   prompt、temperature 0、多跑答案不同；疑似 top-512 边界 tie 抖动经注意力集改变首 token）。
   该问题独立于 LRFU，值得单独查（疑点：split-select 的原子计数、`--max-new` 与轨迹的诡异相关）。
 - 后续：拷贝出捕获重开 CUDA Graphs（+21%）、pass 1 门控、大归档分层粗筛 → 1M/512K 的 T4 格。
+
+### 12.11 拷贝出捕获、重开 CUDA Graphs（P4c 第二刀，2026-12-11）
+
+§12.6 结论"归档与召回都是主机调度的传输，要一起留在捕获外"落地。三件事：
+
+**1. 归档拷贝上移到 pass 序言**（`archive_prologue`）。被淘汰的页集合和拷贝地址只依赖调用的
+位置范围 `(first, count)`——`kv_window.evicted_pages` 与 `kv_archive.slot` 都是绝对页的纯函数，
+不依赖任何核输出。所以可以在 pass 体（捕获/重放）之前一次性把所有层的淘汰拷贝排上流。
+捕获体内的 `qsa_part` 在 `graph_body` 时跳过 `archive_evicted`（否则重放会重复第一次的地址）；
+eager 体（预填、span）保留原位的调用。
+
+**2. decode 的召回决策挪到 pass 尾声**（`recall_epilogue`）。pass 1 的选行写进旁置的
+`selected_named`/`counts_named`（固定地址，捕获安全），pass 2 仍写 `selected` 给注意力。
+尾声一次批量 D2H + 一次 wait 后逐层 `recall_apply`（LRFU + bring_back + 表项写回都在捕获外）。
+**语义**：decode 步（t==1）的注意力读的是前一步尾声留下的池——LRFU 驻留使同一页逐步被反复点名
+时零拷贝，新页迟一步可见。预填（t>1）保持同步召回（点名层自己的注意力就能读到新页）。
+verify（speculative 的 accept/reject 需要同步语义）在有召回池时**不用图**。
+
+**3. 重开图**。删掉 `qwen4_exp_core.cpp` 的 `executor.cuda_graphs = false` 和构造期的 throw。
+归档拷贝和召回拷贝都在捕获外了。草稿链的 `mtp_pass` 到达 `qsa_part`，归档开启时草稿也 eager。
+
+**实测**（V100，msg.json 12,130 tok，16K/4K 格，64 decode token，3 次取中位）：
+
+| 配置 | eager | CUDA Graphs | Δ |
+|---|---|---|---|
+| 窗口 + 归档（无召回） | 91.2 tok/s | **123.3 tok/s** | **+35%** |
+| 窗口 + 归档 + 召回 | 65.6 tok/s | 64.2 tok/s | ≈0（尾声开销抵消了图收益） |
+
+对照：LRFU 时代的 eager 归档（无召回）是 83.4 tok/s（`lrfu_md5`），现在图路径 **123.3 ≈ +48%**。
+无召回路径答案 md5 仍 `601e76ef…`（图与 eager 逐位一致）。
+
+召回路径的图收益被两件事吃掉：(a) MTP 草稿的 verify 步（t>1）在有池时不开图；(b) 尾声的
+host 解析。批量 D2H 已把逐层 40 次 wait 收成 1 次（59→64 tok/s），但 verify 不开图意味着
+speculative 路径的主体仍是 eager。**下一步的 pass 1 门控**（池满且无淘汰时跳过打分）才是
+召回路径的主要税。
+
+**验收**：单测绿；无召回 md5 中立；T4 16K 格 HIT（针在窗口外 14,763）；T4 65K 格 37.8K 深
+HIT（窗口外）；65K 56.8K 深仍受贪心解码非确定性影响（§12.10 遗留，非本刀回归）。

@@ -964,6 +964,12 @@ struct RankState {
     float* route_shared     = nullptr;
     std::int32_t* selected  = nullptr;
     std::int32_t* counts    = nullptr;
+    // Pass 1's selection of a graph-body pass (graph_body): where the archived rows' names land
+    // while pass 2 takes `selected`/`counts` for the attention. The epilogue's recall_named reads
+    // them back after the pass, so a captured pass keeps the names without a mid-body wait. Same
+    // shape as `selected`/`counts`; unused without a recall pool.
+    std::int32_t* selected_named = nullptr;
+    std::int32_t* counts_named   = nullptr;
     std::int32_t* route_ids = nullptr; // a tensor-parallel rank's routes; rank 0 records its own
     std::int32_t* lanes     = nullptr; // LoopCD: each column's sequence slot
     void* rows              = nullptr; // staged n-gram rows
@@ -1174,6 +1180,13 @@ struct Executor::Impl {
     // its last layer, a sparse-attention one, runs only what the sequence keeps -- the KV append
     // and the indexer's append -- and neither its attention, its experts nor the head run.
     bool kv_only_pass = false;
+    // A pass whose body a CUDA Graph captures or replays (pass's decode_graph/verify_graph). The
+    // host-scheduled transfers of the archive and the recall pool are decided per call and would
+    // replay the first call's addresses, so they run outside the body: the archive's evictions in
+    // a prologue of the pass, the recall's brings in its epilogue. Inside the body qsa_part leaves
+    // the evictions to that prologue and parks the first selection's names for the epilogue
+    // instead of reading them back mid-layer (a wait is illegal in a capture).
+    bool graph_body = false;
     // The text layers whose experts the pass's wide calls may copy ahead into the slot pools:
     // layers.size(), or one fewer while no call of the last layer runs.
     std::size_t pooled_end = ~std::size_t{0};
@@ -1610,14 +1623,10 @@ struct Executor::Impl {
             kv_archive                  = KvArchive{capacity, kv_window.sink_pages};
             memory.kv_archive_positions = options.kv_archive_positions;
             memory.kv_archive_pages     = std::uint32_t(capacity);
-            // A page is taken out of the ring when a call enters it, which is a host decision about
-            // where the copy goes: a captured pass would replay the first call's addresses. So the
-            // archive runs eagerly, and the engine turns the graphs off before it gets here.
-            if (options.cuda_graphs) {
-                throw std::invalid_argument(
-                    "qwen4_exp: the host archive is scheduled by the host, so it runs without CUDA "
-                    "Graphs (--no-cuda-graph)");
-            }
+            // A page is taken out of the ring when a call enters it, which is a host decision
+            // about where the copy goes. A captured pass would replay the first call's addresses,
+            // so the copies run in a prologue of the pass and the recall's brings in its epilogue
+            // (graph_body): the graphs stay on, and only the transfers leave the body.
         }
         if (options.kv_recall_positions != 0) {
             if (!kv_archive.enabled()) {
@@ -2863,6 +2872,11 @@ struct Executor::Impl {
                 {reinterpret_cast<void**>(&rank.selected),
                  std::uint64_t(config.indexer_block_budget()) * t * 4},
                 {reinterpret_cast<void**>(&rank.counts), t * 4},
+                // Pass 1's names of a graph-body pass, the same shape: with a recall pool the
+                // first selection must outlive the second's use of `selected`.
+                {reinterpret_cast<void**>(&rank.selected_named),
+                 pool_pages != 0 ? std::uint64_t(config.indexer_block_budget()) * t * 4 : 0},
+                {reinterpret_cast<void**>(&rank.counts_named), pool_pages != 0 ? t * 4 : 0},
                 {reinterpret_cast<void**>(&rank.route_ids),
                  std::uint64_t(config.num_experts_per_tok) * t * 4},
                 {reinterpret_cast<void**>(&rank.lanes), contrasts() ? t * 4 : 0},
@@ -3598,6 +3612,27 @@ struct Executor::Impl {
         rank.kv_staged = &state;
     }
 
+    // The archive's evictions of a whole pass, before its body runs (or is captured): the pages the
+    // call's position range pushes out of the window, for every layer of every part. The set and
+    // the copy addresses follow from (first, count) alone -- no kernel says where a page goes -- so
+    // this is the one place the copies can run beside a captured body. A capture would replay the
+    // first call's addresses, which is why the body itself leaves the evictions to this prologue
+    // whenever `graph_body` is set. An eager body (a prompt chunk, a span) keeps its own call in
+    // qsa_part, ordered against its own append.
+    void archive_prologue(std::span<const Part> parts) {
+        if (!kv_archive.enabled()) { return; }
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            for (const Part& part : parts) {
+                const std::uint32_t first = part.sequence->position + part.offset;
+                each_part(*part.sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
+                    RankBinding bind(device, r);
+                    archive_evicted(state, ranks[r], [&](std::size_t p) { return state.kv[p].p; },
+                                    first, part.count);
+                });
+            }
+        }
+    }
+
     // Before a call appends its positions: the ring slots it enters hold the pages that are leaving
     // the window right now, and the host archive keeps them (KvArchive): their KV planes and their
     // pooled keys. `base(i)` is the plane buffer the append writes into -- the device pages, a
@@ -3859,9 +3894,17 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(n, counts.data, std::size_t(tokens) * 4, cudaMemcpyDeviceToHost,
                                    rank.stream));
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        // What the call demands of each named page: the weight of its best row in the call's
-        // best-first selections (rows come ordered by score), gathered per page so one page is
-        // admitted or raised once. What the pool does with the demands is LRFU's (RecallPool).
+        recall_apply(state, sequence, rank, tokens, boundary, ring_rows);
+    }
+
+    // What the call demands of each named page, from `recall_rows`'s just-read names: the weight
+    // of its best row in the call's best-first selections (rows come ordered by score), gathered
+    // per page so one page is admitted or raised once. What the pool does with the demands is
+    // LRFU's (RecallPool). The reads that filled `recall_rows` waited already.
+    void recall_apply(LayerState& state, SequenceState& sequence, RankState& rank,
+                      std::int32_t tokens, std::int32_t boundary, std::int32_t ring_rows) {
+        const std::int32_t k = static_cast<std::int32_t>(config.indexer_block_budget());
+        auto* const n        = recall_rows.data() + std::size_t(tokens) * std::size_t(k);
         struct Named {
             std::int32_t page, row;
             double weight;
@@ -3938,6 +3981,76 @@ struct Executor::Impl {
         }
         if (!checked_rows.empty()) {
             verify_keyring_use(state, rank, checked_rows, checked_pages, pooled_page_bytes());
+        }
+    }
+
+    // The names a graph-body pass parked in `selected_named`/`counts_named` (qsa_part), read back
+    // after the body: a name's bring and the block table's writes are host-scheduled, and a
+    // capture would replay the first call's addresses. They settle the pool the *next* call reads
+    // -- a decode step's own attention sees what its predecessors' epilogues left resident (LRFU
+    // holds the pages a step keeps naming), which is why the graph path may wait until here. An
+    // eager body recalls before its second selection instead (qsa_part), so a prompt chunk's own
+    // attention sees the page it named. Runs before the pass's position advance, so a name's
+    // absolute page is the one the body scored it at. Every rank's names are queued for read-back
+    // first and waited once -- a wait per layer drains the pipeline per layer.
+    void recall_epilogue(std::span<const Part> parts) {
+        if (!kv_archive.enabled() || pool_pages == 0) { return; }
+        const auto k = static_cast<std::int32_t>(config.indexer_block_budget());
+        struct Slot {
+            LayerState* state;
+            SequenceState* sequence;
+            RankState* rank;
+            std::int32_t tokens, boundary, ring_rows;
+            std::size_t at; // offset of the names in the read-back buffer, in bytes
+        };
+        std::vector<Slot> slots;
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            for (const Part& part : parts) {
+                const std::uint32_t first = part.sequence->position + part.offset;
+                const auto n              = part.count;
+                const std::int32_t used   = (static_cast<std::int32_t>(first) + n +
+                                           kPagedKVPageSize - 1) /
+                                          kPagedKVPageSize;
+                const std::int32_t boundary = kv_window.first_recent_page(used);
+                each_part(*part.sequence, i,
+                          [&](std::size_t r, const LayerPlan& plan, LayerState& state) {
+                              if (!plan.qsa || state.archive[0] == nullptr) { return; }
+                              RankState& rank = ranks[r];
+                              if (rank.selected_named == nullptr) { return; }
+                              slots.push_back({&state, part.sequence, &rank, n, boundary, 0, bytes});
+                              bytes += std::size_t(k) * std::size_t(n) * 4 +
+                                       std::size_t(n) * 4;
+                          });
+            }
+        }
+        if (slots.empty()) { return; }
+        std::vector<std::byte> readback(bytes);
+        for (const Slot& slot : slots) {
+            const auto rows = static_cast<const std::int32_t*>(slot.rank->selected_named);
+            auto* const at  = readback.data() + slot.at;
+            const std::size_t row_bytes = std::size_t(k) * std::size_t(slot.tokens) * 4;
+            CUDA_CHECK(cudaMemcpyAsync(at, rows, row_bytes, cudaMemcpyDeviceToHost,
+                                       slot.rank->stream));
+            CUDA_CHECK(cudaMemcpyAsync(at + row_bytes, slot.rank->counts_named,
+                                       std::size_t(slot.tokens) * 4, cudaMemcpyDeviceToHost,
+                                       slot.rank->stream));
+        }
+        // One wait for every rank's names: the copies above run on each rank's stream, so the
+        // wait goes on the stream that issued the last of them (they share the read-back's
+        // completion on a single-device run, and a rank's apply follows its own stream).
+        for (auto& rank : ranks) {
+            RankBinding bind(device, rank.rank);
+            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        }
+        for (const Slot& slot : slots) {
+            const auto row_bytes = std::size_t(k) * std::size_t(slot.tokens) * 4;
+            recall_rows.resize(row_bytes / 4 + std::size_t(slot.tokens));
+            std::memcpy(recall_rows.data(), readback.data() + slot.at, row_bytes);
+            std::memcpy(recall_rows.data() + row_bytes / 4, readback.data() + slot.at + row_bytes,
+                        std::size_t(slot.tokens) * 4);
+            recall_apply(*slot.state, *slot.sequence, *slot.rank, slot.tokens, slot.boundary,
+                         slot.ring_rows);
         }
     }
 
@@ -5981,8 +6094,13 @@ struct Executor::Impl {
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
-        archive_evicted(state, rank, [&](std::size_t i) { return state.kv[i].p; }, in.first,
-                        static_cast<std::int32_t>(n));
+        // A graph body takes its evictions from the pass's prologue (archive_prologue): the copy
+        // set is a function of the call's position range, and a capture would replay the first
+        // call's addresses. An eager body keeps its own copy, ordered against its own append.
+        if (!graph_body) {
+            archive_evicted(state, rank, [&](std::size_t i) { return state.kv[i].p; }, in.first,
+                            static_cast<std::int32_t>(n));
+        }
         ops::kv_cache_append(ko, v3, positions, cache, s);
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         // The selection's domain: the window's rows and, past them, the archived pages' rows at
@@ -6036,6 +6154,15 @@ struct Executor::Impl {
         Tensor selected(rank.selected, DType::I32,
                         {static_cast<std::int32_t>(config.indexer_block_budget()), n});
         Tensor counts(rank.counts, DType::I32, {n});
+        // Pass 1's names of a graph-body pass land beside `selected`: pass 2 takes `selected` for
+        // the attention, and the epilogue's recall_named reads the names back after the body --
+        // a wait inside a capture is illegal, and the bring a name asks for is outside it either
+        // way. An eager body names into `selected` and recalls them before pass 2, as it always
+        // has, so a prompt chunk's own attention sees the page its selection named.
+        const bool defer_names = graph_body && pool_pages != 0;
+        Tensor named(defer_names ? rank.selected_named : rank.selected, DType::I32,
+                     {static_cast<std::int32_t>(config.indexer_block_budget()), n});
+        Tensor named_counts(defer_names ? rank.counts_named : rank.counts, DType::I32, {n});
         // The rank diagnostic's read of the scoring keys: the widest domain the two passes score.
         const bool track = options.kv_track_block_last >= options.kv_track_block_first;
         const std::uint64_t score_bytes =
@@ -6059,14 +6186,14 @@ struct Executor::Impl {
                         std::uint64_t(pooled_slots) * std::uint64_t(config.indexer_head_dim) * 4,
                     DType::FP32, {di, static_cast<std::int32_t>(archive_slots)});
                 ops::qsa_indexer_select_rows(
-                    index, first, iw, config.rms_norm_eps, yarn, archived, ws, selected, counts, s,
-                    select_key_bytes, kv_window, kv_archive, nullptr, 0,
+                    index, first, iw, config.rms_norm_eps, yarn, archived, ws, named, named_counts,
+                    s, select_key_bytes, kv_window, kv_archive, nullptr, 0,
                     track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
                     /*best_first=*/true);
             }
         }
-        if (pool_pages != 0) {
-            recall_named(state, *part.sequence, rank, selected, counts, n, boundary, 0);
+        if (pool_pages != 0 && !graph_body) {
+            recall_named(state, *part.sequence, rank, named, named_counts, n, boundary, 0);
         }
         if (track && pool_pages != 0) {
             report_ranks(rank, 1, in.first, n, static_cast<std::int32_t>(archive_slots), boundary,
@@ -7598,6 +7725,7 @@ struct Executor::Impl {
     // decode step or a verification of up to kVectorTokens tokens, runs from its shape's graphs.
     void pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
               std::uint32_t logit_rows) {
+        graph_body = false;
         const auto t = static_cast<std::int32_t>(tokens.size());
         for (const Part& part : parts) {
             if (part.sequence->position + part.offset + std::uint32_t(part.count) >
@@ -7633,11 +7761,17 @@ struct Executor::Impl {
         // Staged misses keep disk experts' decode and verification free of host synchronization.
         const bool host_free = !stream || misses;
         // A K/V-only pass runs eagerly: the decode graphs end in the head.
+        // A recall pool's mid-layer readback of its names is a wait, which a capture forbids, so
+        // a verification (a draft's accept/reject needs the page its own selection named) stays
+        // eager while one is on; a decode step defers its names to the pass's epilogue and graphs.
+        const bool track_diag =
+            options.kv_track_block_last >= options.kv_track_block_first;
         const bool decode_graph = options.cuda_graphs && t == 1 && host_free && !verifying &&
                                   branch_origin == nullptr && !kv_only_pass &&
-                                  !(config.hc_prefill_inject && prompt_pass);
+                                  !(config.hc_prefill_inject && prompt_pass) && !track_diag;
         const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
-                                  host_free && t <= kVectorTokens && branch_origin == nullptr;
+                                  host_free && t <= kVectorTokens && branch_origin == nullptr &&
+                                  pool_pages == 0 && !track_diag;
         if (misses) { misses->keep_alive(); }
         // Every segment of a tensor-parallel pass makes an even number of exchanges, so each one,
         // captured or not, starts in slot 0.
@@ -7645,6 +7779,11 @@ struct Executor::Impl {
         PassGraphs* shape = decode_graph   ? &decode_graphs
                             : verify_graph ? &verify_graphs.at(std::size_t(t))
                                            : nullptr;
+        // The body a capture records or a graph replays: its host-scheduled transfers run outside
+        // it (archive_prologue below, recall_epilogue after the loop), and qsa_part parks the
+        // first selection's names for the epilogue instead of reading them back mid-layer.
+        graph_body = shape != nullptr;
+        if (graph_body) { archive_prologue(parts); }
         const bool replay = shape != nullptr && bind_segments(*shape, first, t);
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
@@ -7668,6 +7807,13 @@ struct Executor::Impl {
         if (hybrid) { hybrid->finish(); }
         if (exchange_next != 0) {
             throw std::logic_error("qwen4_exp: a tensor-parallel segment left an exchange unpaired");
+        }
+        // The names the body parked, recalled here so the copies and the block table's writes
+        // stay outside a capture. Before the position advance: a name's absolute page is the one
+        // the body scored it at.
+        if (graph_body) {
+            recall_epilogue(parts);
+            graph_body = false;
         }
         // A verification commits its positions later (commit()).
         if (!verifying) {
@@ -9756,9 +9902,12 @@ struct Executor::Impl {
         // Tokens and positions stay in the staged buffers. Native hybrid experts use the same
         // captured exchange as text decode; GGUF host experts replay too, without counting the
         // draft steps' routes. A chain or step of one sequence runs from its shape's graph
-        // (PassGraphs). Under tensor parallelism the MTP block runs on rank 0 alone.
+        // (PassGraphs). Under tensor parallelism the MTP block runs on rank 0 alone. A draft's
+        // body reaches qsa_part, whose archive copies are host-scheduled per call: an archiving
+        // run drafts eagerly (the text pass's own graphs take the prologue/epilogue split).
         const bool graph  = options.cuda_graphs && b == 1 &&
-                            (device.size() == 1 || tensor()) && !stream;
+                            (device.size() == 1 || tensor()) && !stream &&
+                            !kv_archive.enabled();
         const auto replay = [&](PassGraphs& shape, const auto& body) {
             const bool run = graph && (!shape.graphs.empty() || shape.runs++ > 0);
             if (run && (shape.graphs.empty() || shape.sequence != drafting.front())) {
