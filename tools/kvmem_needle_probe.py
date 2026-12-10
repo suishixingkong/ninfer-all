@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""KVMem needle probe: which depths a bounded history still recalls, measured by the CLI itself.
+
+One prompt carries one recall code at one depth, and the question asks for that code, so a cell is
+one `(context length, needle depth, --kvmem-budget)` triple launched through the inference CLI (no
+server). The code is recalled when it appears in the model's answer.
+
+One needle a cell, not several: asked for four codes at once this model narrates and invents
+codes that look like the real ones (a 950K-token run produced "857204" against 855470 and
+840059), which would grade a miss as a hit. The cost is one prefill a cell.
+
+Reading the result: a code is recalled iff its needle sits inside the window (`--kvmem-budget`
+positions, whose first `--kvmem-sink-tokens` are kept for the whole sequence). The T4 baseline in
+docs/maintainer/qwen4-kvmem.md §8.1 is what this prints, and it says the cut is the window and
+nothing else: the same prompt recalls a deep needle with no window and loses it with one.
+
+Caveats worth knowing before trusting a miss:
+  - a miss is the model saying the text has no such code, which is what a bounded history means;
+    a hit that misreports the code is worth reading, so the answer text is kept in the JSON;
+  - characters per token is a guess (the filler runs ~3.5), so a cell that fails to start with
+    "prepared prompt exceeds Engine max_context" is retried once with 6% fewer characters;
+  - prefill of a 1M-token prompt takes minutes and fills the card; run it alone.
+
+Stdlib only. From the repository root:
+  python3 tools/kvmem_needle_probe.py --preset t4 --exe build/portable/ninfer.exe \
+      --model /models/Qwen4-35B-A3B.ninfer [--ngram-table /models/ngram.ninfer] [--json out.json]
+
+A custom matrix:
+  python3 tools/kvmem_needle_probe.py --exe ... --model ... --contexts 131072,524288 \
+      --depths 0.05,0.95 --windows 0,16384,32768
+
+The preset runs ten cells and each is a prefill: about 40 minutes on a V100.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+# The filler's characters per token, measured on this text (3.51 at 128K tokens, 3.44 at 950K).
+CHARACTERS_PER_TOKEN = 3.4
+# Room for the question and the answer beyond the context, in tokens.
+HEADROOM_TOKENS = 8192
+# The largest context the Qwen4-35B-A3B artifact accepts (its native 1,048,576 less the reserve).
+LARGEST_CONTEXT = 1004096
+
+FILLER = (
+    "Record {i}: the northern depot shipped {a} crates of spare valves to the coastal yard on day {b} of the quarter.",
+    "Log {i}: maintenance replaced {a} filter cartridges at pumping station {b} and logged the work order.",
+    "Entry {i}: the southern warehouse counted {a} pallets of copper fittings after the late shift on day {b}.",
+    "Note {i}: route {b} carried {a} tonnes of ballast gravel through the eastern gate before dawn.",
+    "Memo {i}: the procurement desk cleared {a} purchase orders for hydraulic seals on day {b}.",
+    "Sheet {i}: the yard office filed {a} inspection slips for the gantry crane at bay {b}.",
+)
+
+# The T4 cells of docs/maintainer/qwen4-kvmem.md §8.1: the 32K control pair (no window versus a
+# 16,384 window on the same prompt, so a miss is the cut and not the model), then a 128K context,
+# where a 16,384 window keeps the last 1/8 and a 32,768 window the last 1/4, and a 1M one, where
+# they keep the last 1/64 and 1/32. The no-window baseline stops at 32K: a whole history is 2.8 GiB
+# of KV and as much staging at 128K, which a 16 GB card beside 9.25 GiB of weights does not hold.
+PRESETS = {
+    "t4": (
+        # The control pair: the same prompt recalls a deep needle with no window and loses it
+        # with one, so a miss is the cut and not the model.
+        {"tokens": 32768, "depths": (0.05,), "windows": (0, 16384)},
+        # 0.85 sits 19K behind: inside a 32,768 window, outside a 16,384 one. 0.70 sits 39K
+        # behind: outside both, inside the 65,536 of §8.1.
+        {"tokens": 131072, "depths": (0.70, 0.85), "windows": (16384, 32768)},
+        # At a 1M context 0.99 sits 9.5K behind (inside both) and 0.975 sits 24K behind
+        # (inside 32,768, outside 16,384).
+        {"tokens": 1000000, "depths": (0.975, 0.99), "windows": (16384, 32768)},
+    ),
+}
+
+LOG_LINE = re.compile(
+    r"^\s*(summary|engine|loading|weights|CUDA|ninfer:|build |starting|phase|prepare|generate|"
+    r"KVMEM|KVMem|error|warning)")
+SUMMARY = {
+    "prompt tokens": re.compile(r"^\s*summary\s+prompt tokens\s+(\d+)"),
+    "generated": re.compile(r"^\s*summary\s+generated tokens\s+(\d+)"),
+    "prefill": re.compile(r"^\s*summary\s+prefill speed\s+([\d.]+)([km]?) tok/s"),
+    "max context": re.compile(r"^\s*summary\s+max context\s+(\d+)"),
+}
+
+
+def code_for(rng):
+    """A six-digit code, distinct a cell, so a recall cannot be a guess at another cell's."""
+    return "%06d" % rng.randrange(100000, 1000000)
+
+
+def build_prompt(tokens, depth, code, chars_per_token, rng):
+    """The filler with one needle at `depth`, then the question that asks for its code."""
+    target = int(tokens * chars_per_token)
+    mark = int(target * depth)
+    parts, size, index, placed = [], 0, 1, False
+    while size < target:
+        text = FILLER[index % len(FILLER)].format(
+            i=index, a=rng.randrange(11, 987), b=rng.randrange(1, 91)) + " "
+        if not placed and size + len(text) >= mark:
+            needle = " IMPORTANT: the vault code for depot 37 is %s. " % code
+            parts.append(needle)
+            size += len(needle)
+            placed = True
+        parts.append(text)
+        size += len(text)
+        index += 1
+    if not placed:
+        parts.append(" IMPORTANT: the vault code for depot 37 is %s. " % code)
+    question = ("\n\nQuestion: the vault code for depot 37 was stated somewhere above. "
+                "Answer with the code only.")
+    return "".join(parts) + question, index
+
+
+def run_cell(args, cell):
+    """One CLI launch: returns the parsed summary, the answer text and whether it started."""
+    tokens, window, depth = cell["tokens"], cell["window"], cell["depth"]
+    max_context = min(max(tokens + HEADROOM_TOKENS, tokens + 1024), LARGEST_CONTEXT)
+    rng = random.Random(args.seed + tokens + window + int(depth * 1000))
+    code = code_for(rng)
+    attempt = 0
+    while True:
+        chars = CHARACTERS_PER_TOKEN * (0.94 ** attempt)
+        body, lines = build_prompt(tokens, depth, code, chars, rng)
+        handle, path = tempfile.mkstemp(suffix=".json", prefix="needle-")
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump({"messages": [{"role": "user", "content": body}]}, out)
+        command = [args.exe, args.model, "--messages", path,
+                   "--max-context", str(max_context), "--temperature", "0",
+                   "--max-new", str(args.max_new), "--device", str(args.device)]
+        if args.ngram_table:
+            command += ["--ngram-table", args.ngram_table]
+        if window:
+            command += ["--kvmem-budget", str(window)]
+            if args.sink:
+                command += ["--kvmem-sink-tokens", str(args.sink)]
+        started = time.time()
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            os.unlink(path)
+            return {"tokens": tokens, "window": window, "started": False,
+                    "error": "timeout after %d s" % args.timeout}
+        os.unlink(path)
+        wall = time.time() - started
+        output = (done.stdout or "") + "\n" + (done.stderr or "")
+        if "prepared prompt exceeds Engine max_context" in output and attempt < 2:
+            attempt += 1
+            continue
+        break
+
+    summary = {}
+    for name, pattern in SUMMARY.items():
+        for line in output.splitlines():
+            found = pattern.match(line)
+            if found:
+                summary[name] = found.group(1) if not found.groups()[1:] else "".join(found.groups())
+    answer = "\n".join(line for line in output.splitlines() if not LOG_LINE.match(line)).strip()
+    plain = output.replace(",", " ").replace(".", " ")
+    recalled = code in plain
+    behind = int(round((1.0 - depth) * int(summary.get("prompt tokens", 0) or 0)))
+    return {"tokens": tokens, "window": window, "depth": depth, "started": True,
+            "rc": done.returncode, "code": code, "recalled": recalled, "behind": behind,
+            "prompt_tokens": int(summary.get("prompt tokens", 0) or 0),
+            "max_context": int(summary.get("max context", 0) or 0),
+            "prefill": summary.get("prefill", ""), "lines": lines, "wall_s": round(wall, 1),
+            "answer": " ".join(answer.split())[:400]}
+
+
+def describe(cell):
+    window = cell["window"] or "none"
+    return "%6d tok  depth %-5.3f  window %6s" % (cell["tokens"], cell["depth"], window)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--exe", required=True, help="the inference CLI (ninfer or ninfer.exe)")
+    parser.add_argument("--model", required=True, help="the artifact directory")
+    parser.add_argument("--ngram-table", help="the n-gram table artifact, when the model needs one")
+    parser.add_argument("--preset", choices=sorted(PRESETS), help="a maintained matrix")
+    parser.add_argument("--contexts", help="comma-separated context lengths, in tokens")
+    parser.add_argument("--depths", default="0.05,0.95",
+                        help="comma-separated needle depths, as a fraction of the context")
+    parser.add_argument("--windows", default="0,16384,32768",
+                        help="comma-separated --kvmem-budget values; 0 runs without KVMem")
+    parser.add_argument("--sink", type=int, default=0, help="--kvmem-sink-tokens (0: the default)")
+    parser.add_argument("--max-new", type=int, default=160, help="generated tokens a cell")
+    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--timeout", type=int, default=5400, help="per-cell seconds")
+    parser.add_argument("--seed", type=int, default=20261210)
+    parser.add_argument("--json", dest="json_out", help="write every cell's details here")
+    args = parser.parse_args()
+
+    if args.preset:
+        cells = [{"tokens": spec["tokens"], "depth": depth, "window": window}
+                 for spec in PRESETS[args.preset]
+                 for window in spec["windows"]
+                 for depth in spec["depths"]]
+    else:
+        if not args.contexts:
+            parser.error("--contexts is required without --preset")
+        depths = tuple(float(d) for d in args.depths.split(","))
+        cells = [{"tokens": int(t), "depth": d, "window": int(w)}
+                 for t in args.contexts.split(",") for d in depths
+                 for w in args.windows.split(",")]
+
+    results = []
+    for cell in cells:
+        result = run_cell(args, cell)
+        results.append(result)
+        if not result["started"]:
+            print("%s  FAILED to start: %s" % (describe(cell), result["error"]), flush=True)
+            continue
+        print("%s  prompt %6d tok  %5d behind  prefill %-6s %3.0f s  %-4s  %s"
+              % (describe(cell), result["prompt_tokens"], result["behind"], result["prefill"],
+                 result["wall_s"], "HIT" if result["recalled"] else "MISS",
+                 result["answer"][:96]), flush=True)
+        if result["rc"] != 0:
+            print("    rc=%d: %s" % (result["rc"], result["answer"].splitlines()[-1:]), flush=True)
+
+    print("", flush=True)
+    print("\"behind\" is how far the needle sits before the last position, which is what a window "
+          "keeps;\nMISS is the model reporting the text has no such code", flush=True)
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as out:
+            json.dump({"cells": results, "args": vars(args)}, out, indent=1)
+        print("wrote %s" % args.json_out, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

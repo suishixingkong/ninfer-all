@@ -26,6 +26,7 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 | Measure external Serve TTFT | [`bench/ttft/`](bench/ttft/README.md) |
 | Watch a resident server: dashboard, and restart on a wedge | [`monitor/`](monitor/README.md) |
 | Check long-context recall, cold prefill against a cached prefix | [`longctx_recall_probe.py`](longctx_recall_probe.py) |
+| Measure which depths a bounded KV history still recalls (needle probe, one CLI run a cell) | [`kvmem_needle_probe.py`](kvmem_needle_probe.py); T4 of [qwen4-kvmem.md](../docs/maintainer/qwen4-kvmem.md#81-t4-实测needle-基线2026-12-10) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
 | Exercise thinking preservation through a managed server | [`smoke/serve_thinking_preservation.py`](smoke/serve_thinking_preservation.py) |
 | Measure the physical HBM read/copy ceiling | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu); [build command](#standalone-hbm-probe) |
