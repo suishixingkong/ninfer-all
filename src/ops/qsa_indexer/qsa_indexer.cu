@@ -505,7 +505,7 @@ __global__ void __launch_bounds__(kThreads)
                      const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
                      int capacity, const QsaRope rope, unsigned* __restrict__ done,
                      KvWindow window, KvArchive archive, const int* __restrict__ block_table,
-                     int ring_rows) {
+                     int ring_rows, const std::uint8_t* __restrict__ page_keep) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int t        = blockIdx.y;
@@ -574,7 +574,11 @@ __global__ void __launch_bounds__(kThreads)
             // pass of a two-pass selection, where the first named what to recall -- so the
             // selection's top rows are not spent on pages the attention cannot read.
             const int page = archive.absolute_page((b - ring_rows) / kPageBlocks, boundary);
-            if (page < 0 || (block_table != nullptr && block_table[page] < window.capacity_pages)) {
+            // A page the call's coarse filter left out of its shortlist is hidden too: its rows
+            // were not among the best the page keys showed, so scoring them would spend the
+            // query's 512 names on what a cheaper rank already put behind.
+            if (page < 0 || (page_keep != nullptr && page_keep[(b - ring_rows) / kPageBlocks] == 0) ||
+                (block_table != nullptr && block_table[page] < window.capacity_pages)) {
                 if (warp_lane == 0) keys[b] = kUnreadable;
                 continue;
             }
@@ -593,6 +597,76 @@ __global__ void __launch_bounds__(kThreads)
             score += fmaxf(dot, 0.0f);
         }
         if (warp_lane == 0) keys[b] = order_key(score);
+    }
+}
+
+// The coarse key of one archived page: the mean of the page's `kPageBlocks` block keys, written at
+// `page_keys[slot]`. A page's rank is read from this key rather than from its sixteen rows, which
+// is what makes a large archive affordable to score (docs/maintainer/qwen4-kvmem.md §12.13).
+__global__ void qsa_page_key_kernel(const float* __restrict__ archive_keys,
+                                    float* __restrict__ page_keys, int slot) {
+    const int d = threadIdx.x;
+    const float* rows = archive_keys + std::int64_t(slot) * kPageBlocks * kHeadDim;
+    float sum         = 0.0f;
+#pragma unroll
+    for (int b = 0; b < kPageBlocks; ++b) { sum += rows[std::int64_t(b) * kHeadDim + d]; }
+    page_keys[std::int64_t(slot) * kHeadDim + d] = sum * (1.0f / float(kPageBlocks));
+}
+
+// A page's coarse score for one query: sum_h relu(q_h . page_key), the form a row's score takes
+// (qsa_score_kernel) against the page's mean key. `page_score` keeps the best the call's queries
+// showed a page -- the pages a selection may read are the union of the queries' best -- and a page
+// the archive no longer holds takes no part. One CTA covers kScoreBlocks pages of one query, one
+// warp four of them.
+__global__ void __launch_bounds__(kThreads)
+    qsa_page_score_kernel(const float* __restrict__ queries, const float* __restrict__ page_keys,
+                          int pages, KvArchive archive, int boundary,
+                          unsigned* __restrict__ page_score) {
+    const int p0 = blockIdx.x * kScoreBlocks;
+    if (p0 >= pages) { return; }
+    const float* q = queries + std::int64_t(blockIdx.y) * kHeads * kHeadDim;
+    const int warp = threadIdx.x >> 5, warp_lane = threadIdx.x & 31;
+    float4 qh[kHeads];
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+        qh[h] = reinterpret_cast<const float4*>(q + h * kHeadDim)[warp_lane];
+    }
+    for (int p = p0 + warp; p < min(p0 + kScoreBlocks, pages); p += kThreads / 32) {
+        if (archive.absolute_page(p, boundary) < 0) { continue; }
+        const float4 key =
+            reinterpret_cast<const float4*>(page_keys + std::int64_t(p) * kHeadDim)[warp_lane];
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kHeads; ++h) {
+            float dot = qh[h].x * key.x + qh[h].y * key.y + qh[h].z * key.z + qh[h].w * key.w;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+            }
+            score += fmaxf(dot, 0.0f);
+        }
+        if (warp_lane == 0) { atomicMax(page_score + p, order_key(score)); }
+    }
+}
+
+// The shortlist: the `keep` best pages of the call by their coarse score, every page at or above
+// the keep-th score marked 1 in `page_keep`. Ties at the threshold keep their whole run, so the
+// mask may hold a page or two more than `keep` -- it only has to hold the best.
+__global__ void __launch_bounds__(kThreads)
+    qsa_page_keep_kernel(const unsigned* __restrict__ page_score, int pages, int keep,
+                         std::uint8_t* __restrict__ page_keep) {
+    __shared__ RadixSelectStorage storage;
+    __shared__ unsigned threshold;
+    __shared__ int keep_equal;
+    // A page no query scored keeps a zero key, below every real one: the caller holds more pages
+    // than it keeps, which is what gives the threshold something to select.
+    const auto key_at = [page_score](int i, bool& valid) {
+        valid = page_score[i] >= 0x80000000u;
+        return page_score[i];
+    };
+    radix_select_threshold<kThreads>(key_at, pages, keep, storage, threshold, keep_equal);
+    for (int i = threadIdx.x; i < pages; i += kThreads) {
+        page_keep[i] = page_score[i] >= threshold ? std::uint8_t(1) : std::uint8_t(0);
     }
 }
 
@@ -960,7 +1034,8 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                              Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
                              KvWindow window, KvArchive archive,
                              const std::int32_t* block_table, std::int32_t ring_rows,
-                             unsigned* score_rows, bool best_first) {
+                             unsigned* score_rows, bool best_first,
+                             const std::uint8_t* page_keep) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1003,7 +1078,7 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                                         ? score_rows + std::size_t(begin) *
                                                           std::size_t(capacity)
                                         : nullptr,
-                                    best_first);
+                                    best_first, page_keep);
         }
         return;
     }
@@ -1029,7 +1104,7 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
                 rope, split ? static_cast<unsigned*>(done.data) : nullptr, window, archive,
-                block_table, ring_rows);
+                block_table, ring_rows, page_keep);
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -1093,6 +1168,64 @@ void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive
     qsa_window_blocks_kernel<<<tokens, kTopBlocks, 0, stream>>>(
         first, window, archive, ring_rows, window.capacity_pages, block_table,
         static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// The coarse key of one page: the mean of the page's pooled keys, from the archive's own rows. The
+// caller runs it where the eviction copies the page's keys in (archive_evicted), so a page costs
+// one kernel of 128 threads and its rank is afterwards read sixteen rows at a time cheaper.
+void qsa_indexer_page_key(const Tensor& archive_keys, Tensor& page_keys, std::int32_t slot,
+                          cudaStream_t stream) {
+    require(archive_keys.dtype == DType::FP32 && archive_keys.is_contiguous() &&
+                archive_keys.data != nullptr && archive_keys.ne[0] == kHeadDim,
+            "archive_keys must be contiguous FP32 [128, slots]");
+    require(page_keys.dtype == DType::FP32 && page_keys.is_contiguous() &&
+                page_keys.data != nullptr && page_keys.ne[0] == kHeadDim,
+            "page_keys must be contiguous FP32 [128, pages]");
+    require(slot >= 0 && slot < page_keys.ne[1], "page_keys must hold the page's slot");
+    qsa_page_key_kernel<<<1, kHeadDim, 0, stream>>>(static_cast<const float*>(archive_keys.data),
+                                                    static_cast<float*>(page_keys.data), slot);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_position,
+                             const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                             const Tensor& page_keys, WorkspaceArena& workspace,
+                             std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
+                             KvArchive archive, std::int32_t boundary) {
+    require_projection(projection);
+    const int* first = require_position(first_position);
+    require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
+    require(eps > 0.0f, "eps must be positive");
+    require(page_keys.dtype == DType::FP32 && page_keys.is_contiguous() &&
+                page_keys.data != nullptr && page_keys.ne[0] == kHeadDim && page_keys.ne[1] > 0,
+            "page_keys must be contiguous FP32 [128, pages]");
+    require(page_keep != nullptr && keep > 0, "a page select needs a mask and a keep count");
+    const std::int32_t pages  = page_keys.ne[1];
+    const std::int32_t tokens = projection.ne[1];
+    const QsaRope rope        = make_rope(yarn);
+    auto scope                = workspace.scope();
+    // The queries as the rows' selection prepares them (qsa_query_kernel), so a page's key is
+    // compared in the same rotation and norm as the blocks' keys under it.
+    Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
+    auto* const query_kernel =
+        rope.scaled ? qsa_query_kernel<true> : qsa_query_kernel<false>;
+    query_kernel<<<tokens, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(projection.data), first,
+        direct_weight(*weights.query_norm), eps, weights.unit_offset,
+        static_cast<float*>(queries.data), rope);
+    CUDA_CHECK(cudaGetLastError());
+    // A page no query scored keeps a zero key, which the keep kernel reads as no candidate.
+    Tensor page_score = workspace.alloc(DType::I32, {pages});
+    CUDA_CHECK(cudaMemsetAsync(page_score.data, 0, std::size_t(pages) * 4, stream));
+    const dim3 grid(static_cast<unsigned>((pages + kScoreBlocks - 1) / kScoreBlocks),
+                    static_cast<unsigned>(tokens));
+    qsa_page_score_kernel<<<grid, kThreads, 0, stream>>>(
+        static_cast<const float*>(queries.data), static_cast<const float*>(page_keys.data), pages,
+        archive, boundary, static_cast<unsigned*>(page_score.data));
+    CUDA_CHECK(cudaGetLastError());
+    qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(static_cast<const unsigned*>(page_score.data),
+                                                     pages, keep, page_keep);
     CUDA_CHECK(cudaGetLastError());
 }
 

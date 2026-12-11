@@ -712,6 +712,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                            "beside the ring's",
                            family.c_str(), memory.kv_recall_positions, memory.kv_recall_pages);
     }
+    // A large archive's coarse filter: a pass ranks its pages by one mean key a page and scores
+    // the rows of the ones it keeps, rather than scoring every archived row (docs §12.13).
+    if (const auto memory = instance->executor->memory(); memory.kv_coarse_keep_pages != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: KVMem archive ranked by one coarse key a page, an eighth of the "
+                           "%u pages it holds (at least %u) scored a pass",
+                           family.c_str(), memory.kv_archive_pages,
+                           memory.kv_coarse_keep_pages);
+    }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =
             !options.hybrid_experts.dma_share

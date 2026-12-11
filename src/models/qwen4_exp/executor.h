@@ -226,6 +226,10 @@ struct ExecutorMemory {
     // without one.
     std::uint32_t kv_recall_positions = 0;
     std::uint32_t kv_recall_pages     = 0;
+    // A large archive's coarse filter (docs §12.13): the pages one call's first pass scores, one
+    // mean key a page, and the pages it keeps before the archive's rows are scored -- or zero when
+    // the archive is small enough to score whole.
+    std::uint32_t kv_coarse_keep_pages = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;

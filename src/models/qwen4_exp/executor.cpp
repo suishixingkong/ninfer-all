@@ -92,6 +92,21 @@ static_assert((kMaxChunk + kTensorPieceColumns - 1) / kTensorPieceColumns <=
 // A windowed history's smallest window past its prompt chunk, in 64-token pages: 2,048 positions,
 // the span whose blocks keep a chunk's own queries selecting 512 real rows.
 constexpr std::uint32_t kKvWindowMinimumPages = 2048 / kPagedKVPageSize;
+// A large archive is ranked by a key a page -- the mean of its sixteen blocks' pooled keys --
+// before its rows are scored (qsa_indexer_page_select, docs §12.13). An archive of at least this
+// many pages carries one: its key is 512 bytes where the sixteen rows it stands for are 8,192, and
+// below this size the extra pass costs more than the rows it saves.
+constexpr std::int32_t kPageCoarseMinPages = 1024;
+// The shortlist that pass keeps, in pages: an eighth of the pages the archive *holds* -- what a
+// pass would score whole -- and at least this many, the 32 pages the selection's 512 rows span
+// with room for the ties a mean key brings (a passage that fills part of a page has its key
+// diluted by the rest of it, so the shortlist is generous). A pass costs one page score a held
+// page and sixteen row scores a kept one, so a shortlist of `keep` of `held` pages scores
+// `held * (1 + 16 * keep / held)` instead of `16 * held`.
+constexpr std::int32_t kCoarseMinKeep = 64;
+std::int32_t coarse_keep_pages(std::int32_t held) {
+    return std::max<std::int32_t>(kCoarseMinKeep, held / 8);
+}
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
 // latent MoE's (Edge0), whose experts route as they were trained for it.
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
@@ -771,6 +786,11 @@ struct LayerState {
     Tensor ssm, conv;          // Gated DeltaNet: the sequence's slot of the pool
     std::array<KvPlane, 4> kv; // sparse attention: K, V and a quantized KV's K and V scales
     DeviceBuffer pooled, tail; // the indexer's pooled keys and incomplete block
+    // A large archive's coarse filter (docs §12.13): `page_keys` is FP32 [128, archive pages] in
+    // the archive's slots, one mean key a page, written where the eviction copies the page's rows
+    // in; `page_keep` is the I8 [archive pages] shortlist a call's first pass writes and the rows'
+    // selection reads, so a pass scores an eighth of the pages and none of the others' rows.
+    DeviceBuffer page_keys, page_keep;
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
     std::array<DeviceBuffer, 4> pool;
@@ -1626,6 +1646,11 @@ struct Executor::Impl {
             kv_archive                  = KvArchive{capacity, kv_window.sink_pages};
             memory.kv_archive_positions = options.kv_archive_positions;
             memory.kv_archive_pages     = std::uint32_t(capacity);
+            // A large archive is ranked by one key a page before its rows are scored: a pass keeps
+            // an eighth of the pages the archive holds, or zero when the archive is small enough to
+            // score whole (the field is then the shortlist's floor, which a diagnostic reports).
+            memory.kv_coarse_keep_pages =
+                capacity >= kPageCoarseMinPages ? std::uint32_t(kCoarseMinKeep) : 0;
             // A page is taken out of the ring when a call enters it, which is a host decision
             // about where the copy goes. A captured pass would replay the first call's addresses,
             // so the copies run in a prologue of the pass and the recall's brings in its epilogue
@@ -3286,6 +3311,16 @@ struct Executor::Impl {
                                     std::uint64_t(pooled_slots + archive_slots) * 4);
         state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
                                     (config.indexer_compress_ratio - 1) * 4);
+        // The coarse filter of a large archive: one mean key a page, and the shortlist a pass
+        // writes (a byte a page). Its rows are already the pooled keys' archive half, so this is
+        // a sixteenth of them, and only from kPageCoarseMinPages up.
+        if (kv_archive.enabled() && kv_archive.capacity_pages >= kPageCoarseMinPages) {
+            state.page_keys =
+                DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
+                             std::uint64_t(kv_archive.capacity_pages) * 4);
+            state.page_keep = DeviceBuffer(std::uint64_t(kv_archive.capacity_pages));
+            bytes += state.page_keys.bytes + state.page_keep.bytes;
+        }
         memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
         memory.kv_bytes += device_kv;
     }
@@ -3692,6 +3727,18 @@ struct Executor::Impl {
                     keys + std::uint64_t(pooled_slots) * row + std::uint64_t(slot) * key_page,
                     keys + std::uint64_t(kv_window.page(page)) * key_page, key_page,
                     cudaMemcpyDeviceToDevice, s));
+                // The page's coarse key, averaged from the rows the copy just wrote: a pass ranks
+                // a large archive by one key a page rather than scoring sixteen rows a page
+                // (qsa_indexer_page_select, docs §12.13), and the rows it averages are the
+                // archive's own -- the ring's are what this call's append is about to overwrite.
+                if (state.page_keys.p != nullptr) {
+                    const auto dim = static_cast<std::int32_t>(config.indexer_head_dim);
+                    const Tensor archived(keys + std::uint64_t(pooled_slots) * row, DType::FP32,
+                                          {dim, static_cast<std::int32_t>(archive_slots)});
+                    Tensor page_keys(state.page_keys.p, DType::FP32,
+                                     {dim, kv_archive.capacity_pages});
+                    ops::qsa_indexer_page_key(archived, page_keys, slot, s);
+                }
                 state.archive_key_bytes += key_page;
             }
             ++state.archive_copied_pages;
@@ -6195,11 +6242,27 @@ struct Executor::Impl {
                     static_cast<std::byte*>(state.pooled.p) +
                         std::uint64_t(pooled_slots) * std::uint64_t(config.indexer_head_dim) * 4,
                     DType::FP32, {di, static_cast<std::int32_t>(archive_slots)});
+                // A large archive's shortlist, before its rows are scored: one mean key a page
+                // (page_keys) ranks the pages among themselves, and the selection below reads only
+                // the rows of the pages it keeps. A page's key is a sixteenth of its rows, so the
+                // pass that names what to recall costs an eighth of what scoring them all would.
+                const std::int32_t pages = kv_archive.capacity_pages;
+                const std::int32_t held  = boundary - kv_archive.first_held(boundary);
+                const std::int32_t shortlist = coarse_keep_pages(held);
+                const std::uint8_t* keep     = nullptr;
+                if (state.page_keys.p != nullptr && held > shortlist) {
+                    ops::qsa_indexer_page_select(
+                        index, first, iw, config.rms_norm_eps, yarn,
+                        Tensor(state.page_keys.p, DType::FP32, {di, pages}), ws,
+                        static_cast<std::uint8_t*>(state.page_keep.p), shortlist, s, kv_archive,
+                        boundary);
+                    keep = static_cast<const std::uint8_t*>(state.page_keep.p);
+                }
                 ops::qsa_indexer_select_rows(
                     index, first, iw, config.rms_norm_eps, yarn, archived, ws, named, named_counts,
                     s, select_key_bytes, kv_window, kv_archive, nullptr, 0,
                     track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
-                    /*best_first=*/true);
+                    /*best_first=*/true, keep);
             }
             if (name_pages && !graph_body) {
                 recall_named(state, *part.sequence, rank, named, named_counts, n, boundary, 0);

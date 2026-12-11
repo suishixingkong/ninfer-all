@@ -106,7 +106,27 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                              Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
                              KvWindow window = {}, KvArchive archive = {},
                              const std::int32_t* block_table = nullptr, std::int32_t ring_rows = -1,
-                             unsigned* score_rows = nullptr, bool best_first = false);
+                             unsigned* score_rows = nullptr, bool best_first = false,
+                             const std::uint8_t* page_keep = nullptr);
+
+// The coarse filter of a large archive (docs/maintainer/qwen4-kvmem.md §12.13): one key a page
+// (the mean of its `kPageBlocks` pooled keys) instead of sixteen rows, written at `page_keys[slot]`
+// from the archive's own rows (`archive_keys`, FP32 [128, slots]). The caller runs it where an
+// eviction copies the page in, so the key costs one small kernel a page and the archive's pages can
+// afterwards be ranked sixteen times cheaper than its rows.
+void qsa_indexer_page_key(const Tensor& archive_keys, Tensor& page_keys, std::int32_t slot,
+                          cudaStream_t stream);
+
+// The pages a call keeps in view: every page's coarse key scored against the call's queries, the
+// best `keep` of them marked 1 in `page_keep` (an I8 [pages] the caller owns) and every other 0,
+// which a selection then scores through (`select_rows`' page_keep). Ties at the keep-th score are
+// all kept: the mask only has to hold the best. `keep` must be below the number of pages the
+// archive still holds (`KvArchive::first_held`).
+void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_position,
+                             const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                             const Tensor& page_keys, WorkspaceArena& workspace,
+                             std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
+                             KvArchive archive = {}, std::int32_t boundary = 0);
 void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive archive,
                         const std::int32_t* block_table, Tensor& selected, Tensor& counts,
                         cudaStream_t stream);
