@@ -1215,6 +1215,9 @@ struct Executor::Impl {
     // the evictions to that prologue and parks the first selection's names for the epilogue
     // instead of reading them back mid-layer (a wait is illegal in a capture).
     bool graph_body = false;
+    // The (sequence, first position) pairs whose MTP eviction has run: the draft layer's pages are
+    // archived once per pass, beside the first layer that evicts (evict_mtp_once).
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> mtp_evicted;
     // The text layers whose experts the pass's wide calls may copy ahead into the slot pools:
     // layers.size(), or one fewer while no call of the last layer runs.
     std::size_t pooled_end = ~std::size_t{0};
@@ -3747,6 +3750,20 @@ struct Executor::Impl {
                 std::fclose(out);
             }
         };
+        // The MTP block's own state: its history is a catch-up over the tokens it saw, so this
+        // page is the draft's K, not a copy of any layer's.
+        {
+            LayerState& state    = sequences.front().mtp;
+            const KvPlane& plane = state.kv[0];
+            if (plane.p != nullptr) {
+                const auto per_page = static_cast<std::size_t>(plane.per_page);
+                char suffix[128];
+                std::snprintf(suffix, sizeof(suffix), "mtp_ring_%04u.bin", page);
+                write(static_cast<const std::byte*>(plane.p) + per_page * page, per_page, suffix);
+                std::fprintf(stderr, "KVMEM_PAGE_DUMP mtp page=%u per_page=%zu streamed=%d\n", page,
+                             per_page, plane.host ? 1 : 0);
+            }
+        }
         for (std::size_t l = 0; l < sequence.layers.size(); ++l) {
             LayerState& state    = sequences.front().layers[l];
             const KvPlane& plane = state.kv[0];
@@ -3852,8 +3869,25 @@ struct Executor::Impl {
                                     [&](std::size_t p) { return state.kv[p].p; }, first,
                                     part.count);
                 });
+                evict_mtp_once(*part.sequence, first, part.count);
             }
         }
+    }
+
+    // The MTP block's eviction, once per (sequence, first position) of a pass: the draft layer holds
+    // its own KV over the same window and the same block table, and its pages leave the window at
+    // exactly the pages every other layer's do. Nothing else archives them -- the draft layer only
+    // runs on its own cells (a draft step, a catch-up), never on the prompt chunk that pushes the
+    // page out -- so without this call its archive stays empty and a recall hands it zeros.
+    void evict_mtp_once(SequenceState& sequence, std::uint32_t first, std::int32_t count) {
+        if (!mtp || !kv_archive.enabled()) { return; }
+        const auto key = std::make_pair(sequence.slot, first);
+        if (std::find(mtp_evicted.begin(), mtp_evicted.end(), key) != mtp_evicted.end()) { return; }
+        mtp_evicted.push_back(key);
+        const std::size_t head = model.head_rank();
+        RankBinding bind(device, head);
+        archive_evicted(sequence, sequence.mtp, ranks[head],
+                        [&](std::size_t p) { return sequence.mtp.kv[p].p; }, first, count);
     }
 
     // Before a call appends its positions: the ring slots it enters hold the pages that are leaving
@@ -6416,13 +6450,6 @@ struct Executor::Impl {
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
-        // The pass's evictions, for *every* layer, at the first layer that reaches them: a page
-        // that leaves the window inside this pass has to sit in each layer's archive before the
-        // first selection that can name it, because a recall writes all layers' pool planes at
-        // once. Evicting inside each layer's own part instead left this pass's dropped pages
-        // missing from every deeper layer's archive, and the recall copied zeros into their pool
-        // pages -- a page the block table called resident while nine of ten attention layers read
-        // an all-zero one (docs §12.17).
         // The pass's evictions for this layer, ordered against this layer's own append. A page
         // that leaves the window here is archived for this layer only -- the layer's own pool page
         // is filled from the archive when a recall already holds the page (archive_evicted), which
@@ -6431,6 +6458,7 @@ struct Executor::Impl {
             archive_evicted(*part.sequence, state, rank,
                             [&](std::size_t q) { return state.kv[q].p; }, in.first,
                             static_cast<std::int32_t>(n));
+            evict_mtp_once(*part.sequence, in.first, static_cast<std::int32_t>(n));
         }
         ops::kv_cache_append(ko, v3, positions, cache, s);
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
@@ -8149,6 +8177,7 @@ struct Executor::Impl {
         // graph at capture (bind_segments re-captures when it flips).
         const bool pass1_gated = pool_pages != 0 && first.recall.full();
         graph_body = shape != nullptr;
+        mtp_evicted.clear();
         // A captured body takes its evictions here, before the body: the copy set follows from the
         // call's position range alone, and a capture would replay the first call's addresses. An
         // eager body (a prompt chunk) evicts inside its first attention layer instead, where the
