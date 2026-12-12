@@ -248,6 +248,10 @@ def main():
     parser.add_argument("--rank", action="store_true",
                         help="report the needle code's blocks' score ranks every step")
     parser.add_argument("--max-new", type=int, default=160, help="generated tokens a cell")
+    parser.add_argument("--repeat", type=int, default=1,
+                        help="runs of every cell: a greedy decode (--temperature 0) must answer the "
+                             "same thing every time, and a cell that does not is a finding of its "
+                             "own rather than a cell to read a verdict from")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=5400, help="per-cell seconds")
     parser.add_argument("--seed", type=int, default=20261210)
@@ -279,6 +283,27 @@ def main():
         print("%s  prompt %6d tok  %5d behind  prefill %-6s %3.0f s  %-5s  %s"
               % (describe(cell), result["prompt_tokens"], result["behind"], result["prefill"],
                  result["wall_s"], verdict, result["answer"][:96]), flush=True)
+        if args.repeat > 1:
+            # The same prompt twice must give the same tokens: decoding is greedy, so anything
+            # else is a nondeterminism in the pipeline and makes the cell's verdict worthless.
+            differ = []
+            for _ in range(args.repeat - 1):
+                again = run_cell(args, cell)
+                if (not again["started"] or again["answer"] != result["answer"] or
+                        again["recalled"] != result["recalled"]):
+                    differ.append(again)
+            if differ:
+                print("    NOT DETERMINISTIC: %d of %d reruns differ"
+                      % (len(differ), args.repeat - 1), flush=True)
+                for again in differ:
+                    print("      %5d tok  %-5s  %s"
+                          % (again.get("prompt_tokens", 0),
+                             "HIT" if again.get("recalled") else
+                             "TRUNC" if again.get("truncated") else "MISS",
+                             (again.get("answer") or again.get("error", ""))[:96]), flush=True)
+            else:
+                print("    deterministic: %d reruns, the same %d tokens every time"
+                      % (args.repeat - 1, result["generated"]), flush=True)
         if result["truncated"]:
             print("    the %d-token budget cut the answer off; rerun with more --max-new"
                   % args.max_new, flush=True)
