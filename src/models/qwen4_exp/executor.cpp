@@ -107,6 +107,11 @@ constexpr std::int32_t kCoarseMinKeep = 64;
 std::int32_t coarse_keep_pages(std::int32_t held) {
     return std::max<std::int32_t>(kCoarseMinKeep, held / 8);
 }
+// The indexer's score workspace one span of a call may take: four bytes a block a query, so this
+// is what bounds it. A call scores its queries in spans within it (qsa_indexer_select, with the
+// same selections), which is what keeps a pass over a large archive's rows from sizing the whole
+// workspace arena -- and the archive's rows are sixteen a page it scores, not the ring's.
+constexpr std::size_t kSelectKeyBytes = 256ULL << 20;
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
 // latent MoE's (Edge0), whose experts route as they were trained for it.
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
@@ -1330,9 +1335,12 @@ struct Executor::Impl {
     std::uint64_t stream_forgets = 0;
     // The host readback of a call's selected rows, which the recall's page list is drawn from.
     std::vector<std::int32_t> recall_rows;
-    // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
-    // scores every query of a call at once.
-    std::size_t select_key_bytes = 0;
+    // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select): a
+    // call scores its queries in spans within it, the selections unchanged. Bounded rather than
+    // unlimited, because the arena that holds it is sized by the pool's rows (workspace_bytes) and
+    // the first pass scores the archive's rows, sixteen a page, which a large archive makes far
+    // more numerous -- an unlimited span would ask the arena for more than it was given.
+    std::size_t select_key_bytes = kSelectKeyBytes;
     std::uint32_t max_logit_rows = 0;
     // A verification takes at most kMaximumSpeculativeRows sequences; more decode in plain steps.
     [[nodiscard]] std::uint32_t speculative_rows() const noexcept {
@@ -1771,7 +1779,7 @@ struct Executor::Impl {
                 states * options.sequences * config.indexer_head_dim * pooled_slots * 4 +
                 ops::qsa_indexer_select_workspace_bytes(
                     static_cast<std::int32_t>(options.prefill_chunk),
-                    static_cast<std::int32_t>(pooled_slots));
+                    static_cast<std::int32_t>(pooled_slots + archive_slots), select_key_bytes);
             const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
             const std::uint64_t kv = whole * options.sequences;
             if (kv > free / 2) {
@@ -2729,7 +2737,8 @@ struct Executor::Impl {
                      projection_workspace(plan.qsa->output, t)});
                 bytes = std::max({bytes,
                                   ops::qsa_indexer_select_workspace_bytes(
-                                      t, static_cast<std::int32_t>(pooled_slots), select_key_bytes),
+                                      t, static_cast<std::int32_t>(pooled_slots + archive_slots),
+                                      select_key_bytes),
                                   ops::sparse_softmax_attention_workspace_bytes(t)});
             }
             if (plan.ple) {

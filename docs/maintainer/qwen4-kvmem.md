@@ -860,3 +860,30 @@ scored a pass`。
 **为什么是预填涨得最多**：预填的每个 chunk 都要跑第一遍（点名召回），一个 chunk 的
 `archive_slots × tokens` 次键读是纯带宽；粗筛把这份读到 1/(1+16·keep/held)。decode 一个
 step 只有 4 个 token，第一遍本来就不大，涨幅被步长的噪声盖住。
+
+### 12.14 第一遍的打分域不进 workspace 的账（P4c 第五刀，2026-12-11）
+
+§12.13 之后把归档推到 524,288 位置（8,192 页）时启动直接死在 `preparing CUDA graphs`，报
+`bad allocation`。根因不是 pin、不是设备内存，是 **workspace 的账算错了**：
+
+- `workspace_bytes()` 里 indexer 那一项按 `pooled_slots`（环 + 池的行，窗口 8K 时 4,096 行）估；
+- 第一遍打分的是**归档的行**（8,192 页 × 16 = 131,072 行），`select_key_bytes = 0` 时一次
+  性要 `capacity × t × 4` 的 keys；
+- `DeviceArena::alloc_bytes` 在 `end > cap_` 时抛 `std::bad_alloc`（不是 cudaMalloc 的
+  runtime_error），于是启动在**建图阶段**失败。
+
+262K 归档（65,536 行）此前能跑纯属运气：arena 是被别的算子（MoE、投影）的最大项撑大的，
+恰好装得下 65,536 × 1,024 × 4 = 268 MB；再大一倍就不够了。
+
+两处改：
+
+1. `select_key_bytes` 默认不再无上限，取 **256 MiB**。`qsa_indexer_select` 本来就有 span 打分
+   （"在 key_bytes 内按 256 的倍数切 span，选择结果不变"），所以这只是给 workspace 封顶，
+   不改任何选择。大归档 + 长 chunk 时反而**省**内存（原来一个 4,096-token chunk 配 262K
+   归档要 1 GB 的 keys workspace）。
+2. `workspace_bytes()` 与 `short_of_memory` 估算里的 indexer 项容量改为
+   `pooled_slots + archive_slots`——第一遍真的打这么多行，账要按它算。
+
+**实测**：524,288 位置归档（11,264 MiB 宿主）在 512K 上下文下正常启动，workspace 2,775 MiB、
+峰值 2.71 GiB；16K 小归档 md5 仍 `601e76ef…`（4,096 行 × 1,024 token = 16 MiB，不切 span，
+逐位不变）。
