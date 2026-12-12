@@ -3402,7 +3402,15 @@ struct Executor::Impl {
     // Under kv_track_block: whether the tracked blocks survived the row-to-block step -- a row a
     // recall did not bring back is dropped there and the query attends to fewer blocks. This is
     // the last place a named block can be lost before the attention reads it.
-    void report_kept(RankState& rank, std::uint32_t first, std::int32_t tokens) {
+    //
+    // A block that survives is read through the block table, so the entry it names is reported
+    // too: past the ring's pages the entry is a pool slot, and the pool's own claim of what that
+    // slot holds is the one thing the table cannot check. An entry and a claim that disagree mean
+    // the attention is about to read another page's KV under this page's name -- content that no
+    // score and no copy ever examined together.
+    void report_kept(RankState& rank, SequenceState& sequence, const void* table,
+                     std::uint32_t first, std::int32_t tokens, std::int32_t used,
+                     std::int32_t boundary) {
         const auto bpp =
             static_cast<std::int32_t>(kPagedKVPageSize / config.indexer_compress_ratio);
         const auto k = static_cast<std::int32_t>(config.indexer_block_budget());
@@ -3416,6 +3424,21 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(&kept, rank.counts + (tokens - 1), 4,
                                    cudaMemcpyDeviceToHost, rank.stream));
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        // The entries the tracked blocks' pages are read through, in one copy.
+        std::vector<std::int32_t> entries;
+        std::vector<std::int32_t> tracked_pages;
+        if (table != nullptr) {
+            for (std::uint32_t b = options.kv_track_block_first;
+                 b <= options.kv_track_block_last; ++b) {
+                const auto page = static_cast<std::int32_t>(b) / bpp;
+                tracked_pages.push_back(page);
+                entries.push_back(0);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    &entries.back(), static_cast<const std::int32_t*>(table) + page, 4,
+                    cudaMemcpyDeviceToHost, rank.stream));
+            }
+            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        }
         for (std::uint32_t b = options.kv_track_block_first;
              b <= options.kv_track_block_last; ++b) {
             const std::int32_t want = static_cast<std::int32_t>(b);
@@ -3425,6 +3448,49 @@ struct Executor::Impl {
             }
             std::fprintf(stderr, "KVMEM_RANK pass=3 query=%d block=%u state=%s count=%d\n",
                          query, b, found ? "kept" : "dropped", kept);
+        }
+        // The selection's block range, for a call whose tracked blocks did not land: a run of
+        // blocks past the ring's own means the row-to-block step named other pages.
+        std::fprintf(stderr,
+                     "KVMEM_RANK pass=3 query=%d span=kept%d first=%d last=%d ring=%d\n", query,
+                     kept, kept > 0 ? blocks[0] : -1, kept > 0 ? blocks[std::size_t(kept) - 1] : -1,
+                     static_cast<std::int32_t>(pages) * bpp);
+        // The pool's claim of each tracked page's slot, and whether the table agrees with it.
+        for (std::size_t i = 0; i < tracked_pages.size(); ++i) {
+            const std::int32_t page  = tracked_pages[i];
+            const std::int32_t entry = entries[i];
+            const auto ring_pages    = static_cast<std::int32_t>(pages);
+            if (entry < ring_pages) {
+                std::fprintf(stderr,
+                             "KVMEM_RANK pass=3 query=%d block=%d page=%d entry=%d where=ring\n",
+                             query, page * bpp, page, entry);
+                continue;
+            }
+            const std::int32_t pool_slot = entry - ring_pages;
+            const auto slot_page =
+                static_cast<std::size_t>(pool_slot) < sequence.recall.page.size()
+                    ? sequence.recall.page[std::size_t(pool_slot)]
+                    : -1;
+            // Where the page's blocks landed, if the step named them at all: a page read through
+            // a slot but named by another block number is an off-by-one in the row-to-block
+            // arithmetic, not a page the attention missed.
+            std::int32_t landed = -1;
+            for (std::int32_t i = 0; i < kept && i < k; ++i) {
+                if (blocks[std::size_t(i)] / bpp == page) {
+                    landed = blocks[std::size_t(i)];
+                    break;
+                }
+            }
+            // What the kernel's own arithmetic would say, computed here from the same numbers:
+            // its `used` is the query's page plus one, its gate the window's capacity.
+            const std::int32_t k_used = (query + 1) / kPagedKVPageSize + 1;
+            const std::int32_t k_boundary = kv_window.first_recent_page(k_used);
+            std::fprintf(stderr,
+                         "KVMEM_RANK pass=3 query=%d block=%d page=%d entry=%d slot=%d "
+                         "holds=%d landed=%d used=%d/%d boundary=%d/%d mapped=%d%s\n",
+                         query, page * bpp, page, entry, pool_slot, slot_page, landed, used, k_used,
+                         boundary, k_boundary, kv_archive.absolute_page(page, k_boundary),
+                         slot_page == page ? "" : " MISMATCH");
         }
     }
 
@@ -3488,6 +3554,28 @@ struct Executor::Impl {
                 std::fprintf(stderr, "KVMEM_RANK pass=%d query=%d block=%u state=unreachable\n",
                              pass, query, b);
                 continue;
+            }
+            if (pass == 2) {
+                // Whether the row the scores put in the top-k is in the selection the attention
+                // gets: the ranks above come from the keys, and the two must agree.
+                const auto kk   = static_cast<std::int32_t>(config.indexer_block_budget());
+                std::vector<std::int32_t> picked(static_cast<std::size_t>(kk));
+                std::int32_t picked_count = 0;
+                CUDA_CHECK(cudaMemcpyAsync(picked.data(),
+                                           rank.selected + std::size_t(tokens - 1) *
+                                                                std::size_t(kk),
+                                           static_cast<std::size_t>(kk) * 4,
+                                           cudaMemcpyDeviceToHost, rank.stream));
+                CUDA_CHECK(cudaMemcpyAsync(&picked_count, rank.counts + (tokens - 1), 4,
+                                           cudaMemcpyDeviceToHost, rank.stream));
+                CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+                bool in = false;
+                for (std::int32_t i = 0; i < picked_count && i < kk; ++i) {
+                    if (picked[std::size_t(i)] == row) { in = true; break; }
+                }
+                std::fprintf(stderr,
+                             "KVMEM_RANK pass=2 query=%d block=%u row=%d picked=%d count=%d\n",
+                             query, b, row, in ? 1 : 0, picked_count);
             }
             if (row >= domain_rows) {
                 std::fprintf(stderr,
@@ -6297,7 +6385,7 @@ struct Executor::Impl {
                                 static_cast<const std::int32_t*>(block_table), selected, counts,
                                 s);
         if (track) {
-            report_kept(rank, in.first, n);
+            report_kept(rank, *part.sequence, block_table, in.first, n, used, boundary);
         }
         if (pooled_read) {
             ops::kv_stream_resolve(state.map, first, selected, counts, cache, read, s);
