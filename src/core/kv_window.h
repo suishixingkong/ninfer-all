@@ -99,6 +99,10 @@ struct KvWindow {
     // a cyclic run of the ring that starts at own's row (the run is shorter than the ring, since the
     // storage keeps one chunk of slack over the window), so the test is a distance along the ring.
     //
+    // Until the pool overflows the mapping is the identity and the gate is the prefix of the rows
+    // below `own` -- the rows above it are the ones no call has written yet. Afterwards every row
+    // holds a block, so a query reads all but the arc its chunk wrote ahead of it.
+    //
     // This is the gate a windowed selection applies: without it a query would score -- and the
     // attention would then read -- positions its chunk wrote after it.
     //
@@ -128,8 +132,11 @@ struct KvWindow {
         // A kept prefix block stays where it is and never wraps.
         if (physical < sink_pages * blocks_per_page) { return physical < own; }
         const std::int32_t ring = ring_pages() * blocks_per_page;
+        // Identity-mapped until the pool first overflows: a row is its own block, so the rows above
+        // `own` are unwritten (or the call's own rows ahead of this query) and stay hidden.
+        if (ring <= 0 || written <= capacity_pages * blocks_per_page) { return physical < own; }
         const std::int32_t ahead = written - own;
-        if (ring <= 0 || ahead <= 0) { return physical < own; }
+        if (ahead <= 0) { return true; }
         std::int32_t distance = (physical - block(own, blocks_per_page)) % ring;
         if (distance < 0) { distance += ring; }
         return distance >= ahead;

@@ -514,7 +514,14 @@ __global__ void __launch_bounds__(kThreads)
     const int position = *first + t;
     // The window's rows hold the blocks behind the query's own; past them the pool carries the
     // archived pages' rows, one span a page at its slot, and every one of those is behind any
-    // query (an archived page left the window before the call that scored it).
+    // query (an archived page left the window before the call that scored it). A query's rows are
+    // therefore the union of the ring rows it may read and every pool row, which is what the gate
+    // below marks row by row -- not a prefix of the row numbers: once the ring has wrapped, the
+    // readable ring rows are the ring minus the arc its chunk wrote ahead and they sit above the
+    // query's own row as often as below it.
+    //
+    // `own` is the row gate of an unwindowed pool, where a row is its own block and the rows above
+    // it are the ones no call has written (`readable` covers the windowed case).
     const int own = min((position + 1) / kBlock, ring_rows);
     const int boundary =
         window.first_recent_page((*first + gridDim.y + kPageTokens - 1) / kPageTokens);
@@ -582,7 +589,7 @@ __global__ void __launch_bounds__(kThreads)
                 if (warp_lane == 0) keys[b] = kUnreadable;
                 continue;
             }
-        } else if (b >= own || (window.enabled() && !window.readable(b, block, written, kPageBlocks))) {
+        } else if (window.enabled() ? !window.readable(b, block, written, kPageBlocks) : b >= own) {
             if (warp_lane == 0) keys[b] = kUnreadable;
             continue;
         }
@@ -681,7 +688,10 @@ __device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, in
         return;
     }
     const auto key_at = [keys](int b, bool& valid) {
-        valid = true;
+        // A row the call could not read holds kUnreadable (qsa_score_kernel's gate): it is no
+        // candidate at all, so the selection neither ranks nor counts it. A wide row -- a ring plus
+        // a pool past it, or an archive -- is scanned whole and leaves its unreadable rows out here.
+        valid = keys[b] != kUnreadable;
         return keys[b];
     };
     unsigned threshold = 0;
@@ -735,10 +745,14 @@ __global__ void __launch_bounds__(kTopBlocks)
 
 __global__ void __launch_bounds__(kThreads)
     qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
-                      int capacity, int* __restrict__ selected, int* __restrict__ counts) {
+                      int capacity, int* __restrict__ selected, int* __restrict__ counts,
+                      bool whole_row) {
     __shared__ RadixSelectStorage storage;
-    const int t      = blockIdx.x;
-    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    const int t = blockIdx.x;
+    // A windowed call defines a key for every row of its pool (its gate writes kUnreadable where the
+    // query may not read), so its selection scans the whole row and leaves those out; a tiled route
+    // writes keys only up to the query's own block and its selection is that prefix.
+    const int blocks = whole_row ? capacity : min((*first + t + 1) / kBlock, capacity);
     select_row(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks,
                selected + static_cast<std::int64_t>(t) * kTopBlocks, counts + t, storage);
 }
@@ -753,11 +767,11 @@ __global__ void __launch_bounds__(kThreads)
     qsa_split_select_kernel(const int* __restrict__ first,
                             const unsigned* __restrict__ keys_workspace, int capacity,
                             int* candidates, unsigned* __restrict__ done,
-                            int* __restrict__ selected, int* __restrict__ counts) {
+                            int* __restrict__ selected, int* __restrict__ counts, bool whole_row) {
     __shared__ RadixSelectStorage storage;
     __shared__ bool last;
     const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
-    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    const int blocks = whole_row ? capacity : min((*first + t + 1) / kBlock, capacity);
     const int parts  = (blocks + kPartBlocks - 1) / kPartBlocks;
     const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
     int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
@@ -770,11 +784,17 @@ __global__ void __launch_bounds__(kThreads)
     int* mine        = row + part * kTopBlocks;
     const int lo     = part * kPartBlocks;
     const int length = min(blocks - lo, kPartBlocks);
+    // A part of a wide row may hold fewer than 512 readable rows -- its span may sit over pool rows
+    // the gate hid -- so every slot starts at -1 and the final ranking skips those.
+    for (int i = tid; i < kTopBlocks; i += kThreads) mine[i] = -1;
+    __syncthreads();
     if (length <= kTopBlocks) {
-        for (int i = tid; i < length; i += kThreads) mine[i] = lo + i;
+        for (int i = tid; i < length; i += kThreads) {
+            if (keys[lo + i] != kUnreadable) mine[i] = lo + i;
+        }
     } else {
         const auto key_at = [keys, lo](int i, bool& valid) {
-            valid = true;
+            valid = keys[lo + i] != kUnreadable;
             return keys[lo + i];
         };
         unsigned threshold = 0;
@@ -796,8 +816,9 @@ __global__ void __launch_bounds__(kThreads)
     const int total =
         (parts - 1) * kTopBlocks + min(blocks - (parts - 1) * kPartBlocks, kTopBlocks);
     const auto key_at = [keys, row](int i, bool& valid) {
-        valid = true;
-        return keys[__ldcg(row + i)];
+        const int candidate = __ldcg(row + i);
+        valid               = candidate >= 0;
+        return valid ? keys[candidate] : 0u;
     };
     unsigned threshold = 0;
     int keep_equal     = 0;
@@ -1135,11 +1156,11 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
         qsa_split_select_kernel<<<grid, kThreads, 0, stream>>>(
             first, static_cast<const unsigned*>(keys.data), capacity,
             static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
-            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+            static_cast<int*>(selected.data), static_cast<int*>(counts.data), window.enabled());
     } else {
         qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
             first, static_cast<const unsigned*>(keys.data), capacity,
-            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+            static_cast<int*>(selected.data), static_cast<int*>(counts.data), window.enabled());
     }
     CUDA_CHECK(cudaGetLastError());
     if (best_first) {
