@@ -3692,6 +3692,93 @@ struct Executor::Impl {
         }
     }
 
+    // NINFER_DUMP_KV_PAGE=<page> (with NINFER_DUMP_KV_DIR): one page of the key plane, every
+    // second layer, and the bytes of every archive slot that holds that page -- written out at the
+    // end of the request for a comparison against another run's copy of the same page. A page's
+    // KV is a function of the tokens before it alone, so a windowed run's ring page and an
+    // archiving run's archived page must be byte for byte the same: any difference is the copy,
+    // not the model.
+    void report_kv_page() {
+        const char* which = std::getenv("NINFER_DUMP_KV_PAGE");
+        if (which == nullptr || sequences.empty()) { return; }
+        const char* dir     = std::getenv("NINFER_DUMP_KV_DIR");
+        const std::string root = dir != nullptr ? std::string(dir) : std::string(".");
+        const auto page = static_cast<std::uint32_t>(std::atoi(which));
+        const SequenceState& sequence = sequences.front();
+        std::fprintf(stderr, "KVMEM_PAGE_DUMP states=%zu plans=%zu pages=%u+%u\n",
+                     sequence.layers.size(), layers.size(), pages, pool_pages);
+        // NINFER_DUMP_KV_SCAN=<layer>: the first 512 bytes of every page of that layer's key
+        // plane, in one file, so which pages hold anything at all is visible at a glance.
+        if (const char* scan_layer = std::getenv("NINFER_DUMP_KV_SCAN")) {
+            const auto l = static_cast<std::size_t>(std::atoi(scan_layer));
+            if (l < sequence.layers.size()) {
+                const KvPlane& plane = sequence.layers[l].kv[0];
+                if (plane.p != nullptr) {
+                    const auto total = std::size_t(pages + pool_pages);
+                    const auto slice = std::size_t(512);
+                    std::vector<std::byte> all(total * slice);
+                    CUDA_CHECK(cudaMemcpy2D(all.data(), slice, plane.p,
+                                            static_cast<std::size_t>(plane.per_page), slice,
+                                            total, cudaMemcpyDefault));
+                    char name[512];
+                    std::snprintf(name, sizeof(name), "%s/scan_l%02zu.bin", root.c_str(), l);
+                    if (FILE* out = std::fopen(name, "wb")) {
+                        std::fwrite(all.data(), 1, all.size(), out);
+                        std::fclose(out);
+                    }
+                    std::fprintf(stderr, "KVMEM_PAGE_SCAN layer=%zu pages=%zu slice=%zu\n", l,
+                                 total, slice);
+                }
+            }
+        }
+        std::int32_t pool_slot = -1;
+        for (std::int32_t s = 0; s < sequence.recall.slots; ++s) {
+            if (sequence.recall.page[std::size_t(s)] == static_cast<std::int32_t>(page)) {
+                pool_slot = s;
+            }
+        }
+        const auto write = [&](const void* from, std::size_t bytes, const char* suffix) {
+            std::vector<std::byte> buffer(bytes);
+            CUDA_CHECK(cudaMemcpy(buffer.data(), from, bytes, cudaMemcpyDefault));
+            char name[512];
+            std::snprintf(name, sizeof(name), "%s/%s", root.c_str(), suffix);
+            if (FILE* out = std::fopen(name, "wb")) {
+                std::fwrite(buffer.data(), 1, buffer.size(), out);
+                std::fclose(out);
+            }
+        };
+        for (std::size_t l = 0; l < sequence.layers.size(); ++l) {
+            LayerState& state    = sequences.front().layers[l];
+            const KvPlane& plane = state.kv[0];
+            if (plane.p == nullptr) { continue; }
+            const auto per_page = static_cast<std::size_t>(plane.per_page);
+            char suffix[128];
+            std::snprintf(suffix, sizeof(suffix), "l%02zu_ring_%04u.bin", l, page);
+            write(static_cast<const std::byte*>(plane.p) + per_page * page, per_page, suffix);
+            if (pool_slot >= 0) {
+                std::snprintf(suffix, sizeof(suffix), "l%02zu_pool_%04u_s%03d.bin", l, page,
+                              pool_slot);
+                write(static_cast<const std::byte*>(plane.p) +
+                          per_page * (std::size_t(pages) + std::size_t(pool_slot)),
+                      per_page, suffix);
+            }
+            if (state.archive[0]) {
+                std::snprintf(suffix, sizeof(suffix), "l%02zu_archive_%04u.bin", l, page);
+                write(static_cast<const std::byte*>(state.archive[0]->data()) +
+                          per_page * std::size_t(kv_archive.slot(std::int32_t(page))),
+                      per_page, suffix);
+            }
+            std::fprintf(stderr,
+                         "KVMEM_PAGE_DUMP layer=%zu page=%u per_page=%zu streamed=%d pool_slot=%d "
+                         "archive_page_claim=%d\n",
+                         l, page, per_page, plane.host ? 1 : 0, pool_slot,
+                         std::size_t(kv_archive.slot(std::int32_t(page))) <
+                                 state.archive_page.size()
+                             ? state.archive_page[std::size_t(kv_archive.slot(std::int32_t(page)))]
+                             : -2);
+        }
+    }
+
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
     void allocate_staging() {
         if (stream_slots == 0) { return; }
@@ -3761,8 +3848,9 @@ struct Executor::Impl {
                 const std::uint32_t first = part.sequence->position + part.offset;
                 each_part(*part.sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
                     RankBinding bind(device, r);
-                    archive_evicted(state, ranks[r], [&](std::size_t p) { return state.kv[p].p; },
-                                    first, part.count);
+                    archive_evicted(*part.sequence, state, ranks[r],
+                                    [&](std::size_t p) { return state.kv[p].p; }, first,
+                                    part.count);
                 });
             }
         }
@@ -3777,8 +3865,8 @@ struct Executor::Impl {
     // pool overwrites them. Nothing selects from the archive yet: this only decides what a recall
     // would find there.
     template <class Data>
-    void archive_evicted(LayerState& state, RankState& rank, const Data& base, std::uint32_t first,
-                         std::int32_t count) {
+    void archive_evicted(SequenceState& sequence, LayerState& state, RankState& rank, const Data& base,
+                         std::uint32_t first, std::int32_t count) {
         if (!kv_archive.enabled() || state.archive[0] == nullptr) { return; }
         // How far the history has been written, on every call rather than only the ones that drop a
         // page: the diagnostic's `write_pages` is the layer's history, not where it last evicted.
@@ -3802,10 +3890,18 @@ struct Executor::Impl {
                 ++state.archive_lost_pages;
             }
             state.archive_page[std::size_t(slot)] = page;
+            const char* trace_env = std::getenv("NINFER_TRACE_RECALL");
+            const int trace_page  = trace_env != nullptr ? std::atoi(trace_env) : -1;
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 const KvPlane& plane = state.kv[i];
                 if (plane.p == nullptr || state.archive[i] == nullptr) { continue; }
                 const std::uint64_t per_page = plane.per_page;
+                const std::uint64_t ring_at  = std::uint64_t(kv_window.page(page)) * per_page;
+                std::uint32_t before = 0, after = 0;
+                if (page == trace_page && i == 0) {
+                    CUDA_CHECK(cudaMemcpy(&before, static_cast<const std::byte*>(base(i)) + ring_at,
+                                          4, cudaMemcpyDefault));
+                }
                 CUDA_CHECK(cudaMemcpyAsync(
                     static_cast<std::byte*>(state.archive[i]->data()) +
                         std::uint64_t(slot) * per_page,
@@ -3813,6 +3909,19 @@ struct Executor::Impl {
                         std::uint64_t(kv_window.page(page)) * per_page,
                     per_page, cudaMemcpyDefault, s));
                 state.archive_kv_bytes += per_page;
+                if (page == trace_page && i == 0) {
+                    CUDA_CHECK(ninfer::wait_for_stream(s));
+                    CUDA_CHECK(cudaMemcpy(&after,
+                                          static_cast<const std::byte*>(state.archive[0]->data()) +
+                                              std::uint64_t(slot) * per_page,
+                                          4, cudaMemcpyDefault));
+                    std::fprintf(stderr,
+                                 "KVMEM_ARCHIVE_WRITE layer_is_%zu page=%d slot=%d ring_page=%d "
+                                 "before=%08x after=%08x first=%u count=%d used=%d boundary=%d seq_pos=%u\n",
+                                 i, page, slot, kv_window.page(page), before, after,
+                                 static_cast<unsigned>(first), count, used, boundary,
+                                 sequences.front().position);
+                }
             }
             // The page's pooled keys: the rows kv_window.block() gave its blocks, copied within
             // `pooled` to the archive's own rows at the same slot, which is the domain a selection
@@ -3837,6 +3946,48 @@ struct Executor::Impl {
                     ops::qsa_indexer_page_key(archived, page_keys, slot, s);
                 }
                 state.archive_key_bytes += key_page;
+            }
+            // The same page's pooled keys, read back after the copy: a recall is named by the
+            // archive rows' scores, so a zero here is a page no score can name.
+            if (page == trace_page && state.pooled.p != nullptr && archive_slots != 0) {
+                auto* const keys = static_cast<const std::byte*>(state.pooled.p);
+                const std::uint64_t row    = std::uint64_t(config.indexer_head_dim) * 4;
+                const std::uint64_t source = std::uint64_t(kv_window.page(page)) * key_page;
+                const std::uint64_t archived =
+                    std::uint64_t(pooled_slots) * row + std::uint64_t(slot) * key_page;
+                std::uint32_t key_before = 0, key_after = 0;
+                CUDA_CHECK(cudaMemcpy(&key_before, keys + source, 4, cudaMemcpyDefault));
+                CUDA_CHECK(ninfer::wait_for_stream(s));
+                CUDA_CHECK(cudaMemcpy(&key_after, keys + archived, 4, cudaMemcpyDefault));
+                std::fprintf(stderr,
+                             "KVMEM_ARCHIVE_KEYS page=%d slot=%d arch_row=%llu before=%08x "
+                             "after=%08x first=%u\n",
+                             page, slot, static_cast<unsigned long long>(archived / key_page),
+                             key_before, key_after, static_cast<unsigned>(first));
+            }
+            // A page the recall pool already holds has to sit in this layer's pool too: a recall
+            // writes every layer's planes at once, and a layer whose archive did not hold the page
+            // yet received zeros there (docs §12.17). Now that this layer's archive has it, fill
+            // the layer's pool page from the archive.
+            const std::int32_t resident = sequence.recall.slot_of(page);
+            if (resident >= 0) {
+                for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                    const KvPlane& plane = state.kv[i];
+                    if (plane.p == nullptr || state.archive[i] == nullptr) { continue; }
+                    const std::uint64_t per_page = plane.per_page;
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::byte*>(plane.p) +
+                            std::uint64_t(pages + resident) * per_page,
+                        static_cast<const std::byte*>(state.archive[i]->data()) +
+                            std::uint64_t(slot) * per_page,
+                        per_page, cudaMemcpyDefault, s));
+                }
+                if (page == trace_page) {
+                    std::fprintf(stderr,
+                                 "KVMEM_RECALL_FILL page=%d archive_slot=%d pool_slot=%d "
+                                 "first=%u\n",
+                                 page, slot, resident, static_cast<unsigned>(first));
+                }
             }
             ++state.archive_copied_pages;
         }
@@ -4211,25 +4362,49 @@ struct Executor::Impl {
                 static_cast<std::int32_t*>(rank.block_tables[sequence.slot].p) + page;
             CUDA_CHECK(cudaMemcpy(table, &entry, 4, cudaMemcpyHostToDevice));
         }
-        const auto copy_state = [&](LayerState& state, std::size_t r) {
+        const auto trace_page = [&] {
+            const char* value = std::getenv("NINFER_TRACE_RECALL");
+            return value != nullptr ? std::atoi(value) : -1;
+        }();
+        const auto copy_state = [&](LayerState& state, std::size_t r, std::size_t layer) {
             RankBinding bind(device, r);
             const cudaStream_t s = ranks[r].stream;
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 if (state.kv[i].p == nullptr || state.archive[i] == nullptr) { continue; }
                 const std::uint64_t per_page = state.kv[i].per_page;
+                void* const destination      = static_cast<std::byte*>(state.kv[i].p) +
+                                          std::uint64_t(entry) * per_page;
                 CUDA_CHECK(cudaMemcpyAsync(
-                    static_cast<std::byte*>(state.kv[i].p) +
-                        std::uint64_t(entry) * per_page,
+                    destination,
                     static_cast<const std::byte*>(state.archive[i]->data()) +
                         std::uint64_t(kv_archive.slot(page)) * per_page,
                     per_page, cudaMemcpyDefault, s));
+                if (i == 0 && page == trace_page) {
+                    std::uint32_t source_head = 0;
+                    CUDA_CHECK(cudaMemcpy(&source_head,
+                                          static_cast<const std::byte*>(state.archive[i]->data()) +
+                                              std::uint64_t(kv_archive.slot(page)) * per_page,
+                                          4, cudaMemcpyDefault));
+                    CUDA_CHECK(ninfer::wait_for_stream(s));
+                    std::uint32_t head = 0;
+                    CUDA_CHECK(cudaMemcpy(&head, destination, 4, cudaMemcpyDefault));
+                    std::fprintf(stderr,
+                                 "KVMEM_RECALL_COPY layer=%zu rank=%zu page=%d slot=%d entry=%d "
+                                 "dst=%p plane=%p per_page=%llu src_head=%08x head=%08x "
+                                 "claim=%d seq_pos=%u\n",
+                                 layer, r, page, slot, entry, destination, state.kv[i].p,
+                                 static_cast<unsigned long long>(per_page), source_head, head,
+                                 state.archive_page[std::size_t(kv_archive.slot(page))],
+                                 sequence.position);
+                }
             }
         };
         for (std::size_t i = 0; i < layers.size(); ++i) {
-            each_part(sequence, i,
-                      [&](std::size_t r, const LayerPlan&, LayerState& s) { copy_state(s, r); });
+            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& s) {
+                copy_state(s, r, i);
+            });
         }
-        if (mtp) { copy_state(sequence.mtp, model.head_rank()); }
+        if (mtp) { copy_state(sequence.mtp, model.head_rank(), layers.size()); }
         if (options.kv_verify_transfers) { verify_kv_use(sequence, page, slot); }
     }
 
@@ -6241,11 +6416,20 @@ struct Executor::Impl {
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
-        // A graph body takes its evictions from the pass's prologue (archive_prologue): the copy
-        // set is a function of the call's position range, and a capture would replay the first
-        // call's addresses. An eager body keeps its own copy, ordered against its own append.
+        // The pass's evictions, for *every* layer, at the first layer that reaches them: a page
+        // that leaves the window inside this pass has to sit in each layer's archive before the
+        // first selection that can name it, because a recall writes all layers' pool planes at
+        // once. Evicting inside each layer's own part instead left this pass's dropped pages
+        // missing from every deeper layer's archive, and the recall copied zeros into their pool
+        // pages -- a page the block table called resident while nine of ten attention layers read
+        // an all-zero one (docs §12.17).
+        // The pass's evictions for this layer, ordered against this layer's own append. A page
+        // that leaves the window here is archived for this layer only -- the layer's own pool page
+        // is filled from the archive when a recall already holds the page (archive_evicted), which
+        // is what keeps a recall's zero copy out of the layers that had not archived it yet.
         if (!graph_body) {
-            archive_evicted(state, rank, [&](std::size_t i) { return state.kv[i].p; }, in.first,
+            archive_evicted(*part.sequence, state, rank,
+                            [&](std::size_t q) { return state.kv[q].p; }, in.first,
                             static_cast<std::int32_t>(n));
         }
         ops::kv_cache_append(ko, v3, positions, cache, s);
@@ -7965,6 +8149,10 @@ struct Executor::Impl {
         // graph at capture (bind_segments re-captures when it flips).
         const bool pass1_gated = pool_pages != 0 && first.recall.full();
         graph_body = shape != nullptr;
+        // A captured body takes its evictions here, before the body: the copy set follows from the
+        // call's position range alone, and a capture would replay the first call's addresses. An
+        // eager body (a prompt chunk) evicts inside its first attention layer instead, where the
+        // chunk's own first position is known (qsa_part).
         if (graph_body) { archive_prologue(parts); }
         const bool replay = shape != nullptr && bind_segments(*shape, first, t, pass1_gated);
         for (std::size_t i = 0; i < segments.size(); ++i) {
@@ -10739,7 +10927,13 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
     : impl_(std::make_unique<Impl>(model, device, std::move(options))) {}
 
 Executor::~Executor() {
-    if (!impl_ || !impl_->options.kv_verify_transfers) { return; }
+    if (!impl_) { return; }
+    try {
+        impl_->report_kv_page();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "KVMEM_PAGE_DUMP unavailable: %s\n", error.what());
+    }
+    if (!impl_->options.kv_verify_transfers) { return; }
     try {
         impl_->report_stream_counters();
         impl_->report_archive();
