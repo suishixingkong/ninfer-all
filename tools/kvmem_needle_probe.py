@@ -111,6 +111,10 @@ SUMMARY = {
     "prompt tokens": re.compile(r"^\s*summary\s+prompt tokens\s+(\d+)"),
     "generated": re.compile(r"^\s*summary\s+generated tokens\s+(\d+)"),
     "prefill": re.compile(r"^\s*summary\s+prefill speed\s+([\d.]+)([km]?) tok/s"),
+    # Decode sits beside prefill in every verdict a KV path is read from, and the shape of the
+    # answer is only worth recording against its stop reason (docs §12.24).
+    "decode": re.compile(r"^\s*summary\s+decode speed\s+([\d.]+)([km]?) tok/s"),
+    "finish": re.compile(r"^\s*summary\s+finish reason\s+(\S+)"),
     "max context": re.compile(r"^\s*summary\s+max context\s+(\d+)"),
 }
 
@@ -256,7 +260,8 @@ def run_cell(args, cell):
             "truncated": truncated, "generated": generated, "behind": behind,
             "prompt_tokens": int(summary.get("prompt tokens", 0) or 0),
             "max_context": int(summary.get("max context", 0) or 0),
-            "prefill": summary.get("prefill", ""), "lines": lines, "wall_s": round(wall, 1),
+            "prefill": summary.get("prefill", ""), "decode": summary.get("decode", ""),
+            "finish": summary.get("finish", ""), "lines": lines, "wall_s": round(wall, 1),
             "keyring": keyring, "ranks": ranks,
             "answer": " ".join(answer.split())[:400]}
 
@@ -326,9 +331,10 @@ def main():
             continue
         verdict = ("HIT" if result["recalled"] else
                    "TRUNC" if result["truncated"] else "MISS")
-        print("%s  prompt %6d tok  %5d behind  prefill %-6s %3.0f s  %-5s  %s"
+        print("%s  prompt %6d tok  %5d behind  prefill %-6s dec %-5s %3.0f s  %-5s %-12s  %s"
               % (describe(cell), result["prompt_tokens"], result["behind"], result["prefill"],
-                 result["wall_s"], verdict, result["answer"][:96]), flush=True)
+                 result["decode"], result["wall_s"], verdict, result["finish"],
+                 result["answer"][:96]), flush=True)
         if args.repeat > 1:
             # The same prompt twice must give the same tokens: decoding is greedy, so anything
             # else is a nondeterminism in the pipeline and makes the cell's verdict worthless.
