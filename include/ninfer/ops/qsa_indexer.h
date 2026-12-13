@@ -99,7 +99,10 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
 // keys after the call -- monotonic in the score, kUnreadable (0x7fffffff) below every real one --
 // for a caller that reads a row's rank out of them (the rank diagnostic). The rows are in
 // increasing row order, or best first (`best_first`) -- a recall that fills its pool in the order
-// the rows come must not let rows a query ranked lower take the slots.
+// the rows come must not let rows a query ranked lower take the slots. `page_keep`, when given, is
+// a byte a page of the capability pool indexed by `row / kPageBlocks` (so an archive-only call with
+// `ring_rows` 0 reads it at its slot, and a whole-pool call reads the ring's pages and the pool's
+// in one space): a row of a page marked 0 is not scored.
 void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_position,
                              const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                              const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
@@ -127,6 +130,23 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
                              const Tensor& page_keys, WorkspaceArena& workspace,
                              std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
                              KvArchive archive = {}, std::int32_t boundary = 0);
+// The pool's own page shortlist (docs §12.26), the same coarse form over the rows a windowed
+// selection scores: a mean key a page of the capability pool -- the window's ring pages, then the
+// recalled archive pages at their slots -- in one index space where a row's page is
+// `row / kPageBlocks`. Only the `keep` best pages (ties kept) stay marked 1 in `page_keep`, an I8
+// [capacity / kPageBlocks] the caller owns, and `select_rows` reads it as its `page_keep`: a row
+// of a page it dropped is not scored, which is what a shortlist is for. A pool slot no recall has
+// filled takes no part, and `boundary` is the archive's own (the caller's, as page_select takes
+// it: `first_position` is a device word this host side never dereferences). `page_keep` must hold
+// fewer pages than the pool has, or nothing is saved.
+void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_position,
+                                  const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                                  const Tensor& pooled, WorkspaceArena& workspace,
+                                  std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
+                                  KvWindow window, KvArchive archive,
+                                  const std::int32_t* block_table, std::int32_t ring_rows,
+                                  std::int32_t boundary);
+
 void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive archive,
                         const std::int32_t* block_table, Tensor& selected, Tensor& counts,
                         cudaStream_t stream);

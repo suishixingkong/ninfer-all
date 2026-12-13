@@ -62,7 +62,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <memory>
@@ -127,6 +129,18 @@ const std::int32_t kNameEvery = [] {
     const char* value = std::getenv("NINFER_NAME_EVERY");
     const int parsed  = value != nullptr ? std::atoi(value) : 0;
     return parsed > 0 ? parsed : 2;
+}();
+// The pool's own page shortlist (docs §12.26): pass 2's selection scores a mean key a page of the
+// capability pool -- the window's ring pages, then the recall pool's -- and reads only the rows of
+// the pages it keeps, which is the archive's coarse filter (docs §12.13) extended past the pool's
+// own small page count. NINFER_PAGE_SHORTLIST=<pages> sets the keep count; 0 or unset leaves it
+// off, so the default is the selection this repository measured before the shortlist existed. The
+// row that matters: a quarter of the pool's pages is where a needle filling three of a page's
+// sixteen blocks survives, an eighth drops it, and what a shortlist saves shrinks with the ratio.
+const std::int32_t kPageShortlistKeep = [] {
+    const char* value = std::getenv("NINFER_PAGE_SHORTLIST");
+    const int parsed  = value != nullptr ? std::atoi(value) : 0;
+    return parsed > 0 ? parsed : 0;
 }();
 // The pages a pass's first selection keeps as candidates: an eighth of what the archive holds, and
 // at least kCoarseMinKeep of them.
@@ -822,6 +836,11 @@ struct LayerState {
     // in; `page_keep` is the I8 [archive pages] shortlist a call's first pass writes and the rows'
     // selection reads, so a pass scores an eighth of the pages and none of the others' rows.
     DeviceBuffer page_keys, page_keep;
+    // The capability pool's own shortlist (docs §12.26, NINFER_PAGE_SHORTLIST): the I8
+    // [(ring + pool rows) / 16] mask pass 2 writes and reads, one byte a page of the pool -- the
+    // ring's pages and the recalled ones in one index space, which `page_keys` above cannot cover
+    // because it holds the archive's slots and not the ring's.
+    DeviceBuffer pool_page_keep;
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
     std::array<DeviceBuffer, 4> pool;
@@ -3377,6 +3396,16 @@ struct Executor::Impl {
                              std::uint64_t(kv_archive.capacity_pages) * 4);
             state.page_keep = DeviceBuffer(std::uint64_t(kv_archive.capacity_pages));
             bytes += state.page_keys.bytes + state.page_keep.bytes;
+        }
+        // The pool's own page shortlist: a byte a page of the capability pool (docs §12.26), which
+        // is what pass 2 needs when the ring and the recall pool together hold more pages than a
+        // shortlist should keep.
+        if (kPageShortlistKeep > 0) {
+            const std::uint64_t pool_pages = std::uint64_t(pooled_slots + archive_slots) / 16;
+            if (pool_pages > std::uint64_t(kPageShortlistKeep)) {
+                state.pool_page_keep = DeviceBuffer(pool_pages);
+                bytes += state.pool_page_keep.bytes;
+            }
         }
         memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
         memory.kv_bytes += device_kv;
@@ -6686,12 +6715,34 @@ struct Executor::Impl {
         }
         {
             auto scope = ws.scope();
+            // The pool's page shortlist (docs §12.26): one mean key a page over the ring's pages and
+            // the recalled ones, then only the kept pages' rows are scored. It is the archive's
+            // coarse filter (above) carried past the pool's own pages, so it pays off only where
+            // the pool holds more pages than a shortlist should keep.
+            const std::uint8_t* pool_keep = nullptr;
+            if (kPageShortlistKeep > 0 && state.pool_page_keep.p != nullptr &&
+                domain / 16 > kPageShortlistKeep) {
+                // Once a process, so a cell's log carries the geometry the shortlist ran at (the
+                // probe's line filter drops a KVMEM line).
+                static std::atomic<bool> reported{false};
+                if (!reported.exchange(true)) {
+                    std::fprintf(stderr, "KVMEM_PAGE_SHORTLIST keep=%d of %d pages (ring %d)\n",
+                                 int(kPageShortlistKeep), int(domain / 16),
+                                 int(std::int32_t(pooled_slots) / 16));
+                }
+                ops::qsa_indexer_pool_page_select(
+                    index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
+                    static_cast<std::uint8_t*>(state.pool_page_keep.p), kPageShortlistKeep, s,
+                    kv_window, kv_archive, static_cast<const std::int32_t*>(block_table),
+                    std::int32_t(pooled_slots), boundary);
+                pool_keep = static_cast<const std::uint8_t*>(state.pool_page_keep.p);
+            }
             ops::qsa_indexer_select_rows(
                 index, first, iw, config.rms_norm_eps, yarn, pooled, ws, selected, counts, s,
                 select_key_bytes, kv_window, kv_archive,
                 static_cast<const std::int32_t*>(block_table), std::int32_t(pooled_slots),
                 track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
-                /*best_first=*/pool_pages != 0);
+                /*best_first=*/pool_pages != 0, pool_keep);
         }
         if (track) {
             report_ranks(rank, 2, in.first, n, static_cast<std::int32_t>(domain), boundary, used);
