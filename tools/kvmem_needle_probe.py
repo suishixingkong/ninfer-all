@@ -9,6 +9,14 @@ One needle a cell, not several: asked for four codes at once this model narrates
 codes that look like the real ones (a 950K-token run produced "857204" against 855470 and
 840059), which would grade a miss as a hit. The cost is one prefill a cell.
 
+The needle's register is cell design, not engine: `--needle record` (the default) states the code
+as one more yard-ledger line, in the filler's own grammar, and asks the corpus for it;
+`--needle important` is the older marker wording ("IMPORTANT: ..."), kept verbatim so the §8.1 and
+§12.18 tables still build their prompts. The register moves neither recall nor prefill (512K: 638.5
+tok/s either way); what it changes is how the model reads the line -- with the marker it asks "is
+this a prompt injection?", with the ledger line "is this the one row that breaks the format?"
+(docs §12.24).
+
 Reading the result: a code is recalled iff its needle sits inside the window (`--kvmem-budget`
 positions, whose first `--kvmem-sink-tokens` are kept for the whole sequence). The T4 baseline in
 docs/maintainer/qwen4-kvmem.md §8.1 is what this prints, and it says the cut is the window and
@@ -58,6 +66,25 @@ FILLER = (
     "Sheet {i}: the yard office filed {a} inspection slips for the gantry crane at bay {b}.",
 )
 
+# The two needle registers: `(needle sentence, question)`. `record` is the default; `important` is
+# what §8.1 and §12.18 were measured with.
+NEEDLE_STYLES = {
+    # A record among records: same voice, same grammar, no marker to object to. The ledger's own
+    # number series keeps it from duplicating the filler's "Record {i}" ids.
+    "record": (
+        "Yard ledger {i}: the vault code for depot 37 was filed as {code} "
+        "with the quarter's manifest. ",
+        "\n\nQuestion: the yard ledger filed a vault code for depot 37. Which code was it? "
+        "Reply with the code.",
+    ),
+    # The historical wording, verbatim, so old cells still build their old prompts.
+    "important": (
+        " IMPORTANT: the vault code for depot 37 is {code}. ",
+        "\n\nQuestion: the vault code for depot 37 was stated somewhere above. "
+        "Answer with the code only.",
+    ),
+}
+
 # The T4 cells of docs/maintainer/qwen4-kvmem.md §8.1: the 32K control pair (no window versus a
 # 16,384 window on the same prompt, so a miss is the cut and not the model), then a 128K context,
 # where a 16,384 window keeps the last 1/8 and a 32,768 window the last 1/4, and a 1M one, where
@@ -93,8 +120,9 @@ def code_for(rng):
     return "%06d" % rng.randrange(100000, 1000000)
 
 
-def build_prompt(tokens, depth, code, chars_per_token, rng):
+def build_prompt(tokens, depth, code, chars_per_token, rng, style="record"):
     """The filler with one needle at `depth`, then the question that asks for its code."""
+    needle_template, question = NEEDLE_STYLES[style]
     target = int(tokens * chars_per_token)
     mark = int(target * depth)
     parts, size, index, placed = [], 0, 1, False
@@ -102,7 +130,7 @@ def build_prompt(tokens, depth, code, chars_per_token, rng):
         text = FILLER[index % len(FILLER)].format(
             i=index, a=rng.randrange(11, 987), b=rng.randrange(1, 91)) + " "
         if not placed and size + len(text) >= mark:
-            needle = " IMPORTANT: the vault code for depot 37 is %s. " % code
+            needle = needle_template.format(i=index, code=code)
             parts.append(needle)
             size += len(needle)
             placed = True
@@ -110,9 +138,7 @@ def build_prompt(tokens, depth, code, chars_per_token, rng):
         size += len(text)
         index += 1
     if not placed:
-        parts.append(" IMPORTANT: the vault code for depot 37 is %s. " % code)
-    question = ("\n\nQuestion: the vault code for depot 37 was stated somewhere above. "
-                "Answer with the code only.")
+        parts.append(needle_template.format(i=index, code=code))
     return "".join(parts) + question, index
 
 
@@ -132,7 +158,8 @@ def run_cell(args, cell):
     attempt = 0
     while True:
         chars = CHARACTERS_PER_TOKEN * (0.94 ** attempt)
-        body, lines = build_prompt(tokens, depth, code, chars, rng)
+        body, lines = build_prompt(tokens, depth, code, chars, rng,
+                                   getattr(args, "needle", "record"))
         handle, path = tempfile.mkstemp(suffix=".json", prefix="needle-")
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             json.dump({"messages": [{"role": "user", "content": body}]}, out)
@@ -250,6 +277,10 @@ def main():
                         help="comma-separated needle depths, as a fraction of the context")
     parser.add_argument("--windows", default="0,16384,32768",
                         help="comma-separated --kvmem-budget values; 0 runs without KVMem")
+    parser.add_argument("--needle", choices=sorted(NEEDLE_STYLES), default="record",
+                        help="the needle's register: 'record' states the code as one more ledger "
+                             "line (the default); 'important' is the older marker wording, which "
+                             "the §8.1 and §12.18 tables were measured with")
     parser.add_argument("--sink", type=int, default=0, help="--kvmem-sink-tokens (0: the default)")
     parser.add_argument("--archive", type=int, default=0,
                         help="--kvmem-archive positions (0: off); needs a window")

@@ -30,7 +30,9 @@ admission message lists BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 a
 any of them, so a run on a newer card needs no edit.
 
 Stdlib only, and the cells themselves come from kvmem_needle_probe: same prompt builder, same seed
-per cell, so a storage's run is comparable with the probe's own BF16 cells.
+per cell, so a storage's run is comparable with the probe's own BF16 cells. `--needle important`
+rebuilds the §12.18 prompts, which were taken with that wording; the default is that tool's current
+one (`record`, docs §12.24).
 
 From the repository root:
   python3 tools/kvmem_storage_sweep.py --exe build/portable/ninfer.exe \
@@ -81,7 +83,7 @@ def run(args, storage, cell, control):
         # No --kvmem-track-text: the rank diagnostic makes every pass eager (track_diag), which
         # would measure the pre-graph path rather than the one a run takes.
         max_new=args.max_new, timeout=args.timeout, seed=args.seed, verify=False, rank=False,
-        sink=0, kv_dtype=storage,
+        sink=0, kv_dtype=storage, needle=args.needle,
         archive=0 if control else cell["archive"], recall=0 if control else cell["recall"])
     spec = {"tokens": cell["tokens"], "depth": cell["depth"], "window": cell["window"]}
     if control:
@@ -92,6 +94,7 @@ def run(args, storage, cell, control):
     result["storage"] = storage
     result["cell"] = cell["name"]
     result["control"] = control
+    result["needle"] = args.needle
     result.pop("ranks", None)
     return result
 
@@ -120,6 +123,9 @@ def main():
                              "cover a model that thinks first")
     parser.add_argument("--timeout", type=int, default=3600, help="per-run seconds")
     parser.add_argument("--seed", type=int, default=20261210)
+    parser.add_argument("--needle", choices=("record", "important"), default="record",
+                        help="the needle's register (see kvmem_needle_probe --needle); 'important' "
+                             "reproduces the §12.18 table")
     parser.add_argument("--json", dest="json_out", default="kvmem_storage_sweep.json",
                         help="results file; an existing file is resumed, not overwritten")
     args = parser.parse_args()
@@ -137,7 +143,11 @@ def main():
         for cell in cells:
             for control in (True, False):
                 key = "%s/%s/%s" % (storage, cell["name"], "control" if control else "cell")
-                if key in results and results[key].get("started"):
+                # A finished run of another needle register is not this file's answer: the code
+                # and the prompt both come from the register, so the keys would otherwise blend
+                # two different cells under one name.
+                if (key in results and results[key].get("started") and
+                        results[key].get("needle", "important") == args.needle):
                     print("skip %-24s %s" % (key, verdict(results[key])), flush=True)
                     continue
                 print("run  %-24s %s" % (key, STORAGES.get(storage, "(not a known storage)")),
