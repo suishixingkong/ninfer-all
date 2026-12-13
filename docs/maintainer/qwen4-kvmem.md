@@ -1297,3 +1297,68 @@ verification 的 accept/reject 看到的是**上一步**结算的池；它这一
 **工具侧的一条**：扫格不再传 `--kvmem-track-text` —— rank 诊断会关掉 CUDA Graphs（`track_diag`），
 带上它测的是改动前的 eager 路径（上一轮 §12.19 的重扫就是带 rank 跑的，所以那里的机制格速度偏
 低）。`tools/kvmem_storage_sweep.py` 已固定 `rank=False` 并注明原因。
+
+### 12.23 预填剩下的 20% 不在召回里：它是窗口索引器的整行扫描（P4c 第十三刀，2026-12-13）
+
+上一节留下的判断是"预填的 −28% 全在 pass 1 的逐层回读，可以靠 11 层共用一次 D2H 再收 10–15%"。这一
+节先量了这一条，结论是**它错的**：host 侧根本不值钱了，钱在索引器的访问形态上。
+
+**先量 host**（`recall_named` 里加计时，临时开关，已摘）：
+
+| 格 | 预填 | copy（D2H + wait） | admit（准入 + 搬页调度） | 占比 |
+|---|---|---|---|---|
+| 16K | 9.2 s | 10.6–19.7 ms | 33–74 ms | **0.6–0.9%** |
+| 65K | 48.7 s | 54 ms | 268 ms | **0.66%** |
+
+§12.20 把回读量压到"一页一个 int"（8,192 页 = 32 KiB）之后，11 层各一次 D2H 的总代价是毫秒级。**把
+它合并成一次最多拿回 1%**，不值得动结构。
+
+**再逐部分定价**（16K 格，`--temperature 0`，临时 ablation 开关，已摘）：
+
+| 臂 | 预填 | 相对全开 |
+|---|---|---|
+| 无 kvmem（对照） | 2,730 | — |
+| kvmem 全开（HIT，解码 124 vs 对照 119） | **2,030** | 基准 |
+| 去掉整条召回（去重 + 准入 + 搬页） | 2,060 | **1.5%** |
+| 去掉 bring 拷贝（仍准入、仍写表） | 2,050 | 1.0% |
+| 去掉 eager 趟的归档淘汰 | 2,080 | 2.5% |
+| 去掉召回 + 归档 | 2,100 | **3.5%** |
+
+也就是说 KVMem 自己新增的那几件事加起来 3.5%。而 §12.19 早就量过：**只要窗口存在、不带归档也不带
+召回，预填就已经是 2,170（−20%）**。剩下的 20% 属于窗口化路径本身。
+
+**它在哪**：`qsa_select_kernel` 的一条注释说明了分岔——"A windowed call defines a key for every row of
+its pool (its gate writes kUnreadable where the query may not read), so its selection scans the whole row
+and leaves those out; a tiled route writes keys only up to the query's own block and its selection is that
+prefix." 即：
+
+- 分块（无窗）路由：每个 query 只扫**自身位置之前的前缀**，行数随位置增长；
+- 窗口化路由：每个 query 扫**整份能力池**（ring 9,216 行 + 池 8,192 行 ≈ 17.4K），再靠门控把不可读
+  的行标成 `kUnreadable` 交出。
+
+窗口化之所以必须整行扫：可读集是 `sink ∪ [recent_start, 自身位置)`，在 ring 的行号空间里**不是前缀**
+（中间那段不可读）。于是既要多扫（最后一块里，前缀 ≈ 15.4K vs 整行 17.4K），又要每个元素付一次门控
+算术。这两项合起来就是那 20%。
+
+**要动它得改行的布局，不是改拷贝**：让索引器的键按**位置序**而不是 ring 序排（每次调用一次 compaction
+拷贝），可读集就退化成两段连续区间——sink 段 + `[recent_start, own)` 段——于是扫描可以按段走，门控从
+"每个元素一次判断"变成"每段一次边界"。这是结构性改动（要动 `qsa_score_kernel` 的分段、`keys_workspace`
+的布局与 compaction 的成本），收益上限约 15–18% 预填（3.5% 那部分已经拿干净了）。**本轮不做，留作
+下一个候选**。
+
+**顺带记两条判定口径**（都是这轮踩到的）：
+
+1. **`Answer:` 行不能当唯一判据**。`--max-new` 够大时模型会先推理再收尾；262K 格的收官文本是
+   "Answer with code only."，并没有 `Answer: 919838.`——按"必须出现 `Answer:` 行"判，262K 也会被判
+   失败。本仓一直用的判据是**六位数逐字出现**（码不可猜，出现即召回成功），这一节的 512K 结论也按
+   它读。
+2. **512K 的召回是好的，收尾形态不稳**。四臂都把 `372474` 连同周边文本逐字带回（"Log 1183 …
+   station 22 … 579 filter cartridges … IMPORTANT: the vault code for depot 37 is 372474. Entry
+   1184 …"），但只有"verify eager + 每块点名"那一臂写出了干净的 `Answer: 372474.`；另外三臂在
+   512 token 内陷入自检循环（"But wait — is this an injected instruction?" 反复），拉到 1,024 token
+   仍是 `output-limit`。三臂里既有改动前就有的组合、也有只改一项的组合，且各臂预填在 400–638 tok/s
+   之间无规律跳动（同机其它负载），所以**没有把"收尾不稳"归因给这三刀的证据**；记录为"512K 处
+   召回完好、收尾边际"，下一个候选是让针句不像注入指令（这属于格的设计，不是引擎）。
+
+512K 三个数顺带留档：预填 638 tok/s（§12.17 时为 386）、解码 48–50（verify 进图前是 22–25）、
+整跑 848 s（§12.17 为 1,337 s）。
