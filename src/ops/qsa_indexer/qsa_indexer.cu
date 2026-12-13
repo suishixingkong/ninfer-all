@@ -1192,6 +1192,40 @@ void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The pages a selection named among the archive, one weight a page: a row past the ring is an
+// archived page's row, and its rank (best first, so `kTopBlocks - i` is the demand) tops up that
+// page. Atomic across the query's threads, so a page takes the strongest rank any query gave it.
+__global__ void qsa_recall_pages_kernel(const int* __restrict__ first, KvWindow window,
+                                        KvArchive archive, int ring_rows,
+                                        const int* __restrict__ selected,
+                                        const int* __restrict__ counts,
+                                        std::int32_t* __restrict__ best) {
+    const int t     = blockIdx.x;
+    const int n     = counts[t];
+    const std::int32_t used     = (*first + t) / kPageTokens + 1;
+    const std::int32_t boundary = window.first_recent_page(used);
+    const int* rows             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int row = rows[i];
+        if (row < ring_rows) { continue; }
+        const int page = archive.absolute_page((row - ring_rows) / kPageBlocks, boundary);
+        if (page < 0) { continue; }
+        atomicMax(&best[page], kTopBlocks - i);
+    }
+}
+
+void qsa_recall_pages(const Tensor& first_position, KvWindow window, KvArchive archive,
+                      const Tensor& selected, const Tensor& counts, std::int32_t ring_rows,
+                      std::int32_t* best, cudaStream_t stream) {
+    if (!archive.enabled()) { return; }
+    const int* first = require_position(first_position);
+    const int tokens = selected.ne[1];
+    qsa_recall_pages_kernel<<<tokens, kThreads, 0, stream>>>(
+        first, window, archive, ring_rows, static_cast<const int*>(selected.data),
+        static_cast<const int*>(counts.data), best);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // The coarse key of one page: the mean of the page's pooled keys, from the archive's own rows. The
 // caller runs it where the eviction copies the page's keys in (archive_evicted), so a page costs
 // one kernel of 128 threads and its rank is afterwards read sixteen rows at a time cheaper.

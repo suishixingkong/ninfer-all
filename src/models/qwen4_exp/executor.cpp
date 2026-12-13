@@ -1350,6 +1350,10 @@ struct Executor::Impl {
     std::uint64_t stream_forgets = 0;
     // The host readback of a call's selected rows, which the recall's page list is drawn from.
     std::vector<std::int32_t> recall_rows;
+    // The pages a selection named, one weight a page (qsa_recall_pages): the device copy and the
+    // host read of it, which replaces the rows x budget walk on the host.
+    DeviceBuffer recall_best;
+    std::vector<std::int32_t> recall_best_host;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select): a
     // call scores its queries in spans within it, the selections unchanged. Bounded rather than
     // unlimited, because the arena that holds it is sized by the pool's rows (workspace_bytes) and
@@ -4237,9 +4241,30 @@ struct Executor::Impl {
     }
 
     void recall_named(LayerState& state, SequenceState& sequence, RankState& rank,
-                      const Tensor& selected, const Tensor& counts, std::int32_t tokens,
-                      std::int32_t boundary, std::int32_t ring_rows) {
+                      const Tensor& first, const Tensor& selected, const Tensor& counts,
+                      std::int32_t tokens, std::int32_t boundary, std::int32_t ring_rows) {
         if (!kv_archive.enabled() || pool_pages == 0) { return; }
+        // The pages, not the rows: the selection names up to 512 rows a query and every row past
+        // the ring is an archived page's, so reading them back and walking tokens x rows on the
+        // host cost 1.28 s of a 9.2 s prefill at 16K (docs §12.20). The kernel resolves row to
+        // page and keeps the strongest rank a page, and the host reads one int a page. The
+        // key-ring read-back is the exception: it checks rows, so it takes the row path.
+        if (!options.kv_verify_transfers) {
+            const std::int32_t pages = kv_archive.capacity_pages;
+            if (recall_best.bytes < std::uint64_t(pages) * 4) {
+                recall_best = DeviceBuffer(std::uint64_t(pages) * 4);
+            }
+            recall_best_host.resize(std::size_t(pages));
+            CUDA_CHECK(cudaMemsetAsync(recall_best.p, 0, std::size_t(pages) * 4, rank.stream));
+            ops::qsa_recall_pages(first, kv_window, kv_archive, selected, counts, ring_rows,
+                                  static_cast<std::int32_t*>(recall_best.p), rank.stream);
+            CUDA_CHECK(cudaMemcpyAsync(recall_best_host.data(), recall_best.p,
+                                       std::size_t(pages) * 4, cudaMemcpyDeviceToHost,
+                                       rank.stream));
+            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            recall_apply_pages(state, sequence, rank, recall_best_host.data(), pages, tokens);
+            return;
+        }
         const auto rows      = static_cast<const std::int32_t*>(selected.data);
         const std::int32_t k = static_cast<std::int32_t>(config.indexer_block_budget());
         recall_rows.resize(std::size_t(tokens) * std::size_t(k) + std::size_t(tokens));
@@ -4261,11 +4286,7 @@ struct Executor::Impl {
                       std::int32_t tokens, std::int32_t boundary, std::int32_t ring_rows) {
         const std::int32_t k = static_cast<std::int32_t>(config.indexer_block_budget());
         auto* const n        = recall_rows.data() + std::size_t(tokens) * std::size_t(k);
-        struct Named {
-            std::int32_t page, row;
-            double weight;
-        };
-        std::vector<Named> named;
+        std::vector<RecallName> named;
         for (std::int32_t t = 0; t < tokens; ++t) {
             const std::int32_t count = n[t] < k ? n[t] : k;
             for (std::int32_t i = 0; i < count; ++i) {
@@ -4279,7 +4300,7 @@ struct Executor::Impl {
                 if (page < 0) { continue; }
                 const double weight = double(k - i) / double(k);
                 auto at            = std::find_if(named.begin(), named.end(),
-                                                  [&](const Named& d) { return d.page == page; });
+                                                  [&](const RecallName& d) { return d.page == page; });
                 if (at == named.end()) {
                     named.push_back({page, row - ring_rows, weight});
                 } else if (weight > at->weight) {
@@ -4288,9 +4309,22 @@ struct Executor::Impl {
                 }
             }
         }
-        // The strongest first, so pages competing for the last slot go in by merit.
+        admit_named(state, sequence, rank, named, tokens);
+    }
+
+    // A page the call named, with the row that named it (for the key-ring read-back; -1 when the
+    // names came back as pages already).
+    struct RecallName {
+        std::int32_t page, row;
+        double weight;
+    };
+
+    // The strongest first, so pages competing for the last slot go in by merit, then one admission
+    // a page: a resident page takes a raise, a new one an eviction and a bring.
+    void admit_named(LayerState& state, SequenceState& sequence, RankState& rank,
+                     std::vector<RecallName>& named, std::int32_t tokens) {
         std::sort(named.begin(), named.end(),
-                  [](const Named& a, const Named& b) { return a.weight > b.weight; });
+                  [](const RecallName& a, const RecallName& b) { return a.weight > b.weight; });
         // A resident page takes one raise a call -- its strongest demand across this call's
         // layers, not one per layer. A pool whose utilities grow by the layer count freezes
         // shut: once they pass what a single demand can reach, nothing new ever displaces them
@@ -4309,7 +4343,7 @@ struct Executor::Impl {
         };
         // The named rows a key-ring read-back checks, gathered first so the check waits once.
         std::vector<std::int32_t> checked_rows, checked_pages;
-        for (const Named& d : named) {
+        for (const RecallName& d : named) {
             if (const std::int32_t held = sequence.recall.slot_of(d.page); held >= 0) {
                 top_up(d.page, held, d.weight);
                 continue;
@@ -4338,6 +4372,24 @@ struct Executor::Impl {
         if (!checked_rows.empty()) {
             verify_keyring_use(state, rank, checked_rows, checked_pages, pooled_page_bytes());
         }
+    }
+
+    // The same admissions from pages instead of rows: `best[page]` is the strongest rank that named
+    // the page (qsa_recall_pages), so the host walks the archive's pages rather than the call's
+    // rows. A page is admitted once with its best weight across the call's queries and layers,
+    // exactly as the row path does.
+    void recall_apply_pages(LayerState& state, SequenceState& sequence, RankState& rank,
+                            const std::int32_t* best, std::int32_t pages, std::int32_t tokens) {
+        if (pages == 0) { return; }
+        const std::int32_t k = static_cast<std::int32_t>(config.indexer_block_budget());
+        std::vector<RecallName> named;
+        named.reserve(std::size_t(pages));
+        for (std::int32_t page = 0; page < pages; ++page) {
+            if (best[page] <= 0) { continue; }
+            named.push_back({page, -1, double(best[page]) / double(k)});
+        }
+        if (named.empty()) { return; }
+        admit_named(state, sequence, rank, named, tokens);
     }
 
     // The names a graph-body pass parked in `selected_named`/`counts_named` (qsa_part), read back
@@ -4463,7 +4515,7 @@ struct Executor::Impl {
             });
         }
         if (mtp) { copy_state(sequence.mtp, model.head_rank(), layers.size()); }
-        if (options.kv_verify_transfers) { verify_kv_use(sequence, page, slot); }
+                if (options.kv_verify_transfers) { verify_kv_use(sequence, page, slot); }
     }
 
     // Under kv_verify_transfers: a recalled page's KV is read back at both ends and compared --
@@ -6605,7 +6657,8 @@ struct Executor::Impl {
                     /*best_first=*/true, keep);
             }
             if (name_pages && !graph_body) {
-                recall_named(state, *part.sequence, rank, named, named_counts, n, boundary, 0);
+                recall_named(state, *part.sequence, rank, first, named, named_counts, n, boundary,
+                             0);
             }
             if (track && name_pages) {
                 report_ranks(rank, 1, in.first, n, static_cast<std::int32_t>(archive_slots),

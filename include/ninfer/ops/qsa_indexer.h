@@ -131,4 +131,13 @@ void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive
                         const std::int32_t* block_table, Tensor& selected, Tensor& counts,
                         cudaStream_t stream);
 
+// The archive pages a selection named, one weight a page: every row a query chose that lies past
+// the ring is an archived page's row, and the page it names takes the strongest rank that named it
+// (`best[page] = max(kTopBlocks - i)`, zero for a page nothing named). The caller zeroes `best`
+// (I32 [archive.capacity_pages]) first and reads it back: one int a page instead of a walk over
+// tokens x budget rows, which measured 1.28 s of a 9.2 s prefill at 16K (docs §12.20).
+void qsa_recall_pages(const Tensor& first_position, KvWindow window, KvArchive archive,
+                      const Tensor& selected, const Tensor& counts, std::int32_t ring_rows,
+                      std::int32_t* best, cudaStream_t stream);
+
 } // namespace ninfer::ops
