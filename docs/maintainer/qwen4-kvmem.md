@@ -1086,25 +1086,26 @@ K/V 编解码器（`--kv-dtype`，见 `kv_cache_storage.h` 与 `paged-kv-storage
 | `bf16p` | 需要 sm_75+，本机 V100 是 sm_70 |
 | `mxfp8` | 只给 Inkling 2 |
 
-**方法**：每种格式两个格，同一份 prompt、同一枚码（格的码从 `.code` 读，不写死）：
+**方法**（`tools/kvmem_storage_sweep.py` 就是这一节）：每种格式两臂，同一份 prompt、同一枚码：
 
-- **对照**：`--kvmem-budget` 等于本格 token 数（全部驻留，不回卷）⇒ 只测编解码器的保真度；
+- **对照**：不带 `--kvmem-budget`（全部位置驻留，不回卷）⇒ 只有 codec 在起作用；
 - **机制格**：16K token / 窗口 4K / 归档 8K / 池 4K（针在 5% 处，必走召回）；
 - **深格**：65K token / 窗口 32K / 归档 65K / 池 8K（针在 20% 处，距末尾 52,429，必走召回）。
 
-对照格缺失或不 HIT 时，机制格的 MISS 不能算召回 bug —— 那是格式本身存不下这枚码。
+对照的 prompt 由格自己的 `window` 播种（`cell["budget"]` 才决定命令行预算），所以两臂比的是同一段
+文本、同一位针；对照不 HIT 时，那一臂的 MISS 读作"这个 codec 存不下这枚码"，不记召回问题。
 
-| 存储 | 对照（16K 全驻留） | 机制格（4K 窗） | 对照（65K 全驻留） | 深格（32K 窗） |
+| 存储 | 16K 对照（无窗） | 16K 机制格（4K 窗） | 65K 对照（无窗） | 65K 深格（32K 窗） |
 |---|---|---|---|---|
-| bf16 | HIT 2,070 tok/s | HIT 1,450 | HIT 1,850 | HIT 1,260 |
-| int8 G64 | HIT 2,040 | HIT 1,430 | HIT 1,800 | HIT 1,030 |
-| fp8 row256 | HIT 2,000 | HIT 1,350 | HIT 1,670 | HIT 886 |
-| rk8v4 | HIT 1,680 | HIT 1,370 | HIT 1,730 | HIT 573 |
-| rk4v4 | HIT 1,690 | HIT 1,210 | HIT 1,450 | HIT 994 |
-| rk4v4-e8 | HIT | HIT 1,230 | HIT 1,810 | HIT 1,270 |
-| rk2v4-e8 | HIT 2,030 | HIT | HIT 1,810 | HIT 1,260 |
-| nvfp4 G16 | HIT | HIT | HIT 1,840 | HIT 1,270 |
-| k8v4 | HIT 2,060 | HIT 1,470 | HIT 1,850 | HIT 1,290 |
+| bf16 | HIT 2,830 tok/s | HIT 1,440 | HIT 2,110 | HIT 1,260 |
+| int8 G64 | HIT 2,770 | HIT 1,420 | HIT 2,640 | HIT 1,250 |
+| fp8 row256 | HIT 2,800 | HIT 1,420 | HIT 2,680 | HIT 1,270 |
+| nvfp4 G16 | HIT | HIT 1,440 | HIT 2,660 | HIT |
+| k8v4 | HIT 2,790 | HIT 1,440 | HIT 2,670 | HIT 1,270 |
+| rk8v4 | HIT 2,760 | HIT 1,460 | HIT 2,640 | HIT 1,260 |
+| rk4v4 | HIT 2,760 | HIT 1,470 | HIT 2,630 | HIT 1,260 |
+| rk4v4-e8 | HIT 2,760 | HIT | HIT 2,630 | HIT |
+| rk2v4-e8 | HIT 2,740 | HIT | HIT 2,610 | HIT 1,250 |
 
 36 次运行（9 格式 × 2 格 × 对照），**除 `fp16` 被准入拒绝外全部 HIT，答案逐字是格自己的六位数**。
 
@@ -1112,10 +1113,28 @@ K/V 编解码器（`--kv-dtype`，见 `kv_cache_storage.h` 与 `paged-kv-storage
 
 1. **修复不是 BF16 专属**。九个格式在"回卷 + 归档 + 召回"这条路上都答得出，说明 §12.17 的补填与
    MTP 淘汰走的是共享路径，没有被某个 codec 的分支绕开。
-2. **量化格式在深格上代价可见**：rk8v4 的 65K 预填 573 tok/s，同格 bf16 是 1,260 —— 键要旋转、
-   值要 4-bit 打包，是解码路径的开销而不是召回的问题（对照格 1,730 也低于 bf16 的 1,850）。
+2. **不要拿单次预填速度比量化开销**：同一格、同一二进制，rk8v4 深格在这轮是 1,260 tok/s，而早先
+   那一轮（对照用大预算而非无窗）报的是 573 —— 两次差 2×，是测量时刻的机器状态，不是 codec。
+   要比开销得同一进程交替跑，或至少 repeat 取中位数；这一节只回答"答不答得出"。
 
 **关于"28 组"**：这个数字不是本仓的事实。`--kv-dtype` 一共 11 个取值，KVMem 准入 9 个，本机可跑 9 个；
 按"格式 × 格"算本轮是 18 个格（加对照 36 次运行）。若要更细的 K/V 组合矩阵（例如 K 用 fp8、V 用
 nvfp4 的任意配对），当前 profile 是**封闭**的：`paged_kv_storage_layout` 只认整格式，没有运行时
 K/V 混搭入口（`docs/maintainer/paged-kv-cache.md` §4.3 也写明 K8V4 是封闭 profile，不是位宽组合）。
+
+**复跑**（`tools/kvmem_storage_sweep.py`，与 `tools/kvmem_needle_probe.py` 同一套 cell 构造）：
+
+```bash
+python3 tools/kvmem_storage_sweep.py --exe build/portable/ninfer.exe \
+    --model <Qwen4-35B-A3B.ninfer> --ngram-table <ngram.ninfer> --json sweep.json
+```
+
+- 每个格式两臂、同一份 prompt 与同一枚码：**对照**不带 `--kvmem-budget`（全部驻留，只有 codec
+  在起作用）与**机制格/深格**；对照的 prompt 由格自己的 `window` 播种，只有预算不同，所以两臂
+  比的是同一段文本。
+- 只有「对照 HIT + 格子 MISS」才记 `FINDING`；对照 MISS 一律读作"这个 codec 存不下这枚码"，
+  不当作召回问题。
+- 结果增量写 `--json`，重跑跳过已完成的项（可中断续跑）；`--dtypes fp16` 这类被拒的格式也会
+  照传，换卡后可直接验证准入。
+- 探针本身为此多了 `--kv-dtype`，并让 `cell["budget"]` 可以独立于 `cell["window"]`（后者定
+  prompt 与码，前者只定命令行预算），`tools/kvmem_needle_probe.py` 的既有 preset 行为不变。

@@ -117,8 +117,15 @@ def build_prompt(tokens, depth, code, chars_per_token, rng):
 
 
 def run_cell(args, cell):
-    """One CLI launch: returns the parsed summary, the answer text and whether it started."""
+    """One CLI launch: returns the parsed summary, the answer text and whether it started.
+
+    `cell["window"]` names the cell -- it seeds the prompt and the code, so the same cell asked a
+    different way is the same text. `cell["budget"]`, when given, is what the CLI is launched with
+    instead: 0 runs the same prompt with every position resident, which is a control for the codec
+    or the model rather than for the window.
+    """
     tokens, window, depth = cell["tokens"], cell["window"], cell["depth"]
+    budget = cell.get("budget", window)
     max_context = min(max(tokens + HEADROOM_TOKENS, tokens + 1024), LARGEST_CONTEXT)
     rng = random.Random(args.seed + tokens + window + int(depth * 1000))
     code = code_for(rng)
@@ -132,10 +139,14 @@ def run_cell(args, cell):
         command = [args.exe, args.model, "--messages", path,
                    "--max-context", str(max_context), "--temperature", "0",
                    "--max-new", str(args.max_new), "--device", str(args.device)]
+        # The KV storage under test (tools/kvmem_storage_sweep.py drives the same probe over every
+        # format KVMem admits, so the codec is a parameter of the cell rather than of the tool).
+        if getattr(args, "kv_dtype", None):
+            command += ["--kv-dtype", args.kv_dtype]
         if args.ngram_table:
             command += ["--ngram-table", args.ngram_table]
-        if window:
-            command += ["--kvmem-budget", str(window)]
+        if budget:
+            command += ["--kvmem-budget", str(budget)]
             if args.sink:
                 command += ["--kvmem-sink-tokens", str(args.sink)]
             # P4b: the pages the window drops go to a host archive, and a recall brings the
@@ -213,6 +224,7 @@ def run_cell(args, cell):
     truncated = not recalled and generated >= args.max_new
     behind = int(round((1.0 - depth) * int(summary.get("prompt tokens", 0) or 0)))
     return {"tokens": tokens, "window": window, "depth": depth, "started": True,
+            "kv_dtype": getattr(args, "kv_dtype", None),
             "rc": done.returncode, "code": code, "recalled": recalled,
             "truncated": truncated, "generated": generated, "behind": behind,
             "prompt_tokens": int(summary.get("prompt tokens", 0) or 0),
@@ -253,6 +265,9 @@ def main():
                              "same thing every time, and a cell that does not is a finding of its "
                              "own rather than a cell to read a verdict from")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--kv-dtype",
+                        help="the KV storage under test (bf16 by default); one format is one K/V "
+                             "codec pair, see tools/kvmem_storage_sweep.py for the full set")
     parser.add_argument("--timeout", type=int, default=5400, help="per-cell seconds")
     parser.add_argument("--seed", type=int, default=20261210)
     parser.add_argument("--json", dest="json_out", help="write every cell's details here")
