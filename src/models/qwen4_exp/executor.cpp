@@ -104,6 +104,18 @@ constexpr std::int32_t kPageCoarseMinPages = 1024;
 // page and sixteen row scores a kept one, so a shortlist of `keep` of `held` pages scores
 // `held * (1 + 16 * keep / held)` instead of `16 * held`.
 constexpr std::int32_t kCoarseMinKeep = 64;
+// A prompt chunk's pass 1 names its archive pages against its own queries, and the next chunk names
+// nearly the same ones -- the pool holds them across calls, so naming every chunk pays a read-back
+// a layer (eleven a chunk) for names the previous chunk already made. Only chunks are throttled
+// (a verification is never wider than this and still names the page its accept/reject reads).
+constexpr std::int32_t kPromptChunkTokens = 32;
+const std::int32_t kNameEvery = [] {
+    const char* value = std::getenv("NINFER_NAME_EVERY");
+    const int parsed  = value != nullptr ? std::atoi(value) : 0;
+    return parsed > 0 ? parsed : 2;
+}();
+// The pages a pass's first selection keeps as candidates: an eighth of what the archive holds, and
+// at least kCoarseMinKeep of them.
 std::int32_t coarse_keep_pages(std::int32_t held) {
     return std::max<std::int32_t>(kCoarseMinKeep, held / 8);
 }
@@ -1677,9 +1689,21 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: --kvmem-recall must be whole 64-token "
                                             "pages of at most --max-context");
             }
-            pool_pages = options.kv_recall_positions / kPagedKVPageSize;
-            memory.kv_recall_positions = options.kv_recall_positions;
+            // A pool wider than the archive holds slots no page can ever fill: every selection
+            // scores those rows, every pass pays for them, and nothing is gained (§12.19 measured
+            // 16K with a 16,384-position pool at 77 tok/s against 91 at 8,192 on an 8,192 archive).
+            // Cap at the archive and report the page count that takes effect.
+            const std::uint32_t asked = options.kv_recall_positions;
+            memory.kv_recall_positions = std::min(asked, memory.kv_archive_positions);
+            pool_pages                 = memory.kv_recall_positions / kPagedKVPageSize;
             memory.kv_recall_pages     = pool_pages;
+            if (memory.kv_recall_positions != asked) {
+                std::fprintf(stderr,
+                             "qwen4_exp: --kvmem-recall %u is wider than --kvmem-archive %u; "
+                             "holding %u positions (%u pages)\n",
+                             asked, memory.kv_archive_positions, memory.kv_recall_positions,
+                             pool_pages);
+            }
         }
         // The archive's key rows beside the ring's in `pooled`: one row block per archived page,
         // which is what a selection scores the archive from. Only with an archive.
@@ -6540,12 +6564,19 @@ struct Executor::Impl {
             // the attention can read. Without a recall pool there is nothing to name, and the
             // first pass would score an empty domain. A full pool's single-token calls skip it:
             // their next name could at best displace a resident (RecallPool::admit refuses weaker
-            // demands), and the scoring would only re-raise pages already held. A wider call --
-            // a prompt chunk or a verification -- still names: a strong new page must reach the
-            // pool through the eviction LRFU keeps, and a draft's accept/reject reads what its
-            // own selection named.
-            const bool name_pages =
-                pool_pages != 0 && !(n == 1 && part.sequence->recall.full());
+            // demands), and the scoring would only re-raise pages already held. A verification
+            // names every time: a draft's accept/reject reads what its own selection named. A
+            // prompt chunk names every kNameEvery-th one: a chunk's names are its archive pages
+            // against its own queries, and consecutive chunks name nearly the same pages while
+            // the pool holds them across calls -- naming each one costs a read-back a layer
+            // (eleven a chunk) for names the previous chunk already made (docs §12.19).
+            // kNameEvery == 1 restores naming every chunk.
+            const bool name_pages = pool_pages != 0 && !(n == 1 && part.sequence->recall.full()) &&
+                                    (graph_body || n <= kPromptChunkTokens ||
+                                     kNameEvery <= 1 ||
+                                     (std::uint32_t(in.first) / std::uint32_t(n)) %
+                                             std::uint32_t(kNameEvery) ==
+                                         0);
             if (name_pages) {
                 const Tensor archived(
                     static_cast<std::byte*>(state.pooled.p) +

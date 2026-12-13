@@ -17,8 +17,12 @@ windowed cell is read only against its own control:
 
 Cells (a needle near the head, so the window must have dropped it long before the question):
 
-  mech  16,384 tokens / window 4,096 / archive 8,192 / pool 4,096   needle at 5%
-  deep  65,536 tokens / window 32,768 / archive 65,536 / pool 8,192  needle at 20%
+  mech  16,384 tokens / window 4,096 / archive 8,192 / pool 8,192   needle at 30%
+  deep  65,536 tokens / window 32,768 / archive 65,536 / pool 32,768  needle at 20%
+
+The needle depths are chosen against the **sink**, not just the window: --kvmem-sink-tokens defaults
+to 1,024, so a needle at 5% of 16K (~819) is still readable with no recall at all -- it measured a
+HIT on all four arms and would have certified a recall path it never exercised (docs §12.19).
 
 The formats KVMem refuses on this build are listed with the reason rather than run: `fp16` (the
 admission message lists BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 and no FP16),
@@ -63,8 +67,8 @@ REFUSED = {
     "mxfp8": "Inkling 2's own cache",
 }
 CELLS = (
-    {"name": "mech", "tokens": 16384, "depth": 0.05, "window": 4096, "archive": 8192,
-     "recall": 4096},
+    {"name": "mech", "tokens": 16384, "depth": 0.30, "window": 4096, "archive": 8192,
+     "recall": 8192},
     {"name": "deep", "tokens": 65536, "depth": 0.20, "window": 32768, "archive": 65536,
      "recall": 8192},
 )
