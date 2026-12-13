@@ -78,7 +78,9 @@ def run(args, storage, cell, control):
     """One probe launch: the cell's prompt, this storage, and (control) no window at all."""
     cell_args = argparse.Namespace(
         exe=args.exe, model=args.model, ngram_table=args.ngram_table, device=args.device,
-        max_new=args.max_new, timeout=args.timeout, seed=args.seed, verify=False, rank=True,
+        # No --kvmem-track-text: the rank diagnostic makes every pass eager (track_diag), which
+        # would measure the pre-graph path rather than the one a run takes.
+        max_new=args.max_new, timeout=args.timeout, seed=args.seed, verify=False, rank=False,
         sink=0, kv_dtype=storage,
         archive=0 if control else cell["archive"], recall=0 if control else cell["recall"])
     spec = {"tokens": cell["tokens"], "depth": cell["depth"], "window": cell["window"]}
