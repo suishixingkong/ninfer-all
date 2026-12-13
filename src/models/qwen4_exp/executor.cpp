@@ -109,6 +109,15 @@ constexpr std::int32_t kCoarseMinKeep = 64;
 // a layer (eleven a chunk) for names the previous chunk already made. Only chunks are throttled
 // (a verification is never wider than this and still names the page its accept/reject reads).
 constexpr std::int32_t kPromptChunkTokens = 32;
+// A verification defers its names to the pass epilogue as a decode step does, which is what lets it
+// replay a graph with a recall pool on: its accept/reject reads the pool its predecessors settled,
+// and the pages this step named are resident for the next one. NINFER_VERIFY_GRAPH=0 restores the
+// mid-layer recall (and, with it, the eager verification -- docs §12.21 measured the one-step lag
+// on 16K, 65K and 262K cells: all HIT, decode 33-126% faster).
+const bool kVerifyNamesAtEnd = [] {
+    const char* value = std::getenv("NINFER_VERIFY_GRAPH");
+    return value == nullptr || value[0] != '0';
+}();
 const std::int32_t kNameEvery = [] {
     const char* value = std::getenv("NINFER_NAME_EVERY");
     const int parsed  = value != nullptr ? std::atoi(value) : 0;
@@ -1227,6 +1236,9 @@ struct Executor::Impl {
     // the evictions to that prologue and parks the first selection's names for the epilogue
     // instead of reading them back mid-layer (a wait is illegal in a capture).
     bool graph_body = false;
+    // Whether this pass parked its first selection's names for the epilogue (a captured body, or a
+    // verification under NINFER_VERIFY_GRAPH).
+    bool names_deferred = false;
     // The (sequence, first position) pairs whose MTP eviction has run: the draft layer's pages are
     // archived once per pass, beside the first layer that evicts (evict_mtp_once).
     std::vector<std::pair<std::uint32_t, std::uint32_t>> mtp_evicted;
@@ -6594,7 +6606,9 @@ struct Executor::Impl {
         // a wait inside a capture is illegal, and the bring a name asks for is outside it either
         // way. An eager body names into `selected` and recalls them before pass 2, as it always
         // has, so a prompt chunk's own attention sees the page its selection named.
-        const bool defer_names = graph_body && pool_pages != 0;
+        const bool defer_names =
+            (graph_body || (kVerifyNamesAtEnd && verifying)) && pool_pages != 0;
+        if (defer_names && !graph_body) { names_deferred = true; }
         Tensor named(defer_names ? rank.selected_named : rank.selected, DType::I32,
                      {static_cast<std::int32_t>(config.indexer_block_budget()), n});
         Tensor named_counts(defer_names ? rank.counts_named : rank.counts, DType::I32, {n});
@@ -6656,7 +6670,7 @@ struct Executor::Impl {
                     track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
                     /*best_first=*/true, keep);
             }
-            if (name_pages && !graph_body) {
+            if (name_pages && !defer_names) {
                 recall_named(state, *part.sequence, rank, first, named, named_counts, n, boundary,
                              0);
             }
@@ -8244,7 +8258,7 @@ struct Executor::Impl {
                                   !(config.hc_prefill_inject && prompt_pass) && !track_diag;
         const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
                                   host_free && t <= kVectorTokens && branch_origin == nullptr &&
-                                  pool_pages == 0 && !track_diag;
+                                  (pool_pages == 0 || kVerifyNamesAtEnd) && !track_diag;
         if (misses) { misses->keep_alive(); }
         // Every segment of a tensor-parallel pass makes an even number of exchanges, so each one,
         // captured or not, starts in slot 0.
@@ -8294,9 +8308,10 @@ struct Executor::Impl {
         // The names the body parked, recalled here so the copies and the block table's writes
         // stay outside a capture. Before the position advance: a name's absolute page is the one
         // the body scored it at. Skipped when pass 1 was gated -- the body parked no names.
-        if (graph_body) {
+        if (graph_body || names_deferred) {
             if (!pass1_gated) { recall_epilogue(parts); }
-            graph_body = false;
+            graph_body     = false;
+            names_deferred = false;
         }
         // A verification commits its positions later (commit()).
         if (!verifying) {
