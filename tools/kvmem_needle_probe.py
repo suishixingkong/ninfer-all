@@ -83,6 +83,13 @@ NEEDLE_STYLES = {
         "\n\nQuestion: the vault code for depot 37 was stated somewhere above. "
         "Answer with the code only.",
     ),
+    # A dilute needle: the code fills a fraction of one 64-token page, so a page's mean key is
+    # mostly filler and a page-level shortlist has to earn its keep rather than ride the needle's
+    # own key (docs §12.26). Same register as `record`, fewer words.
+    "brief": (
+        "Ledger {i}: depot 37 filed {code}. ",
+        "\n\nQuestion: which code did the ledger file for depot 37? Reply with the code.",
+    ),
 }
 
 # The T4 cells of docs/maintainer/qwen4-kvmem.md §8.1: the 32K control pair (no window versus a

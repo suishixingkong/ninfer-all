@@ -97,12 +97,17 @@ constexpr std::uint32_t kKvWindowMinimumPages = 2048 / kPagedKVPageSize;
 // many pages carries one: its key is 512 bytes where the sixteen rows it stands for are 8,192, and
 // below this size the extra pass costs more than the rows it saves.
 constexpr std::int32_t kPageCoarseMinPages = 1024;
-// The shortlist that pass keeps, in pages: an eighth of the pages the archive *holds* -- what a
+// The shortlist that pass keeps, in pages: a quarter of the pages the archive *holds* -- what a
 // pass would score whole -- and at least this many, the 32 pages the selection's 512 rows span
-// with room for the ties a mean key brings (a passage that fills part of a page has its key
-// diluted by the rest of it, so the shortlist is generous). A pass costs one page score a held
-// page and sixteen row scores a kept one, so a shortlist of `keep` of `held` pages scores
+// with room for the ties a mean key brings. A pass costs one page score a held page and sixteen
+// row scores a kept one, so a shortlist of `keep` of `held` pages scores
 // `held * (1 + 16 * keep / held)` instead of `16 * held`.
+//
+// A quarter, not an eighth: a passage that fills part of its page has its mean key diluted by the
+// rest of it, and at an eighth a needle that fills three of a page's sixteen blocks fell out of
+// the shortlist and the cell missed while the same cell hit with the filter off (docs §12.26). A
+// quarter keeps that needle and costs 0.2% of the 262K prefill (998 against 1,000 tok/s); at an
+// eighth the filter's whole speed value at 262K was 4% (964 with no filter at all).
 constexpr std::int32_t kCoarseMinKeep = 64;
 // A prompt chunk's pass 1 names its archive pages against its own queries, and the next chunk names
 // nearly the same ones -- the pool holds them across calls, so naming every chunk pays a read-back
@@ -126,7 +131,7 @@ const std::int32_t kNameEvery = [] {
 // The pages a pass's first selection keeps as candidates: an eighth of what the archive holds, and
 // at least kCoarseMinKeep of them.
 std::int32_t coarse_keep_pages(std::int32_t held) {
-    return std::max<std::int32_t>(kCoarseMinKeep, held / 8);
+    return std::max<std::int32_t>(kCoarseMinKeep, held / 4);
 }
 // The indexer's score workspace one span of a call may take: four bytes a block a query, so this
 // is what bounds it. A call scores its queries in spans within it (qsa_indexer_select, with the
