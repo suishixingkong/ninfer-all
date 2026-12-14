@@ -1780,6 +1780,12 @@ struct Executor::Impl {
         // or the harness's override. `auto` keeps a quarter of the pool's pages from the floor
         // where that pays for a mean-key threshold, and both a pool below that floor and a count the
         // selection's 512 rows could not fill leave the pool whole.
+        //
+        // A window is what makes it a mechanism at all: the pages it ranks are the ring's and the
+        // keys it reads are written where the ring's evictions copy a page into the pool
+        // (`qsa_indexer_pool_page_select` refuses without one). Without a window -- kvmem off with a
+        // context past 65K, which resolves `auto` to a quarter of the context's pages -- asking for
+        // it fails at the first captured prompt chunk, so it resolves to nothing there (docs §12.32).
         {
             const auto page_blocks     = std::int32_t(kPagedKVPageSize / config.indexer_compress_ratio);
             const auto pool_page_count = std::int32_t((pooled_slots + archive_slots) / page_blocks);
@@ -1797,7 +1803,9 @@ struct Executor::Impl {
                             ? std::max(kPageShortlistAutoKeep, pool_page_count / 4)
                             : 0;
             }
-            page_shortlist_keep = asked * page_blocks > 512 && asked < pool_page_count ? asked : 0;
+            page_shortlist_keep =
+                kv_window.enabled() && asked * page_blocks > 512 && asked < pool_page_count ? asked
+                                                                                           : 0;
             memory.kv_page_shortlist_pages = std::uint32_t(page_shortlist_keep);
         }
         kv_layout =
