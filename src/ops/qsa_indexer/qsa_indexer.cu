@@ -1480,6 +1480,51 @@ void qsa_recall_pages(const Tensor& first_position, KvWindow window, KvArchive a
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The batch kernel of a recall bring-back (docs §12.34): one CTA a page-plane copy and one thread
+// the block-table entries, so a call's recall copies and entry writes are one launch. The copies
+// read the archive's pinned host pages in place (UVA on WDDM and Linux alike) and write the
+// pool's device slots; a table entry written twice by the batch ends at its last value because
+// the entries run in order on one thread.
+__global__ void qsa_recall_batch_kernel(const QsaRecallCopy* __restrict__ copies,
+                                        int copy_count,
+                                        const QsaRecallEntry* __restrict__ entries,
+                                        int entry_count) {
+    const int block = static_cast<int>(blockIdx.x);
+    if (block < copy_count) {
+        const QsaRecallCopy copy = copies[block];
+        const auto bytes         = copy.bytes;
+        auto* const destination  = static_cast<std::byte*>(copy.destination);
+        const auto* const source = static_cast<const std::byte*>(copy.source);
+        const auto aligned       = ((reinterpret_cast<std::uintptr_t>(destination) |
+                               reinterpret_cast<std::uintptr_t>(source)) &
+                              15u) == 0;
+        const std::uint64_t vectors = aligned ? bytes >> 4 : 0;
+        if (aligned) {
+            auto* const dst      = reinterpret_cast<uint4*>(destination);
+            const auto* const src = reinterpret_cast<const uint4*>(source);
+            for (std::uint64_t i = threadIdx.x; i < vectors; i += blockDim.x) { dst[i] = src[i]; }
+        }
+        const std::uint64_t done = vectors << 4;
+        for (std::uint64_t i = done + threadIdx.x; i < bytes; i += blockDim.x) {
+            destination[i] = source[i];
+        }
+    } else if (block == copy_count && threadIdx.x == 0) {
+        for (int i = 0; i < entry_count; ++i) {
+            entries[i].table[entries[i].page] = entries[i].entry;
+        }
+    }
+}
+
+void qsa_recall_batch(const QsaRecallCopy* copies_device, std::int32_t copy_count,
+                      const QsaRecallEntry* entries_device, std::int32_t entry_count,
+                      cudaStream_t stream) {
+    if (copy_count <= 0 && entry_count <= 0) { return; }
+    const int blocks = (copy_count > 0 ? copy_count : 0) + (entry_count > 0 ? 1 : 0);
+    qsa_recall_batch_kernel<<<blocks, 256, 0, stream>>>(copies_device, copy_count,
+                                                        entries_device, entry_count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // The coarse key of one page: the mean of the page's pooled keys, from the archive's own rows. The
 // caller runs it where the eviction copies the page's keys in (archive_evicted), so a page costs
 // one kernel of 128 threads and its rank is afterwards read sixteen rows at a time cheaper.

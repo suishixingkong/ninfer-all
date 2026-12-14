@@ -175,4 +175,25 @@ void qsa_recall_pages(const Tensor& first_position, KvWindow window, KvArchive a
                       const Tensor& selected, const Tensor& counts, std::int32_t ring_rows,
                       std::int32_t* best, cudaStream_t stream);
 
+// A recall's bring-back applied as one batch (docs §12.34): every archived page it brings into a
+// pool slot copies one span a layer plane, and names itself in every rank's block table. As
+// individual transfers that was a cudaMemcpyAsync and a synchronous entry write per layer plane
+// page -- hundreds of host API calls in a decode step. These two descriptors (host-built, read
+// from device memory) let one kernel do every copy and every entry write a call: a copy per CTA,
+// the entries written in order by one thread so a table entry written twice ends at its last
+// value. `bytes` is a multiple of 16 in practice; the kernel falls back to byte copies otherwise.
+struct QsaRecallCopy {
+    void* destination;
+    const void* source;
+    std::uint64_t bytes;
+};
+struct QsaRecallEntry {
+    std::int32_t* table;
+    std::int32_t page;
+    std::int32_t entry;
+};
+void qsa_recall_batch(const QsaRecallCopy* copies_device, std::int32_t copy_count,
+                      const QsaRecallEntry* entries_device, std::int32_t entry_count,
+                      cudaStream_t stream);
+
 } // namespace ninfer::ops

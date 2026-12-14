@@ -1415,6 +1415,23 @@ struct Executor::Impl {
     // host read of it, which replaces the rows x budget walk on the host.
     DeviceBuffer recall_best;
     std::vector<std::int32_t> recall_best_host;
+    // A call's recall bring-backs and block-table writes, collected and applied together (docs
+    // §12.34): a recalled page is one copy a layer plane and one table entry a rank, which as
+    // individual calls was hundreds of host API calls a decode step. The epilogue (or an eager
+    // naming) appends here and flushes once: one descriptor upload and one kernel a rank.
+    struct RecallBatch {
+        std::vector<ops::QsaRecallCopy> copies;
+        std::vector<ops::QsaRecallEntry> entries;
+        DeviceBuffer descriptors;
+        std::unique_ptr<PinnedHostBuffer> staging;
+    };
+    std::vector<RecallBatch> recall_batches;
+    std::vector<ops::QsaRecallCopy> recall_unique_copies;
+    std::vector<std::size_t> recall_copy_order;
+    // The epilogue's host read-back of the names buffers, held across calls like the buffers it
+    // reads (docs §12.34).
+    std::vector<std::int32_t> recall_epilogue_host;
+    bool recall_batching = false;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select): a
     // call scores its queries in spans within it, the selections unchanged. Bounded rather than
     // unlimited, because the arena that holds it is sized by the pool's rows (workspace_bytes) and
@@ -4335,19 +4352,120 @@ struct Executor::Impl {
     // the table is shared by them and a slot must hold the same page in each. The residency is
     // LRFU across calls: a page keeps its slot until a stronger demand displaces it, so the copy
     // that brings a page back happens once a residency rather than once a call.
-    //
+
+    // Starts a batch of recall bring-backs and table entries (docs §12.34): the copies and entry
+    // writes are recorded and applied by flush_recall_batch, one descriptor upload and one kernel
+    // per rank. Off under the transfer diagnostics and the trace env, whose reads see each copy's
+    // result immediately.
+    [[nodiscard]] bool recall_batches_now() const {
+        if (options.kv_verify_transfers || std::getenv("NINFER_TRACE_RECALL") != nullptr) {
+            return false;
+        }
+        // NINFER_RECALL_BATCH=0 pins the per-copy path, the A/B lever of a cell (docs §12.34).
+        const char* value = std::getenv("NINFER_RECALL_BATCH");
+        return value == nullptr || std::atoi(value) != 0;
+    }
+    void begin_recall_batch() {
+        for (RecallBatch& batch : recall_batches) {
+            batch.copies.clear();
+            batch.entries.clear();
+        }
+        recall_batching = recall_batches_now();
+    }
+    void append_recall_copy(std::size_t rank_index, void* destination, const void* source,
+                            std::uint64_t bytes) {
+        if (recall_batches.size() <= rank_index) { recall_batches.resize(rank_index + 1); }
+        recall_batches[rank_index].copies.push_back({destination, source, bytes});
+    }
+    void append_recall_entry(std::size_t rank_index, std::int32_t* table, std::int32_t page,
+                             std::int32_t entry) {
+        if (recall_batches.size() <= rank_index) { recall_batches.resize(rank_index + 1); }
+        recall_batches[rank_index].entries.push_back({table, page, entry});
+    }
+    // Applies the batch. Each hot caller (recall_named, recall_epilogue) waits its stream(s) for a
+    // read-back before opening the batch, so the staging buffer and descriptors a previous flush
+    // queued are no longer in flight; grow them under that same wait when needed.
+    void flush_recall_batch() {
+        const bool was_batching = recall_batching;
+        recall_batching         = false;
+        if (!was_batching) { return; }
+        for (std::size_t r = 0; r < recall_batches.size() && r < ranks.size(); ++r) {
+            RecallBatch& batch = recall_batches[r];
+            if (batch.copies.empty() && batch.entries.empty()) { continue; }
+            RankBinding bind(device, r);
+            const cudaStream_t s = ranks[r].stream;
+            // The batch has no reader between its writes: a destination page a later admission
+            // overwrote needs only its final copy (last one wins), and entries apply in order.
+            recall_copy_order.resize(batch.copies.size());
+            std::iota(recall_copy_order.begin(), recall_copy_order.end(), std::size_t{0});
+            std::sort(recall_copy_order.begin(), recall_copy_order.end(),
+                      [&](std::size_t a, std::size_t b) {
+                          const void* da = batch.copies[a].destination;
+                          const void* db = batch.copies[b].destination;
+                          return da != db ? da < db : a < b;
+                      });
+            recall_unique_copies.clear();
+            for (std::size_t i = 0; i < recall_copy_order.size();) {
+                std::size_t last         = i;
+                const void* destination = batch.copies[recall_copy_order[i]].destination;
+                while (last + 1 < recall_copy_order.size() &&
+                       batch.copies[recall_copy_order[last + 1]].destination == destination) {
+                    ++last;
+                }
+                recall_unique_copies.push_back(batch.copies[recall_copy_order[last]]);
+                i = last + 1;
+            }
+            const std::size_t copy_bytes =
+                recall_unique_copies.size() * sizeof(ops::QsaRecallCopy);
+            const std::size_t entry_bytes = batch.entries.size() * sizeof(ops::QsaRecallEntry);
+            const std::size_t total       = copy_bytes + entry_bytes;
+            if (batch.descriptors.bytes < total) {
+                CUDA_CHECK(ninfer::wait_for_stream(s));
+                batch.descriptors = DeviceBuffer(
+                    std::max(total, batch.descriptors.bytes * 2));
+            }
+            if (!batch.staging || batch.staging->size() < total) {
+                CUDA_CHECK(ninfer::wait_for_stream(s));
+                const std::size_t grown =
+                    std::max(total, batch.staging ? batch.staging->size() * 2 : std::size_t(4096));
+                batch.staging = std::make_unique<PinnedHostBuffer>(grown);
+            }
+            auto* const staging = static_cast<std::uint8_t*>(batch.staging->data());
+            if (copy_bytes != 0) {
+                std::memcpy(staging, recall_unique_copies.data(), copy_bytes);
+            }
+            if (entry_bytes != 0) {
+                std::memcpy(staging + copy_bytes, batch.entries.data(), entry_bytes);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(batch.descriptors.p, staging, total, cudaMemcpyHostToDevice,
+                                       s));
+            ops::qsa_recall_batch(
+                static_cast<const ops::QsaRecallCopy*>(batch.descriptors.p),
+                static_cast<std::int32_t>(recall_unique_copies.size()),
+                reinterpret_cast<const ops::QsaRecallEntry*>(
+                    static_cast<std::byte*>(batch.descriptors.p) + copy_bytes),
+                static_cast<std::int32_t>(batch.entries.size()), s);
+            batch.copies.clear();
+            batch.entries.clear();
+        }
+    }
+
     // A page that leaves the pool (displaced, or the sequence restarting) takes its block table
     // entry back to the window's mapping first: the entry names the pool slot whose KV is about
     // to hold another page, and a later write of the old page number into the window would be
     // read from there under its own positions.
     void retire_page(SequenceState& sequence, std::int32_t page) {
-        for (auto& rank : ranks) {
-            RankBinding bind(device, rank.rank);
+        const std::int32_t base = kv_window.page(page);
+        for (std::size_t ri = 0; ri < ranks.size(); ++ri) {
             std::int32_t* table =
-                static_cast<std::int32_t*>(rank.block_tables[sequence.slot].p);
+                static_cast<std::int32_t*>(ranks[ri].block_tables[sequence.slot].p);
+            if (recall_batching) {
+                append_recall_entry(ri, table, page, base);
+                continue;
+            }
+            RankBinding bind(device, ranks[ri].rank);
             // A synchronous write of one entry: the value is a stack slot, which an
             // asynchronous copy would outlive.
-            const std::int32_t base = kv_window.page(page);
             CUDA_CHECK(cudaMemcpy(table + page, &base, 4, cudaMemcpyHostToDevice));
         }
     }
@@ -4386,7 +4504,9 @@ struct Executor::Impl {
                                        std::size_t(pages) * 4, cudaMemcpyDeviceToHost,
                                        rank.stream));
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            begin_recall_batch();
             recall_apply_pages(state, sequence, rank, recall_best_host.data(), pages, tokens);
+            flush_recall_batch();
             return;
         }
         const auto rows      = static_cast<const std::int32_t*>(selected.data);
@@ -4399,22 +4519,23 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(n, counts.data, std::size_t(tokens) * 4, cudaMemcpyDeviceToHost,
                                    rank.stream));
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        recall_apply(state, sequence, rank, tokens, boundary, ring_rows);
+        recall_apply(state, sequence, rank, recall_rows.data(), n, tokens, boundary, ring_rows);
     }
 
-    // What the call demands of each named page, from `recall_rows`'s just-read names: the weight
-    // of its best row in the call's best-first selections (rows come ordered by score), gathered
-    // per page so one page is admitted or raised once. What the pool does with the demands is
-    // LRFU's (RecallPool). The reads that filled `recall_rows` waited already.
+    // What the call demands of each named page, from names just read back (`rows` [tokens][k] and
+    // `counts` [tokens]): the weight of its best row in the call's best-first selections (rows
+    // come ordered by score), gathered per page so one page is admitted or raised once. What the
+    // pool does with the demands is LRFU's (RecallPool). The reads that filled the names waited
+    // already.
     void recall_apply(LayerState& state, SequenceState& sequence, RankState& rank,
-                      std::int32_t tokens, std::int32_t boundary, std::int32_t ring_rows) {
+                      const std::int32_t* rows, const std::int32_t* counts, std::int32_t tokens,
+                      std::int32_t boundary, std::int32_t ring_rows) {
         const std::int32_t k = static_cast<std::int32_t>(config.indexer_block_budget());
-        auto* const n        = recall_rows.data() + std::size_t(tokens) * std::size_t(k);
         std::vector<RecallName> named;
         for (std::int32_t t = 0; t < tokens; ++t) {
-            const std::int32_t count = n[t] < k ? n[t] : k;
+            const std::int32_t count = counts[t] < k ? counts[t] : k;
             for (std::int32_t i = 0; i < count; ++i) {
-                const std::int32_t row = recall_rows[std::size_t(t) * std::size_t(k) + std::size_t(i)];
+                const std::int32_t row = rows[std::size_t(t) * std::size_t(k) + std::size_t(i)];
                 if (row < ring_rows) { continue; } // a windowed row is already readable
                 const std::int32_t page =
                     kv_archive.absolute_page((row - ring_rows) /
@@ -4533,10 +4654,14 @@ struct Executor::Impl {
             SequenceState* sequence;
             RankState* rank;
             std::int32_t tokens, boundary, ring_rows;
-            std::size_t at; // offset of the names in the read-back buffer, in bytes
+        };
+        struct RankRead {
+            RankState* rank;
+            std::int32_t tokens; // the widest slot of this rank
+            std::size_t rows_at, counts_at; // offsets into the read-back buffer, in words
         };
         std::vector<Slot> slots;
-        std::size_t bytes = 0;
+        std::vector<RankRead> reads;
         for (std::size_t i = 0; i < layers.size(); ++i) {
             for (const Part& part : parts) {
                 const std::uint32_t first = part.sequence->position + part.offset;
@@ -4545,56 +4670,97 @@ struct Executor::Impl {
                                            kPagedKVPageSize - 1) /
                                           kPagedKVPageSize;
                 const std::int32_t boundary = kv_window.first_recent_page(used);
-                each_part(*part.sequence, i,
-                          [&](std::size_t r, const LayerPlan& plan, LayerState& state) {
-                              if (!plan.qsa || state.archive[0] == nullptr) { return; }
-                              RankState& rank = ranks[r];
-                              if (rank.selected_named == nullptr) { return; }
-                              slots.push_back({&state, part.sequence, &rank, n, boundary, 0, bytes});
-                              bytes += std::size_t(k) * std::size_t(n) * 4 +
-                                       std::size_t(n) * 4;
-                          });
+                each_part(*part.sequence, i, [&](std::size_t r, const LayerPlan& plan,
+                                                 LayerState& state) {
+                    if (!plan.qsa || state.archive[0] == nullptr) { return; }
+                    RankState& rank = ranks[r];
+                    if (rank.selected_named == nullptr) { return; }
+                    slots.push_back({&state, part.sequence, &rank, n, boundary, 0});
+                    RankRead* read = nullptr;
+                    for (RankRead& candidate : reads) {
+                        if (candidate.rank == &rank) { read = &candidate; break; }
+                    }
+                    if (read == nullptr) {
+                        reads.push_back({&rank, n, 0, 0});
+                    } else if (n > read->tokens) {
+                        read->tokens = n;
+                    }
+                });
             }
         }
         if (slots.empty()) { return; }
-        std::vector<std::byte> readback(bytes);
-        for (const Slot& slot : slots) {
-            const auto rows = static_cast<const std::int32_t*>(slot.rank->selected_named);
-            auto* const at  = readback.data() + slot.at;
-            const std::size_t row_bytes = std::size_t(k) * std::size_t(slot.tokens) * 4;
-            CUDA_CHECK(cudaMemcpyAsync(at, rows, row_bytes, cudaMemcpyDeviceToHost,
-                                       slot.rank->stream));
-            CUDA_CHECK(cudaMemcpyAsync(at + row_bytes, slot.rank->counts_named,
-                                       std::size_t(slot.tokens) * 4, cudaMemcpyDeviceToHost,
-                                       slot.rank->stream));
+        // One D2H a rank (docs §12.34): every layer's slot read the same names buffer, so the
+        // epilogue reads it once -- the widest slot's width covers every narrower one's prefix --
+        // and waits once a rank rather than copying it per layer.
+        std::size_t words = 0;
+        for (RankRead& read : reads) {
+            read.rows_at   = words;
+            read.counts_at = words + std::size_t(k) * std::size_t(read.tokens);
+            words          = read.counts_at + std::size_t(read.tokens);
+        }
+        recall_epilogue_host.resize(words);
+        auto* const readback = recall_epilogue_host.data();
+        for (const RankRead& read : reads) {
+            const std::size_t row_words = std::size_t(k) * std::size_t(read.tokens);
+            CUDA_CHECK(cudaMemcpyAsync(readback + read.rows_at, read.rank->selected_named,
+                                       row_words * 4, cudaMemcpyDeviceToHost, read.rank->stream));
+            CUDA_CHECK(cudaMemcpyAsync(readback + read.counts_at, read.rank->counts_named,
+                                       std::size_t(read.tokens) * 4, cudaMemcpyDeviceToHost,
+                                       read.rank->stream));
         }
         // One wait for every rank's names: the copies above run on each rank's stream, so the
-        // wait goes on the stream that issued the last of them (they share the read-back's
-        // completion on a single-device run, and a rank's apply follows its own stream).
+        // wait goes on every stream that issued one (they share the read-back's completion on a
+        // single-device run, and a rank's apply follows its own stream).
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
         }
+        begin_recall_batch();
+        // The same names applied once a sequence and width: every layer's slot read the same
+        // buffer, and applying identical names again is idempotent (a resident page's raise is
+        // already recorded in `recall_raised`). The transfer diagnostics keep their per-layer
+        // row check, whose `state` matters.
+        struct Applied {
+            SequenceState* sequence;
+            std::int32_t tokens, boundary;
+        };
+        std::vector<Applied> applied;
         for (const Slot& slot : slots) {
-            const auto row_bytes = std::size_t(k) * std::size_t(slot.tokens) * 4;
-            recall_rows.resize(row_bytes / 4 + std::size_t(slot.tokens));
-            std::memcpy(recall_rows.data(), readback.data() + slot.at, row_bytes);
-            std::memcpy(recall_rows.data() + row_bytes / 4, readback.data() + slot.at + row_bytes,
-                        std::size_t(slot.tokens) * 4);
-            recall_apply(*slot.state, *slot.sequence, *slot.rank, slot.tokens, slot.boundary,
-                         slot.ring_rows);
+            const RankRead* read = nullptr;
+            for (const RankRead& candidate : reads) {
+                if (candidate.rank == slot.rank) { read = &candidate; break; }
+            }
+            const std::int32_t* rows   = readback + read->rows_at;
+            const std::int32_t* counts = readback + read->counts_at;
+            if (!options.kv_verify_transfers) {
+                const bool done =
+                    std::any_of(applied.begin(), applied.end(), [&](const Applied& a) {
+                        return a.sequence == slot.sequence && a.tokens == slot.tokens &&
+                               a.boundary == slot.boundary;
+                    });
+                if (done) { continue; }
+                applied.push_back({slot.sequence, slot.tokens, slot.boundary});
+            }
+            recall_apply(*slot.state, *slot.sequence, *slot.rank, rows, counts, slot.tokens,
+                         slot.boundary, slot.ring_rows);
         }
+        flush_recall_batch();
     }
 
     // One archived page into a pool slot of every attention state the sequence has, and the block
-    // table entries that name it.
+    // table entries that name it. Under a recall batch the copies and entries are recorded for
+    // flush_recall_batch instead (docs §12.34).
     void bring_back(SequenceState& sequence, std::int32_t page, std::int32_t slot) {
         const std::int32_t storage = std::int32_t(pages);
         const std::int32_t entry   = storage + slot;
-        for (auto& rank : ranks) {
+        for (std::size_t ri = 0; ri < ranks.size(); ++ri) {
             std::int32_t* table =
-                static_cast<std::int32_t*>(rank.block_tables[sequence.slot].p) + page;
-            CUDA_CHECK(cudaMemcpy(table, &entry, 4, cudaMemcpyHostToDevice));
+                static_cast<std::int32_t*>(ranks[ri].block_tables[sequence.slot].p);
+            if (recall_batching) {
+                append_recall_entry(ri, table, page, entry);
+                continue;
+            }
+            CUDA_CHECK(cudaMemcpy(table + page, &entry, 4, cudaMemcpyHostToDevice));
         }
         const auto trace_page = [&] {
             const char* value = std::getenv("NINFER_TRACE_RECALL");
@@ -4608,17 +4774,17 @@ struct Executor::Impl {
                 const std::uint64_t per_page = state.kv[i].per_page;
                 void* const destination      = static_cast<std::byte*>(state.kv[i].p) +
                                           std::uint64_t(entry) * per_page;
-                CUDA_CHECK(cudaMemcpyAsync(
-                    destination,
+                const void* const source =
                     static_cast<const std::byte*>(state.archive[i]->data()) +
-                        std::uint64_t(kv_archive.slot(page)) * per_page,
-                    per_page, cudaMemcpyDefault, s));
+                    std::uint64_t(kv_archive.slot(page)) * per_page;
+                if (recall_batching) {
+                    append_recall_copy(r, destination, source, per_page);
+                    continue;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(destination, source, per_page, cudaMemcpyDefault, s));
                 if (i == 0 && page == trace_page) {
                     std::uint32_t source_head = 0;
-                    CUDA_CHECK(cudaMemcpy(&source_head,
-                                          static_cast<const std::byte*>(state.archive[i]->data()) +
-                                              std::uint64_t(kv_archive.slot(page)) * per_page,
-                                          4, cudaMemcpyDefault));
+                    CUDA_CHECK(cudaMemcpy(&source_head, source, 4, cudaMemcpyDefault));
                     CUDA_CHECK(ninfer::wait_for_stream(s));
                     std::uint32_t head = 0;
                     CUDA_CHECK(cudaMemcpy(&head, destination, 4, cudaMemcpyDefault));
@@ -4639,7 +4805,7 @@ struct Executor::Impl {
             });
         }
         if (mtp) { copy_state(sequence.mtp, model.head_rank(), layers.size()); }
-                if (options.kv_verify_transfers) { verify_kv_use(sequence, page, slot); }
+        if (options.kv_verify_transfers) { verify_kv_use(sequence, page, slot); }
     }
 
     // Under kv_verify_transfers: a recalled page's KV is read back at both ends and compared --

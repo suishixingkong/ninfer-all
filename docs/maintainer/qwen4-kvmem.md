@@ -1885,3 +1885,83 @@ GPU 整体只忙 0.76 ms/步（5.8%），其余 19 ms 是**主机侧**的同步�
 （GPU 5.8%、选择 1%、主机 80%）不受放大影响，绝对毫秒数按 65K 格无 nsys 的 10.0 ms/步读。
 `qsa_dec65.nsys-rep` 与 `cuda_gpu_trace`/`cuda_api_trace` 的 CSV 留在 `perf-run/`，切窗脚本是一次性的
 python（按最后一个 `GrdY ≥ 512` 的内核切）。
+
+### 12.34 召回搬页改成一个批次：一个内核一次上传，65K 解码 +24%、512K +35%（2026-12-14）
+
+§12.33 把解码的成本归到主机往返：一个 token 235.8 次 `cudaMemcpyAsync`（一页一层一平面一次，14.5 µs/次）
+加 20.1 次同步 `cudaMemcpy`（块表项，一页 retire 一次、bring 一次），再加尾声按层重复的名字读回
+（10 个 slot 读同一个 `selected_named` 缓冲、apply 10 遍）。这一刀把三样都收掉，**选择与 LRFU 语义
+不动**：搬的页、准入的槽、表项的终值逐位相同。
+
+**为什么能成批**。`bring_back` 一次准入要抄一个页的全部（层 × 平面）并写各 rank 的表项，
+`retire_page` 写回环映射——这些写在同一个 call 的尾声（或 eager 命名的 pass 1 之后）里**没有任何读者**：
+下一次注意力在最末的 kernel 之后才读池与表。所以可以把它们记进 host 侧描述符表，最后一次上传、
+一个内核做完：
+
+- `QsaRecallCopy { dst, src, bytes }`：一个块一个 CTA，16 字节向量拷贝（`bytes` 非 16 倍数时按字节收尾）；
+  `QsaRecallEntry { table, page, entry }`：一个线程按顺序写（同一条目写两次，最后的值生效，不需要去重）。
+  `qsa_recall_batch`（`qsa_indexer.cu`）接收设备上的描述符，`grid = copies + (entries ? 1 : 0)`。
+- **归档页本来就是 pinned host 内存**（`State.archive`，`cudaHostAllocPortable`）；kernel 直接按 UVA 地址
+  读它（Windows/WDDM 下映射进 GPU 地址空间，探针确认 `cudaHostGetDevicePointer` 返回同址）。实测
+  353 个 64 KiB 拷贝（23 MB）1.86 ms、705 个（46 MB）3.72 ms，即 **12.5 GB/s**，与拷贝引擎的
+  15 GB/s 同量级；还省了每页一次命令处理器的开销（GPU 忙时反而从 2.67 降到 2.05 ms/token）。
+- `flush_recall_batch` 在每 rank 的流上：把去重后的拷贝与表项拼进持久 pinned staging，`cudaMemcpyAsync`
+  一次上传到持久描述符缓冲（不够才翻倍并等在流上），再发一个内核。**去重**：同一目标地址被后一次准入
+  覆盖时只留最后一次拷贝（`recall_copy_order` 按地址排序取最后一个下标），表项按记录顺序执行。
+  此前一次 `bring_back` 是一页 20 次 `cudaMemcpyAsync` + 2 次同步 `cudaMemcpy`；现在整个尾声 1 次上传
+  + 1 个内核。
+
+**名字读回**。`recall_epilogue` 的证据在代码里：`qsa_part` 的每个 QSA 层都把 pass 1 的名字写进同一个
+`rank.selected_named`/`counts_named` 缓冲（固定地址，捕获安全），所以尾声原先的 10 个 slot 是 20 次
+D2H 读同一份字节、apply 10 遍（相同名字的重复 apply 是幂等的：`recall_raised` 已记下该页的 raise）。
+现在每个 rank 只读一次（取该 rank 最宽的 slot 宽度，窄 slot 用前缀——`selected` 是 token-major，
+每 token 的 stride 固定 k，所以前缀就是它的行；counts 同理），等一次，每个 (sequence, tokens, boundary)
+只 apply 一次。`recall_apply` 改成直接收 `rows`/`counts` 指针，不再把读回拷进 `recall_rows`。
+`--kvmem-verify-transfers` 仍保留逐层 apply 与逐行检查（它要 `state` 的键环引用）。
+
+**§12.33 的“缓冲”一条是错的，顺手校正**。`recall_best`/`recall_best_host`/`recall_rows` 本来就是
+`Executor::Impl` 的成员，只在容量不够时才 `DeviceBuffer`/`resize`，不是每步重建；§12.33 表里
+`cudaFree` 1.8、`cudaFreeHost` 0.1 次/步（0.80+0.62 ms）不随召回走——16K 短格 trace 里召回批内核
+只发了 6 次，`cudaFree` 仍有 426 次，是库内临时分配（cublas/MAGMA 一类），与本轮无关。真正从按次
+变成持久的是：尾声读回 vector（`recall_epilogue_host`）、每 rank 的描述符缓冲与 pinned staging。
+
+**A/B 杠杆**：`NINFER_RECALL_BATCH=0` 退回首路径；`--kvmem-verify-transfers` 与
+`NINFER_TRACE_RECALL` 也自动走旧路径（它们要在拷贝后立刻读回）。`release_recall`（序列重启）不改，
+逐条 `retire_page` 的同步写保留（不在热路径）。
+
+**实测**（V100-16GB / `Qwen4-35B-A3B-UD-IQ1_S` / `--temperature 0`）：
+
+| 格 | 臂 | 预填 | 解码 |
+|---|---|---|---|
+| 65K / 窗 32,768 / 归档 65,536 / 召回 **8,192** / shortlist auto / max-new 128 | `NINFER_RECALL_BATCH=0` | 2.09k | 85.7 tok/s |
+| 同上 | 默认（批） | 2.09k | **106.4 tok/s（+24%）** |
+| 512K / 窗 8,192 / 归档 524,288 / 召回 **8,192** / shortlist auto / max-new 32 | 改前（§12.33 同命令同 prompt） | 1.59k | 52.0 tok/s |
+| 同上 | 默认（批） | 1.58k | **70.1 tok/s（+35%）** |
+
+**收益跟着“换页数”走**，不是跟着上下文走：65K 另一格 `--kvmem-recall 65536`（池 1,024 页 = 归档大小，
+大多数页常驻、每步新准入的页少）批前批后 106.6–109.5 / 110.1，在噪声内；召回 8,192（池 128 页）
+才是每步换页、每页 = 层 × 平面次拷贝的重格。512K 的池 128 页对上 8,192 页归档，换页最多，涨幅也最大。
+预填两臂都不动（2.09k、1.59k）：预填的召回税在 pass 1 的打分与逐块点名（§12.19/§12.20），
+不是搬页的主机提交。
+
+**nsys 复核**（65K 格 / max-new 64 / `-t cuda --sample none`，解码窗 0.65 s = 64 token）：
+
+| 每 token | 改前（§12.33，256 tok 窗） | 改后 |
+|---|---|---|
+| `cudaMemcpyAsync` | 235.8 次，3.42 ms | **14.1 次，0.22 ms** |
+| `cudaMemcpy`（同步表项） | 20.1 次，0.38 ms | **0 次** |
+| `qsa_recall_batch_kernel` | — | 0.34 次，1.09 ms |
+| `cudaStreamSynchronize` | 2.5 次，6.38 ms | 2.3 次，6.68 ms（主要是采样那一次，不动） |
+| GPU 忙 | 2.67 ms | **2.05 ms** |
+
+剩下的 14.1 次 `cudaMemcpyAsync` 是尾声名字读回（每 rank 2 次）与其它非召回路径；同步没有变少是
+因为采样等待（一次/前向）本来就占 6–7 ms，召回尾声那一次 wait 在改名读回后已缩到 0.06 ms 量级。
+
+**验收**：
+
+- 单测：`tests/ops/test_qsa_indexer.cpp` 新增 `recall_batch_case`——64 KiB 对齐拷贝、7,000 字节
+  （非 16 倍数尾）拷贝、三条表项含同一位置写两次（最后一次生效）；`ninfer_qsa_indexer_test` PASS。
+- 召回：65K 针格（prompt 63,121，针在 50,497，窗 32,768，归档 65,536，召回 8,192，shortlist auto，
+  max-new 96）**HIT**，预填 2.09k / 解码 104.4；512K 针格（prompt 515,742，针在 489,955，窗 8,192，
+  归档 524,288，召回 8,192，shortlist auto，max-new 96）**HIT**，预填 1.59k / 解码 66.9。
+- 控制：`NINFER_RECALL_BATCH=0` 走回旧路径（上表 65K 85.7 即该臂）；诊断/追踪路径逐位旧行为。

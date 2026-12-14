@@ -478,6 +478,47 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     return failures;
 }
 
+// docs §12.34: a recall batch applies every page copy and every block-table entry in one launch
+// -- an aligned span, a span with a non-multiple-of-16 tail, and entries applied in order so a
+// repeated write ends at its last value.
+int recall_batch_case() {
+    const std::size_t big = 64 * 1024, odd = 7000;
+    std::vector<std::uint8_t> src_a(big), src_b(odd);
+    for (std::size_t i = 0; i < big; ++i) { src_a[i] = static_cast<std::uint8_t>(i * 37 + 11); }
+    for (std::size_t i = 0; i < odd; ++i) { src_b[i] = static_cast<std::uint8_t>(i * 13 + 5); }
+    std::vector<std::int32_t> table_host(8, 0);
+    DeviceBuffer d_src_a(big), d_src_b(odd), d_dst_a(big), d_dst_b(odd), d_table(8 * 4);
+    d_src_a.copy_from_host(src_a.data(), big);
+    d_src_b.copy_from_host(src_b.data(), odd);
+    d_table.copy_from_host(table_host.data(), 8 * 4);
+    const ops::QsaRecallCopy copies[2] = {{d_dst_a.p, d_src_a.p, big},
+                                          {d_dst_b.p, d_src_b.p, odd}};
+    auto* const table = static_cast<std::int32_t*>(d_table.p);
+    const ops::QsaRecallEntry entries[3] = {{table, 3, 7}, {table, 1, 5}, {table, 3, 9}};
+    DeviceBuffer d_copies(sizeof(copies)), d_entries(sizeof(entries));
+    CUDA_CHECK(cudaMemcpy(d_copies.p, copies, sizeof(copies), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_entries.p, entries, sizeof(entries), cudaMemcpyHostToDevice));
+    ops::qsa_recall_batch(static_cast<const ops::QsaRecallCopy*>(d_copies.p), 2,
+                          static_cast<const ops::QsaRecallEntry*>(d_entries.p), 3, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<std::uint8_t> got_a(big), got_b(odd);
+    std::vector<std::int32_t> got_table(8);
+    d_dst_a.copy_to_host(got_a.data(), big);
+    d_dst_b.copy_to_host(got_b.data(), odd);
+    d_table.copy_to_host(got_table.data(), 8 * 4);
+    int failures = 0;
+    if (got_a != src_a || got_b != src_b) {
+        std::cerr << "qsa_recall_batch: a page copy came back wrong\n";
+        ++failures;
+    }
+    const std::vector<std::int32_t> want{0, 5, 0, 9, 0, 0, 0, 0};
+    if (got_table != want) {
+        std::cerr << "qsa_recall_batch: entries did not apply in order\n";
+        ++failures;
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -485,7 +526,8 @@ int main() {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
-    int failures = run(8100u);
+    int failures = recall_batch_case();
+    failures += run(8100u);
     failures += run(8101u, {}, true);
     // Scalar below 64 tokens (80 on an A100), narrow and wide SIMT tiles or the A100's tensor tile
     // above, by the device's SM count: each card meets the routes it selects.
