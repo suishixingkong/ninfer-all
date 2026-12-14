@@ -1965,3 +1965,58 @@ D2H 读同一份字节、apply 10 遍（相同名字的重复 apply 是幂等的
   max-new 96）**HIT**，预填 2.09k / 解码 104.4；512K 针格（prompt 515,742，针在 489,955，窗 8,192，
   归档 524,288，召回 8,192，shortlist auto，max-new 96）**HIT**，预填 1.59k / 解码 66.9。
 - 控制：`NINFER_RECALL_BATCH=0` 走回旧路径（上表 65K 85.7 即该臂）；诊断/追踪路径逐位旧行为。
+
+### 12.35 采样等待与“库内临时分配”：两刀 A/B 都为零，步内账本说明 decode 是 verify 前向的 GPU 时间（2026-12-15）
+
+§12.34 收尾留的两件是“采样那一次同步等待（6.7 ms/token）”和“库内临时分配（cublas/MAGMA）的抖动”。
+这一节把两件都做了 A/B，并给了一份主机时钟的步内账本：**两件都不在等待机制或分配上**；decode 一步的
+18 ms 里 16 ms 是 MTP draft 与 verify 前向的 GPU 时间，等待只是等它。
+
+**一刀：低延迟等待（spin）**。`device_wait.cu` 加 `wait_for_stream_spin`（持久 `cudaEventDisableTiming`
+事件，`cudaEventRecord` 后在 `cudaEventQuery` 上自旋，退避 `_mm_pause`，100 ms 回退阻塞等待，非捕获流
+才走），接到 4 个热路径等待（`sample()` 的 D2H、speculative accept 的 D2H、draft 的逐 step
+confidence/ids 读回）。16K 格（ud-iq1_s，conv 4096，arc 8192，recall 8192，shortlist off，
+`--max-new 192`，`NINFER_WAIT_SPIN=1` vs `0`，各 3 跑）：
+
+| 臂 | decode tok/s（3 跑） | 均值 |
+|---|---|---|
+| spin=1 | 125.5、125.1、124.1 | 124.9 |
+| spin=0 | 122.6、124.7、127.0 | 124.8 |
+
+**零**（噪声内），代码退回。
+
+**二刀：少一次同步**。`--draft-min-p 0` 把 MTP 的逐 step confidence 回读（每 step 一次 wait，早停）
+换成整链一次 graph + 一次 wait（`draft()` 的 `confidence == nullptr || extents.empty()` 分支）。
+16K 格同参数各 2 跑：默认 125.4、126.2；`--draft-min-p 0` 124.8、121.7 —— 少一次 wait 但多跑
+没截断的 draft 步，**净零**。
+
+**步内账本**（16K 格 `--max-new 64`，`NINFER_STEP_TIME=1` 临时打点在 `speculative_round`，跑完退回）：
+
+| 阶段 | 定时起点→终点 | 典型值（k=2、cols=3） |
+|---|---|---|
+| draft | 轮次开始→`executor.draft()` 返回（含 D2H 回读的 wait，等 MTP 两步） | 2.2 ms |
+| verify | `executor.verify()` 调用（8 段 graph 的 launch，无等待） | 0.8 ms |
+| accept | verify 返回到 accept D2H 的 wait 返回（等 verify 前向 + accept kernel） | **14.2 ms** |
+| host | wait 返回到 `commit()` 前（输出策略、记账） | 0.014 ms |
+| commit | `executor.commit()`（10 层 `qsa_indexer_append` + GDN fold + `mtp_catch_up` 的一次 MTP pass） | 1.0 ms |
+| 合计 | | 18.2 ms（出 2–3 token） |
+
+k=1 的轮次同样是 18–23 ms（cols=2），说明 verify 的 2/3 列几乎同价。`accept` 那 14.2 ms 是 verify
+前向的 GPU 执行时间，不是主机等待机制：**decode 的瓶颈是 verify 前向**（44 层中 ~10 层 QSA + GDN 的
+3 列前向，V100 上 14 ms）。draft 2.2 ms 是 MTP 的 2 步。commit 1 ms 的主机+发射。
+
+**更正 §12.33/§12.34 的两个读法**（它们都源自把 nsys 的 `cuda_gpu_trace` 求和当 GPU 忙碌时间）：
+
+1. **nsys 的 kernel duration 求和在 decode 段丢了大部分**：`qsa_batch65` 的尾部（decode）每 100 ms
+   只累出 15–25 ms busy（前 1.9 s 的 prefill 是 90–100 ms），而主机时钟在同一段里 `accept` 一项就
+   14.2 ms/步。graph 内节点在导出里有未计入的部分，所以“GPU 只忙 5.8%”不可信；“sync 是 WDDM 往返”
+   的推论也不成立（spin 为零、少一次 wait 也为零）。
+2. **466 次 `cudaFree` 不是每步的库内临时分配**：按时间它们是两簇——加载期的 10.15–12.0 s
+   （460 次 `cudaMalloc` + `cudaMemcpy` + `cudaStreamSynchronize` 的 `make_table`/`DeviceBuffer::
+   copy_from_host` 模式，~450 ms，一次性）与收尾的 43.1 s（466 次 free 释放模型）。decode 窗内
+   `cudaMalloc`/`cudaFree`/`cudaHostAlloc`/`cudaFreeHost` 各 1 次。没有每步的分配抖动可调。
+
+**下一步的真实候选**（按量级）：① verify 前向的 GPU 时间占 78%（14.2/18.2）——它是 3 列的
+QSA+GDN+MoE 前向，要动的是 kernel/fusion（不在 kvmem 账上）；② `commit` 的 1 ms 主机时间（10 次
+`qsa_indexer_append` launch + host 记账 + `mtp_catch_up`），按 verify 宽度的图化能把它压到 ~0.3 ms；
+③ draft 2.2 ms 是 MTP 两步前向，已是 GPU 时间。
