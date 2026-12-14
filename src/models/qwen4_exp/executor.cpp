@@ -841,6 +841,11 @@ struct LayerState {
     // ring's pages and the recalled ones in one index space, which `page_keys` above cannot cover
     // because it holds the archive's slots and not the ring's.
     DeviceBuffer pool_page_keep;
+    // The same pages' mean keys, kept across calls (docs §12.28): FP32 [128, pool pages], written
+    // where a page's rows arrive (the eviction's copy into the pool) and re-read only over the
+    // ring's pages each call, which are the ones whose rows rotate. Without it a call averaged all
+    // of them, 68 MB a layer a decode step at 512K against 1.2 MB here.
+    DeviceBuffer pool_page_keys;
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
     std::array<DeviceBuffer, 4> pool;
@@ -3404,7 +3409,9 @@ struct Executor::Impl {
             const std::uint64_t pool_pages = std::uint64_t(pooled_slots + archive_slots) / 16;
             if (pool_pages > std::uint64_t(kPageShortlistKeep)) {
                 state.pool_page_keep = DeviceBuffer(pool_pages);
-                bytes += state.pool_page_keep.bytes;
+                state.pool_page_keys =
+                    DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pool_pages * 4);
+                bytes += state.pool_page_keep.bytes + state.pool_page_keys.bytes;
             }
         }
         memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
@@ -4052,6 +4059,25 @@ struct Executor::Impl {
                     Tensor page_keys(state.page_keys.p, DType::FP32,
                                      {dim, kv_archive.capacity_pages});
                     ops::qsa_indexer_page_key(archived, page_keys, slot, s);
+                }
+                // The same rows' pool key, at the page this slot is in the capability pool
+                // (docs §12.28): a selection that shortlists the pool ranks these pages on the
+                // keys, and a page's rows arrive exactly once -- here -- so this is where the key
+                // is written, rather than by every call that scores the pool.
+                if (state.pool_page_keys.p != nullptr) {
+                    const auto dim   = static_cast<std::int32_t>(config.indexer_head_dim);
+                    const auto pages = static_cast<std::int32_t>((pooled_slots + archive_slots) /
+                                                                 (kPagedKVPageSize /
+                                                                  config.indexer_compress_ratio));
+                    Tensor pool_keys(state.pool_page_keys.p, DType::FP32, {dim, pages});
+                    Tensor pool(state.pooled.p, DType::FP32,
+                                {dim, static_cast<std::int32_t>(pooled_slots + archive_slots)});
+                    ops::qsa_indexer_pool_page_key(
+                        pool, pool_keys,
+                        static_cast<std::int32_t>(pooled_slots) /
+                                (kPagedKVPageSize / config.indexer_compress_ratio) +
+                            slot,
+                        s);
                 }
                 state.archive_key_bytes += key_page;
             }
@@ -5564,6 +5590,13 @@ struct Executor::Impl {
                 if (state.pooled.p != nullptr) {
                     CUDA_CHECK(cudaMemsetAsync(state.pooled.p, 0, state.pooled.bytes, stream));
                 }
+                // The pool's page keys describe the rows above: a new history's pages get theirs
+                // where their rows arrive, and this only keeps a page nobody has written yet from
+                // ranking on the old history's key (docs §12.28).
+                if (state.pool_page_keys.p != nullptr) {
+                    CUDA_CHECK(cudaMemsetAsync(state.pool_page_keys.p, 0, state.pool_page_keys.bytes,
+                                               stream));
+                }
                 // The archive holds nothing of the new history: its slots are filled as its pages
                 // leave the window again, and its counts start over with them.
                 if (!state.archive_page.empty()) {
@@ -6730,11 +6763,15 @@ struct Executor::Impl {
                                  int(kPageShortlistKeep), int(domain / 16),
                                  int(std::int32_t(pooled_slots) / 16));
                 }
+                // The pool's page keys, kept across calls: written where a page's rows arrive
+                // (archive_evicted), so this call re-reads only the ring's pages (docs §12.28).
+                Tensor pool_keys(state.pool_page_keys.p, DType::FP32,
+                                 {di, static_cast<std::int32_t>(domain / 16)});
                 ops::qsa_indexer_pool_page_select(
                     index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
                     static_cast<std::uint8_t*>(state.pool_page_keep.p), kPageShortlistKeep, s,
                     kv_window, kv_archive, static_cast<const std::int32_t*>(block_table),
-                    std::int32_t(pooled_slots), boundary);
+                    std::int32_t(pooled_slots), boundary, &pool_keys);
                 pool_keep = static_cast<const std::uint8_t*>(state.pool_page_keep.p);
             }
             ops::qsa_indexer_select_rows(

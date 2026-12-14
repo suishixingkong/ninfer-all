@@ -674,11 +674,11 @@ __global__ void __launch_bounds__(kThreads)
 // The coarse key of one pool page (docs §12.26): the mean of its `kPageBlocks` rows of `pooled`,
 // the form qsa_page_key_kernel takes of an archived page's rows, but read from the pool the call
 // will score rather than from the archive's copy -- so the ring's pages get a key too. Written at
-// `page_keys[page]`, one page a CTA, a lane a dimension.
+// `page_keys[page]`, one page a CTA, a lane a dimension, over the pages [`first`, `first + count`).
 __global__ void qsa_pool_page_key_kernel(const float* __restrict__ pooled,
-                                         float* __restrict__ page_keys, int pages) {
-    const int p = blockIdx.x;
-    if (p >= pages) { return; }
+                                         float* __restrict__ page_keys, int first, int count) {
+    if (blockIdx.x >= count) { return; }
+    const int p = first + blockIdx.x;
     const int d = threadIdx.x;
     const float* rows = pooled + std::int64_t(p) * kPageBlocks * kHeadDim;
     float sum         = 0.0f;
@@ -778,17 +778,36 @@ __global__ void __launch_bounds__(kThreads)
 
 // The compact row domain a shortlisted selection scores (docs §12.27): `row_map[i]` is the pool row
 // the i-th compact row stands for -- every kept page's `kPageBlocks` rows, in page order -- and a
-// slot past the kept pages holds -1, which the score kernel leaves unreadable. One lane, page
-// order, a few thousand compares: the map is an index, so it must be deterministic.
+// slot past the kept pages holds -1, which the score kernel leaves unreadable. Page order, and a
+// thread's chunk of pages is its own span of the map, so the result is the serial scan's and the
+// decode path does not pay a few thousand dependent loads a layer for it.
 __global__ void qsa_shortlist_map_kernel(const std::uint8_t* __restrict__ page_keep, int pages,
                                          std::int32_t* __restrict__ row_map, int rows) {
-    if (threadIdx.x != 0) { return; }
-    int n = 0;
-    for (int p = 0; p < pages && n < rows; ++p) {
+    __shared__ int start[kThreads];
+    const int tid    = threadIdx.x;
+    const int chunk  = (pages + kThreads - 1) / kThreads;
+    const int lo     = min(pages, tid * chunk), hi = min(pages, lo + chunk);
+    int kept         = 0;
+    for (int p = lo; p < hi; ++p) { kept += page_keep[p] != 0 ? 1 : 0; }
+    start[tid] = kept;
+    __syncthreads();
+    if (tid == 0) {
+        int run = 0;
+        for (int t = 0; t < kThreads; ++t) {
+            const int mine = start[t];
+            start[t]       = run;
+            run += mine;
+        }
+        // The tail past the kept pages is unreadable, and `rows` is the domain's size: with an exact
+        // mask the two agree, and this only covers a caller that asked for more.
+        for (int i = run * kPageBlocks; i < rows; ++i) { row_map[i] = -1; }
+    }
+    __syncthreads();
+    int n = start[tid] * kPageBlocks;
+    for (int p = lo; p < hi && n < rows; ++p) {
         if (page_keep[p] == 0) { continue; }
         for (int k = 0; k < kPageBlocks && n < rows; ++k) { row_map[n++] = p * kPageBlocks + k; }
     }
-    for (; n < rows; ++n) { row_map[n] = -1; }
 }
 
 // A shortlisted selection's rows back to the pool's own: `selected` holds compact indices, and the
@@ -1247,7 +1266,7 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
     Tensor row_map;
     if (compact) {
         row_map = workspace.alloc(DType::I32, {rows});
-        qsa_shortlist_map_kernel<<<1, 1, 0, stream>>>(
+        qsa_shortlist_map_kernel<<<1, kThreads, 0, stream>>>(
             page_keep, capacity / kPageBlocks, static_cast<std::int32_t*>(row_map.data), rows);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1457,7 +1476,7 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
                                   std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
                                   KvWindow window, KvArchive archive,
                                   const std::int32_t* block_table, std::int32_t ring_rows,
-                                  std::int32_t boundary) {
+                                  std::int32_t boundary, Tensor* pool_page_keys) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1482,12 +1501,34 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
         direct_weight(*weights.query_norm), eps, weights.unit_offset,
         static_cast<float*>(queries.data), rope);
     CUDA_CHECK(cudaGetLastError());
-    // The pages' mean keys: one kernel a page, from the pool's own rows -- the ring's as well as
-    // the ones a recall brought back, which is what the archive's page_keys cannot cover.
-    Tensor page_keys = workspace.alloc(DType::FP32, {kHeadDim, pages});
-    qsa_pool_page_key_kernel<<<static_cast<unsigned>(pages), kHeadDim, 0, stream>>>(
-        static_cast<const float*>(pooled.data), static_cast<float*>(page_keys.data), pages);
-    CUDA_CHECK(cudaGetLastError());
+    // The pages' mean keys: one key a page, from the pool's own rows -- the ring's as well as the
+    // ones a recall brought back, which is what the archive's page_keys cannot cover. A caller that
+    // owns the keys (`pool_page_keys`) has the pages past the ring written where their rows arrive
+    // (qsa_indexer_pool_page_key, at the eviction that copies them in), so a call only re-reads the
+    // ring, whose rows rotate with the append: 144 pages at 262K against 4,240, and that is the
+    // difference between 1.2 MB and 68 MB a layer a decode step (docs §12.28).
+    Tensor page_keys;
+    if (pool_page_keys != nullptr) {
+        // At least the call's pages: a caller owns the keys of the whole pool, and a call that scores
+        // a narrower view (no recall pool, so no archived rows in its domain) still indexes them the
+        // same way -- the pages past its view belong to slots it never reaches.
+        require(pool_page_keys->dtype == DType::FP32 && pool_page_keys->is_contiguous() &&
+                    pool_page_keys->data != nullptr && pool_page_keys->ne[0] == kHeadDim &&
+                    pool_page_keys->ne[1] >= pages,
+                "pool_page_keys must be contiguous FP32 [128, at least the call's pages]");
+        page_keys = *pool_page_keys;
+        if (ring_pages > 0) {
+            qsa_pool_page_key_kernel<<<static_cast<unsigned>(ring_pages), kHeadDim, 0, stream>>>(
+                static_cast<const float*>(pooled.data), static_cast<float*>(page_keys.data), 0,
+                ring_pages);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else {
+        page_keys = workspace.alloc(DType::FP32, {kHeadDim, pages});
+        qsa_pool_page_key_kernel<<<static_cast<unsigned>(pages), kHeadDim, 0, stream>>>(
+            static_cast<const float*>(pooled.data), static_cast<float*>(page_keys.data), 0, pages);
+        CUDA_CHECK(cudaGetLastError());
+    }
     Tensor page_score = workspace.alloc(DType::I32, {pages});
     CUDA_CHECK(cudaMemsetAsync(page_score.data, 0, std::size_t(pages) * 4, stream));
     const dim3 grid(static_cast<unsigned>((pages + kScoreBlocks - 1) / kScoreBlocks),
@@ -1517,6 +1558,26 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
                          int(pages), int(ring_pages), int(keep) * kPageBlocks);
         }
     }
+}
+
+// One pool page's coarse key, for a caller that keeps the keys across calls: the rows a page is
+// given arrive in a copy (the eviction that puts the page in the pool), and this is that copy's
+// key, written once rather than re-averaged by every call that scores the pool (docs §12.28). The
+// ring's pages are the exception -- their rows rotate with the append -- and qsa_indexer_pool_
+// page_select re-reads those itself.
+void qsa_indexer_pool_page_key(const Tensor& pooled, Tensor& pool_page_keys, std::int32_t page,
+                               cudaStream_t stream) {
+    require_pooled(pooled);
+    require(pool_page_keys.dtype == DType::FP32 && pool_page_keys.is_contiguous() &&
+                pool_page_keys.data != nullptr && pool_page_keys.ne[0] == kHeadDim,
+            "pool_page_keys must be contiguous FP32 [128, pages]");
+    require(pooled.ne[1] % kPageBlocks == 0 &&
+                pool_page_keys.ne[1] >= pooled.ne[1] / kPageBlocks,
+            "pool_page_keys must hold one key a page of the pool");
+    require(page >= 0 && page < pool_page_keys.ne[1], "pool_page_keys must hold the page's slot");
+    qsa_pool_page_key_kernel<<<1, kHeadDim, 0, stream>>>(
+        static_cast<const float*>(pooled.data), static_cast<float*>(pool_page_keys.data), page, 1);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,

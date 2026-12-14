@@ -143,14 +143,24 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
 // of a page it dropped is not scored, which is what a shortlist is for. A pool slot no recall has
 // filled takes no part, and `boundary` is the archive's own (the caller's, as page_select takes
 // it: `first_position` is a device word this host side never dereferences). `page_keep` must hold
-// fewer pages than the pool has, or nothing is saved.
+// fewer pages than the pool has, or nothing is saved. `pool_page_keys` (FP32 [128, pages], the
+// caller's own) makes the keys persistent: the caller writes the pages past the ring where their
+// rows arrive (`qsa_indexer_pool_page_key`, at the eviction), and this call then re-reads only the
+// ring -- whose rows rotate with the append -- instead of averaging the whole pool every call,
+// which is what a decode step was paying (docs §12.28).
 void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_position,
                                   const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                                   const Tensor& pooled, WorkspaceArena& workspace,
                                   std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
                                   KvWindow window, KvArchive archive,
                                   const std::int32_t* block_table, std::int32_t ring_rows,
-                                  std::int32_t boundary);
+                                  std::int32_t boundary, Tensor* pool_page_keys = nullptr);
+
+// One pool page's coarse key, for a caller that keeps the pool's keys across calls: the mean of the
+// page's `kPageBlocks` rows of `pooled`. Run it where the page's rows are written -- the eviction
+// copies a page into the pool -- so a call that scores the pool reads the keys instead of the rows.
+void qsa_indexer_pool_page_key(const Tensor& pooled, Tensor& pool_page_keys, std::int32_t page,
+                               cudaStream_t stream);
 
 void qsa_indexer_blocks(const Tensor& first_position, KvWindow window, KvArchive archive,
                         const std::int32_t* block_table, Tensor& selected, Tensor& counts,
