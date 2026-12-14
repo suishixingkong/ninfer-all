@@ -2020,3 +2020,54 @@ k=1 的轮次同样是 18–23 ms（cols=2），说明 verify 的 2/3 列几乎�
 QSA+GDN+MoE 前向，要动的是 kernel/fusion（不在 kvmem 账上）；② `commit` 的 1 ms 主机时间（10 次
 `qsa_indexer_append` launch + host 记账 + `mtp_catch_up`），按 verify 宽度的图化能把它压到 ~0.3 ms；
 ③ draft 2.2 ms 是 MTP 两步前向，已是 GPU 时间。
+
+### 12.36 ① verify 前向的账簿：14.9 ms 的 GPU 时间、1,226 个 kernel/步，node 粒度 trace 才看得见（2026-12-15）
+
+§12.35 把 decode 的大头指到 verify 前向（主机账本 `accept` 14.2 ms）。这一节先把它量实、再拆它的 GPU 成分，
+为 kernel/fusion 层面的改动定位。两个新工具先行：
+
+- **CUDA event 锚定**（16K 格 `--max-new 64`，`NINFER_STEP_TIME` 临时打点在 `speculative_round`，
+  `ev0` = `verify()` 前、`ev1` = verify 返回、`ev2` = accept 的 D2H 之后）：`ev0→ev1` = **14.7–15.1 ms**
+  （verify 的 8 段 graph 在流上的真实执行），`ev1→ev2` = 0.11–0.15 ms（accept kernel + D2H）。
+  主机侧同一轮 `draft` 2.0–2.6 ms、`verify()`（只发 launch）0.8–1.5 ms、`accept`（等）13.4–14.3 ms、
+  `commit` 1.0–2.4 ms。**verify 前向确实 15 ms 的量级，不是等待税**。
+- **nsys 的图粒度坑**：`cuda_gpu_trace` 默认 `--cuda-graph-trace=graph`，图内节点**不展开**为 kernel 行
+  —— 这就是 §12.33 的“GPU 只忙 5.8%”和 §12.35 的“duration 求和漏大半”的根因。加
+  `--cuda-graph-trace=node` 重采（`perf-run/qsa_node16.nsys-rep`，16K 格 max-new 16）：decode 稳定段
+  162 ms（7 步、2.3 token/步）有 **8,582 个 kernel**，duration 求和 123.2 ms。
+
+**verify 前向的成分**（162 ms 窗，node trace；recall 那一笔只出现 1 次）：
+
+| 类别 | ms | 占比 | 主要 kernel（次数 / 每次） |
+|---|---|---|---|
+| MoE(gguf vec decode) | 48.6 | **39.5%** | `moe_decode_down/up/prep/route_logits`、`jobs_kernel`；`up<19,4>` 53 µs×47、`down<16,4>` 52 µs×30、prep 15 µs×292、route 12 µs×286 |
+| gguf 向量（dense 投影） | 24.5 | 19.9% | `vec::kernel<12,1/2/3>`（183/367/383 µs 的大 GEMV 与 19 µs 的窄调用）、`quantize_vector` 2 µs×653 |
+| hyper-connection | 17.1 | 13.8% | `hc_norm` 2–3 µs、`hc_down_narrow_q8` 8–11 µs、`hc_up_mix_q8` 7 µs（每层两条读链） |
+| qsa indexer | 12.5 | 10.2% | 其中 `qsa_recall_batch` 4.99 ms（1 次）；`qsa_select` 15 µs×167、`order` 10 µs、`score` 10 µs、`pool/tail` 2 µs×321 |
+| sparse attention | 5.4 | 4.4% | `sparse_attention<8,true>` 34 µs×89 |
+| gemm / proj | 5.2 | 4.2% | `small_project` 31 µs×103、`magma_sgemmEx`/`cutlass` |
+| gated delta net | 4.9 | 4.0% | `recurrent_record` 14 µs×210、`recurrent_fold` 166 µs×7 |
+| 其它 | 5.0 | 4.0% | `target_logprobs`/`argmax`/memcpy 等 |
+
+**形状**：**每步 1,226 个 kernel**（42 kb → 每层约 26 个），其中 >50 µs 的只有 29 个/步（合计 3.4 ms），
+**其余 1,197 个/步 都在 1–50 µs**（`quantize_vector` 93 次/步、`moe_route` 41、`moe_prep` 42、
+`qsa_pool/tail` 各 46、`hc_*` 83+83 …）。每层是这条链：
+`quantize → vec::kernel → hc_norm → hc_down_narrow → hc_up_mix → moe_prep → moe_route → moe_up →
+moe_down → moe_up(shared) → moe_down_rows(shared) → decode_store → hc_write → hc_norm(下一层) …`。
+MoE 与 gguf-vector 的 GEMV 已按 V100 校准（46 routed keys、每块 4 blocks/SM、grid 1–1.2 wave、
+chunk 1/2/4/8 模板、cooperative loads、PDL 提前启动）；单看每个 kernel 已贴着它们的延迟/带宽下限
+——**要再拿时间只能减 kernel 数（fusion），而每层内 down→up→route 的跨 CTA 依赖使“单点融两个”多不可行，
+需要逐层的 fused kernel（相当于把 segment 内的 26 个 kernel 重写成若干大 kernel），是一次独立的大改**。
+
+**两个便宜的旋钮先 A/B 掉（都没肉）**：
+
+- `kSegmentLayers`（verify/decode 图的分段，6 层/段 → 8 段）：16K 格 `NINFER_SEG_LAYERS` 6/12/24/64 →
+  126.5/127.5、126.1/126.7、122.3/126.5、126.2/128.1 tok/s（prefill 都在 2.12k）。**段数无关**（临时
+  env 已退回）。
+- verify 宽度（`--spec mtp --draft-tokens N`，16K 格）：2 → 121.9/126.3、3 → **129.1（+4%）**、4 → 106.0、
+  6 → 93.1、8 → 16.3。3 drafts = 4 列（`decode_chunk(4)=4`，与 3 列同模板）是免费上限；4 drafts 起
+  5 列掉进 chunk=8（+MTP 多两步前向）而变慢。
+
+**本轮没有改 kernel**：① 的落地项是下一轮要选的 fused kernel 工程（优先 MoE 的 prep+route 合成一
+kernel——4 个 CTA 的 prep 与 12 µs 的 route 每层各一次；以及 hc 读链的 norm+down+up 之间只能靠
+层内重写合并）。文件：`perf-run/qsa_node16.nsys-rep` / `node16_gpu.csv`（node 粒度，含 graph 节点）。
