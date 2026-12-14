@@ -234,6 +234,11 @@ std::string usage_text(const char* argv0) {
            "  --kvmem-recall N              device positions an archived page comes back to\n"
            "                                (default 0, off); whole 64-token pages, needs an\n"
            "                                archive\n"
+           "  --kvmem-page-shortlist K      rank the capability pool's pages by one mean key a\n"
+           "                                page and score only K of them: off (default), auto\n"
+           "                                (a quarter from 65K up), or a page count. Cheaper\n"
+           "                                prefill at 65K+ (+13% to +58%); a passage much\n"
+           "                                thinner than its page can drop out of the ranking\n"
            "  --kvmem-track-block A[-B]     rank diagnostic: the absolute indexer blocks (four\n"
            "                                tokens each) whose scores' ranks every scoring call\n"
            "                                reports (default off)\n"
@@ -577,6 +582,20 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         if (arg == "--kvmem-recall") {
             options.kvmem.recall_tokens =
                 kvmem::CliOptions::integer(std::string(arg), value(arg), 0);
+            continue;
+        }
+        if (arg == "--kvmem-page-shortlist") {
+            const std::string keep = value(arg);
+            if (keep == "auto") {
+                options.kvmem.page_shortlist_auto = true;
+            } else if (keep == "off" || keep == "0") {
+                options.kvmem.page_shortlist_auto  = false;
+                options.kvmem.page_shortlist_pages = 0;
+            } else {
+                options.kvmem.page_shortlist_auto  = false;
+                options.kvmem.page_shortlist_pages =
+                    kvmem::CliOptions::integer(std::string(arg), keep.c_str(), 1);
+            }
             continue;
         }
         if (arg == "--kvmem-track-block") {

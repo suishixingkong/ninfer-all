@@ -133,15 +133,30 @@ const std::int32_t kNameEvery = [] {
 // The pool's own page shortlist (docs §12.26): pass 2's selection scores a mean key a page of the
 // capability pool -- the window's ring pages, then the recall pool's -- and reads only the rows of
 // the pages it keeps, which is the archive's coarse filter (docs §12.13) extended past the pool's
-// own small page count. NINFER_PAGE_SHORTLIST=<pages> sets the keep count; 0 or unset leaves it
-// off, so the default is the selection this repository measured before the shortlist existed. The
-// row that matters: a quarter of the pool's pages is where a needle filling three of a page's
+// own small page count. The keep count comes from `--kvmem-page-shortlist N|auto` (options
+// page_shortlist_*, resolved against the pool once its geometry is known); NINFER_PAGE_SHORTLIST is
+// the diagnostic override the cell harness uses, and the options win when both are set.
+//
+// The row that matters: a quarter of the pool's pages is where a needle filling three of a page's
 // sixteen blocks survives, an eighth drops it, and what a shortlist saves shrinks with the ratio.
-const std::int32_t kPageShortlistKeep = [] {
+// `auto` therefore starts where the win pays for a mean-key threshold -- a quarter above 16K is
+// worth 2.5%, above 65K 13% (docs §12.27).
+constexpr std::int32_t kPageShortlistAutoPages = 1024;
+constexpr std::int32_t kPageShortlistAutoKeep  = 64;
+// The shortlist pays when the keys matrix it shrinks is worth the pass that shrinks it, and that
+// matrix is `domain rows x tokens`: a call that names a page of queries or more gets it, a decode
+// step (one token) or a speculative verification (a few) does not. Measured at 512K the pass costs
+// 2.0 ms of a decode step -- run twice, decode 45.0 -> 41.3 tok/s (docs §12.30) -- and shrinks a
+// matrix that at one token is half a megabyte, so a shortlisted decode step was 45.0 where ranking
+// the whole pool was 50.5: the pass only earns its keep in prefill chunks.
+constexpr std::int32_t kPageShortlistMinTokens = 64;
+// -1 is `auto`, a count is that many pages, 0 (or unset) leaves the selection whole.
+std::int32_t env_page_shortlist() {
     const char* value = std::getenv("NINFER_PAGE_SHORTLIST");
-    const int parsed  = value != nullptr ? std::atoi(value) : 0;
-    return parsed > 0 ? parsed : 0;
-}();
+    if (value == nullptr) { return 0; }
+    if (std::strcmp(value, "auto") == 0) { return -1; }
+    return std::atoi(value);
+}
 // The pages a pass's first selection keeps as candidates: an eighth of what the archive holds, and
 // at least kCoarseMinKeep of them.
 std::int32_t coarse_keep_pages(std::int32_t held) {
@@ -1380,6 +1395,10 @@ struct Executor::Impl {
     // without an archive or a pool.
     std::uint32_t pool_pages    = 0;
     std::uint32_t archive_slots = 0;
+    // The pool's page shortlist's keep count, resolved against the pool once its geometry is known
+    // (docs §12.26-§12.29): zero ranks the whole pool, which is also what a pool below `auto`'s
+    // floor and a count the selection could not fill resolve to.
+    std::int32_t page_shortlist_keep = 0;
     // Streamed sparse-attention layers (options.kv_resident): each sequence's layer keeps
     // stream_slots pages of 4 positions on the device, from which calls of at most stream_width
     // tokens read; wider calls read the rank's staging copy. Zero: every layer resident. The
@@ -1755,6 +1774,26 @@ struct Executor::Impl {
         if (kv_archive.enabled()) {
             archive_slots =
                 std::uint32_t(kv_archive.capacity_pages) * (kPagedKVPageSize / config.indexer_compress_ratio);
+        }
+        // The pool's page shortlist, now that the pool has a size: the option, or the harness's
+        // environment override when the option says nothing. `auto` keeps a quarter of the pool's
+        // pages from the floor where that pays for a mean-key threshold, and both a pool below that
+        // floor and a count the selection's 512 rows could not fill leave the pool whole.
+        {
+            const auto page_blocks     = std::int32_t(kPagedKVPageSize / config.indexer_compress_ratio);
+            const auto pool_page_count = std::int32_t((pooled_slots + archive_slots) / page_blocks);
+            std::int32_t asked         = options.kv_page_shortlist_auto
+                                             ? -1
+                                             : static_cast<std::int32_t>(
+                                                   options.kv_page_shortlist_pages);
+            if (asked == 0) { asked = env_page_shortlist(); }
+            if (asked < 0) {
+                asked = pool_page_count >= kPageShortlistAutoPages
+                            ? std::max(kPageShortlistAutoKeep, pool_page_count / 4)
+                            : 0;
+            }
+            page_shortlist_keep = asked * page_blocks > 512 && asked < pool_page_count ? asked : 0;
+            memory.kv_page_shortlist_pages = std::uint32_t(page_shortlist_keep);
         }
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
@@ -3405,9 +3444,9 @@ struct Executor::Impl {
         // The pool's own page shortlist: a byte a page of the capability pool (docs §12.26), which
         // is what pass 2 needs when the ring and the recall pool together hold more pages than a
         // shortlist should keep.
-        if (kPageShortlistKeep > 0) {
+        if (page_shortlist_keep > 0) {
             const std::uint64_t pool_pages = std::uint64_t(pooled_slots + archive_slots) / 16;
-            if (pool_pages > std::uint64_t(kPageShortlistKeep)) {
+            if (pool_pages > std::uint64_t(page_shortlist_keep)) {
                 state.pool_page_keep = DeviceBuffer(pool_pages);
                 state.pool_page_keys =
                     DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pool_pages * 4);
@@ -6753,14 +6792,14 @@ struct Executor::Impl {
             // coarse filter (above) carried past the pool's own pages, so it pays off only where
             // the pool holds more pages than a shortlist should keep.
             const std::uint8_t* pool_keep = nullptr;
-            if (kPageShortlistKeep > 0 && state.pool_page_keep.p != nullptr &&
-                domain / 16 > kPageShortlistKeep) {
+            if (page_shortlist_keep > 0 && n >= kPageShortlistMinTokens &&
+                state.pool_page_keep.p != nullptr && domain / 16 > page_shortlist_keep) {
                 // Once a process, so a cell's log carries the geometry the shortlist ran at (the
                 // probe's line filter drops a KVMEM line).
                 static std::atomic<bool> reported{false};
                 if (!reported.exchange(true)) {
                     std::fprintf(stderr, "KVMEM_PAGE_SHORTLIST keep=%d of %d pages (ring %d)\n",
-                                 int(kPageShortlistKeep), int(domain / 16),
+                                 int(page_shortlist_keep), int(domain / 16),
                                  int(std::int32_t(pooled_slots) / 16));
                 }
                 // The pool's page keys, kept across calls: written where a page's rows arrive
@@ -6769,7 +6808,7 @@ struct Executor::Impl {
                                  {di, static_cast<std::int32_t>(domain / 16)});
                 ops::qsa_indexer_pool_page_select(
                     index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
-                    static_cast<std::uint8_t*>(state.pool_page_keep.p), kPageShortlistKeep, s,
+                    static_cast<std::uint8_t*>(state.pool_page_keep.p), page_shortlist_keep, s,
                     kv_window, kv_archive, static_cast<const std::int32_t*>(block_table),
                     std::int32_t(pooled_slots), boundary, &pool_keys);
                 pool_keep = static_cast<const std::uint8_t*>(state.pool_page_keep.p);
@@ -6785,7 +6824,7 @@ struct Executor::Impl {
                 // than the whole pool's. A rank diagnostic reads that matrix at the pool's stride,
                 // so it keeps the whole domain.
                 pool_keep != nullptr && rank.rank_scores.p == nullptr
-                    ? kPageShortlistKeep * (kPagedKVPageSize / config.indexer_compress_ratio)
+                    ? page_shortlist_keep * (kPagedKVPageSize / config.indexer_compress_ratio)
                     : 0);
         }
         if (track) {

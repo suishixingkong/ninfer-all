@@ -123,6 +123,13 @@ struct ExecutorOptions {
     // attention reads it beside the window's own pages. Costs the QSA layers' KV on the device,
     // per sequence. Needs kv_archive_positions.
     std::uint32_t kv_recall_positions = 0;
+    // The capability pool's page shortlist (docs §12.26-§12.28): rank the pool's pages by one mean
+    // key a page and score only the kept pages' rows. `kv_page_shortlist_pages` is a count and
+    // `kv_page_shortlist_auto` a quarter of the pool's pages from the floor where the win pays
+    // (§12.27: +2.5% at 16K, +13% at 65K, +39% at 262K, +58% at 512K); 0 with auto off is the
+    // whole-pool selection this repository measured before the shortlist existed.
+    std::uint32_t kv_page_shortlist_pages = 0;
+    bool kv_page_shortlist_auto           = false;
     // The absolute indexer blocks a rank diagnostic tracks (four tokens each): every scoring call
     // reports where each landed among the selection's rows and how far from the top it was.
     // `kv_track_block_last < kv_track_block_first` is off (the default).
@@ -230,6 +237,9 @@ struct ExecutorMemory {
     // mean key a page, and the pages it keeps before the archive's rows are scored -- or zero when
     // the archive is small enough to score whole.
     std::uint32_t kv_coarse_keep_pages = 0;
+    // The capability pool's page shortlist (options.kv_page_shortlist_*): the pages a call keeps of
+    // the pool's own -- zero when it ranks them all, which is also the case below the floor.
+    std::uint32_t kv_page_shortlist_pages = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;

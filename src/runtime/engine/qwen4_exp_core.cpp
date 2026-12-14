@@ -490,6 +490,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // refuses it with its own reason rather than quietly archiving nothing.
     executor.kv_archive_positions = options.kvmem.archive_tokens;
     executor.kv_recall_positions  = options.kvmem.recall_tokens;
+    // The capability pool's page shortlist: a quarter of the pool's pages under `auto`, a count, or
+    // off. Resolved against the pool inside the executor, which is where its geometry is known.
+    executor.kv_page_shortlist_auto  = options.kvmem.page_shortlist_auto;
+    executor.kv_page_shortlist_pages = options.kvmem.page_shortlist_pages;
     // The archive's evictions and the recall's brings are host-scheduled by the call's position
     // range and its names, so they run outside a captured pass (the executor's prologue and
     // epilogue). The graphs themselves stay on: a decode step's body is pure device work.
@@ -720,6 +724,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                            "%u pages it holds (at least %u) scored a pass",
                            family.c_str(), memory.kv_archive_pages,
                            memory.kv_coarse_keep_pages);
+    }
+    // The capability pool's page shortlist: pass 2 ranks the pool's pages by one mean key a page
+    // and scores the rows of the ones it keeps (docs §12.26-§12.28).
+    if (const auto memory = instance->executor->memory(); memory.kv_page_shortlist_pages != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: KVMem capability pool ranked by one coarse key a page, the rows of "
+                           "the %u pages a call keeps scored rather than the pool's whole",
+                           family.c_str(), memory.kv_page_shortlist_pages);
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =

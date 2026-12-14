@@ -634,6 +634,16 @@ struct KvmemOptions {
     // nothing and a selection stays inside the window. Whole 64-token pages, and the QSA layers'
     // KV of those positions beside the ring's. Needs archive_tokens.
     std::uint32_t recall_tokens = 0;
+    // The capability pool's page shortlist (docs/maintainer/qwen4-kvmem.md §12.26-§12.28): rank the
+    // pool's own pages by one mean key a page and score only the kept pages' rows, so a selection's
+    // keys matrix is the shortlist's size rather than the pool's. `page_shortlist_pages` is a count
+    // (0 leaves the selection whole); `page_shortlist_auto` keeps a quarter of the pool's pages
+    // from the floor where that is worth a mean-key threshold -- measured +13% prefill at 65K,
+    // +39% at 262K, +58% at 512K, and +2.5% at 16K, which is why the floor is above a small
+    // context. The cost is that a needle filling three of a page's sixteen blocks leaves a mean
+    // that can rank last (§12.27): the shortlist is a threshold for evidence that fills its page.
+    bool page_shortlist_auto          = false;
+    std::uint32_t page_shortlist_pages = 0;
     // The absolute indexer blocks a rank diagnostic tracks (--kvmem-track-block A[-B]): every
     // scoring call reports where each landed among the selection's rows. A block is four tokens.
     // `track_last < track_first` is off (the default).
