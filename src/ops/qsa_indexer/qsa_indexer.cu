@@ -5,7 +5,9 @@
 // CTA per query runs a four-pass radix select of the 512th key and two ordered passes that keep
 // ties at the lower block index and write the blocks in increasing order
 // (ops/common/radix_select.cuh). Past 4,096 blocks, a few queries' selections run split: a CTA per
-// 4,096 blocks keeps its part's best 512, and the last CTA of the query selects among those.
+// 4,096 blocks keeps its part's best 512, and the last CTA of the query selects among those. A
+// windowed pool takes the tiles too: its gate is a per-query predicate on a row, not a reason to
+// score one query at a time, so the key matrix is read once a tile there as well (docs §12.32).
 #include "ninfer/ops/qsa_indexer.h"
 #include "ops/common/direct_weight.cuh"
 #include "ninfer/ops/rope.h"
@@ -25,6 +27,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -61,6 +64,15 @@ constexpr int kPartBlocks = 4096;
 // Each query's keys take four bytes a block, and queries are selected independently, so a call past
 // the caller's key budget runs span after span of a multiple of this many queries in it.
 constexpr int kSelectSpan = 256;
+
+// Whether a windowed selection may score in tiles (docs §12.32). A tile reads the key matrix once
+// for the queries it holds; a windowed call scored one query at a time before, reading it once a
+// query. NINFER_WINDOWED_TILES=0 pins the scalar route, which is what the two arms of a cell are
+// measured against.
+const bool kWindowedTiles = [] {
+    const char* value = std::getenv("NINFER_WINDOWED_TILES");
+    return value == nullptr || value[0] != '0';
+}();
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -179,16 +191,20 @@ __device__ __forceinline__ unsigned order_key(float value) {
 constexpr unsigned kUnreadable = 0x7fffffffu;
 
 // One query preparation per token, shared by every block tile. Keep the original FP32
-// normalization/reduction and angle boundaries; only its materialization location changes.
+// normalization/reduction and angle boundaries; only its materialization location changes. A query
+// that sees at most 512 blocks needs no selection and is left unprepared -- unless `every` asks for
+// it: a windowed call's selection scans the whole row, so a short prompt's early queries score the
+// rows they may read and their scores come from this preparation too (docs §12.32).
 template <bool Yarn>
 __global__ void __launch_bounds__(kThreads)
     qsa_query_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
-                     float eps, bool unit_offset, float* queries, const QsaRope rope) {
+                     float eps, bool unit_offset, float* queries, const QsaRope rope,
+                     bool every = false) {
     __shared__ float row[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int tid = threadIdx.x, head = tid / kHeadDim, lane = tid % kHeadDim;
     const int t = blockIdx.x, position = *first + t;
-    if ((position + 1) / kBlock <= kTopBlocks) { return; }
+    if (!every && (position + 1) / kBlock <= kTopBlocks) { return; }
     row[tid] = __bfloat162float(projection[static_cast<std::int64_t>(t) * kProjection + tid]);
     __syncthreads();
     norm_rope_row<Yarn>(row + head * kHeadDim, query_norm, eps, unit_offset, position, lane,
@@ -206,11 +222,23 @@ __global__ void __launch_bounds__(kThreads)
 // TF32 on their tensor cores, which need three products for FP32 accuracy: at 512 tokens and 32768
 // blocks the wide tile took 0.28-0.35 of the time of the earlier 3xTF32 MMA route on the RTX 3090,
 // 4090, 5090 and 5060 Ti, and 0.33-0.42 of its FMA form on the 2080 Ti and V100.
-template <int Tok>
+//
+// `Windowed` is the same tile over a ring: a prompt chunk's queries then read a set that is not a
+// prefix of the row numbers, so the gate travels with the tile instead of being the route's reason
+// to score one query at a time (docs §12.32). A row's readability grows with a query's own block,
+// so the tile loads the rows any of its queries may read (`own_max`, the newest of them) and marks
+// the rest unreadable per query at the write, where the keys are already being produced one query
+// at a time: the key matrix is read once a tile instead of once a query, which is the whole of what
+// a windowed prompt scored per token before.
+template <int Tok, bool Windowed = false>
 __global__ void __launch_bounds__(kTileThreads, 2)
     qsa_tile_score_kernel(const float* __restrict__ queries, const int* __restrict__ first,
                           const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                          int tokens, int capacity) {
+                          int tokens, int capacity, int ring_rows = 0,
+                          KvWindow window = {}, KvArchive archive = {},
+                          const int* __restrict__ block_table = nullptr,
+                          const std::uint8_t* __restrict__ page_keep = nullptr,
+                          const std::int32_t* __restrict__ row_map = nullptr) {
     constexpr int kTokensPerThread = Tok / 16;
     constexpr int kRows            = Tok * kHeads;
     constexpr int kParts           = kStageDims / 4;          // float4 loads per row and stage
@@ -225,9 +253,28 @@ __global__ void __launch_bounds__(kTileThreads, 2)
     __shared__ __align__(16) float key_tile[2][kStageDims][kTileBlocks + 4];
     const int tid = threadIdx.x;
     const int t0 = blockIdx.x * Tok, b0 = blockIdx.y * kTileBlocks;
-    const int start  = *first;
-    const int blocks = min((start + min(t0 + Tok, tokens)) / kBlock, capacity);
+    const int start = *first;
+    // The call's completed blocks: what the gate reads as the row ahead of a query (the scalar
+    // kernel takes it from its grid's token count the same way).
+    const int written = (start + tokens) / kBlock;
+    // The newest query's own block: the rows past it are behind no query of the tile.
+    const int own_max = (start + min(t0 + Tok, tokens)) / kBlock;
+    // A windowed call's selection scans the whole row (its gate hides what a query may not read),
+    // an unwindowed one only the prefix below each query's own block.
+    const int blocks = Windowed ? capacity : min(own_max, capacity);
     if (blocks <= kTopBlocks || b0 >= blocks) { return; }
+    // An archived page's slot the recall has not brought back, and a page the shortlist dropped,
+    // are hidden from every query of the call -- so a tile does not even read them.
+    const int boundary =
+        Windowed ? window.first_recent_page((start + tokens + kPageTokens - 1) / kPageTokens) : 0;
+    const auto row_gate = [&](int i, int own) {
+        const int b = row_map != nullptr ? __ldg(row_map + i) : i;
+        if (b < 0) { return false; }
+        if (page_keep != nullptr && page_keep[b / kPageBlocks] == 0) { return false; }
+        if (b < ring_rows) { return window.readable(b, own, written, kPageBlocks); }
+        const int page = archive.absolute_page((b - ring_rows) / kPageBlocks, boundary);
+        return page >= 0 && (block_table == nullptr || block_table[page] >= window.capacity_pages);
+    };
     const int part = tid % kParts, line = tid / kParts;
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float4* query_src[kQueryLoads];
@@ -236,7 +283,8 @@ __global__ void __launch_bounds__(kTileThreads, 2)
     for (int l = 0; l < kQueryLoads; ++l) {
         const int row   = line + kLines * l;
         const int token = t0 + row / kHeads;
-        query_ok[l]     = token < tokens && (start + token + 1) / kBlock > kTopBlocks;
+        query_ok[l]     = token < tokens &&
+                          (Windowed || (start + token + 1) / kBlock > kTopBlocks);
         query_src[l]    = reinterpret_cast<const float4*>(
                            queries + (static_cast<std::int64_t>(t0) * kHeads + row) * kHeadDim) +
                        part;
@@ -247,8 +295,12 @@ __global__ void __launch_bounds__(kTileThreads, 2)
     for (int l = 0; l < kKeyLoads; ++l) {
         const int row = line + kLines * l;
         key_ok[l]     = b0 + row < blocks;
+        if constexpr (Windowed) { key_ok[l] = key_ok[l] && row_gate(b0 + row, own_max); }
         key_src[l]    = reinterpret_cast<const float4*>(
-                         pooled + static_cast<std::int64_t>(b0 + row) * kHeadDim) +
+                         pooled + static_cast<std::int64_t>(row_map != nullptr
+                                                                ? max(__ldg(row_map + b0 + row), 0)
+                                                                : b0 + row) *
+                                      kHeadDim) +
                      part;
     }
     float4 query_v[kQueryLoads], key_v[kKeyLoads];
@@ -333,16 +385,22 @@ __global__ void __launch_bounds__(kTileThreads, 2)
     for (int k = 0; k < kTokensPerThread; ++k) {
         const int t       = t0 + ty + 16 * k;
         const int visible = min((start + t + 1) / kBlock, capacity);
-        if (t < tokens && visible > kTopBlocks) {
+        if (t < tokens && (Windowed || visible > kTopBlocks)) {
             unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
+            // A windowed tile's rows are the whole row, and this query's gate decides each one.
+            const int own = (start + t + 1) / kBlock;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int b = b0 + 4 * tx + j;
-                if (b < visible) {
+                if (b < (Windowed ? blocks : visible)) {
                     float score = 0.0f;
 #pragma unroll
                     for (int h = 0; h < kHeads; ++h) score += fmaxf(total[4 * k + h][j], 0.0f);
-                    keys[b] = order_key(score);
+                    if constexpr (Windowed) {
+                        keys[b] = row_gate(b, own) ? order_key(score) : kUnreadable;
+                    } else {
+                        keys[b] = order_key(score);
+                    }
                 }
             }
         }
@@ -1276,10 +1334,19 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
         done       = workspace.alloc(DType::I32, {tokens});
     }
     if (rows > kTopBlocks) {
-        // A windowed pool scores the scalar route, whose per-query kernel is the only one that
-        // carries the row gate (kv_window.h readable()): the tiles score a row for sixteen queries
-        // at once, and a row a chunk wrote ahead of one of them is behind another.
-        const ScoreRoute route = window.enabled() ? ScoreRoute::Scalar : score_route(tokens, rows);
+        // A windowed pool scores a row that is not a prefix of the row numbers: the rows a query may
+        // not read are hidden by the gate. Few queries (a decode step, a verification) score them
+        // one query at a time -- the scalar route, whose kernel is the only one that carries the
+        // gate without a tile to share the key matrix over. A prompt chunk has the queries to fill a
+        // tile, and then the matrix is read once a tile rather than once a query, with the same gate
+        // applied where each query's keys are written (docs §12.32). The tensor tile stays
+        // unwindowed: it splits its operands for TF32 and a tile of gates is the FMA tile's work.
+        ScoreRoute route = score_route(tokens, rows);
+        if (window.enabled()) {
+            route = !kWindowedTiles                       ? ScoreRoute::Scalar
+                    : route == ScoreRoute::Tensor         ? ScoreRoute::Narrow
+                                                          : route;
+        }
         if (route == ScoreRoute::Scalar) {
             const dim3 grid(static_cast<unsigned>((rows + kScoreBlocks - 1) / kScoreBlocks),
                             static_cast<unsigned>(tokens));
@@ -1299,20 +1366,34 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
             query_kernel<<<tokens, kThreads, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
-                static_cast<float*>(queries.data), rope);
+                static_cast<float*>(queries.data), rope, /*every=*/window.enabled());
             CUDA_CHECK(cudaGetLastError());
             const int tile_tokens = route == ScoreRoute::Narrow ? kNarrowTokens : kWideTokens;
             const int tile_blocks = route == ScoreRoute::Tensor ? kTensorBlocks : kTileBlocks;
+            const bool windowed   = window.enabled();
             const dim3 grid(static_cast<unsigned>((tokens + tile_tokens - 1) / tile_tokens),
                             static_cast<unsigned>((rows + tile_blocks - 1) / tile_blocks));
-            auto* const score_kernel = route == ScoreRoute::Tensor ? qsa_tensor_score_kernel
-                                       : route == ScoreRoute::Wide
-                                           ? qsa_tile_score_kernel<kWideTokens>
-                                           : qsa_tile_score_kernel<kNarrowTokens>;
-            score_kernel<<<grid, kTileThreads, 0, stream>>>(
-                static_cast<const float*>(queries.data), first,
-                static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), tokens,
-                rows);
+            if (route == ScoreRoute::Tensor) {
+                qsa_tensor_score_kernel<<<grid, kTileThreads, 0, stream>>>(
+                    static_cast<const float*>(queries.data), first,
+                    static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data),
+                    tokens, rows);
+            } else {
+                const auto launch = [&](auto* kernel) {
+                    kernel<<<grid, kTileThreads, 0, stream>>>(
+                        static_cast<const float*>(queries.data), first,
+                        static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data),
+                        tokens, rows, ring_rows, window, archive, block_table, page_keep,
+                        compact ? static_cast<const std::int32_t*>(row_map.data) : nullptr);
+                };
+                if (route == ScoreRoute::Wide) {
+                    if (windowed) { launch(qsa_tile_score_kernel<kWideTokens, true>); }
+                    else { launch(qsa_tile_score_kernel<kWideTokens, false>); }
+                } else {
+                    if (windowed) { launch(qsa_tile_score_kernel<kNarrowTokens, true>); }
+                    else { launch(qsa_tile_score_kernel<kNarrowTokens, false>); }
+                }
+            }
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1441,7 +1522,7 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
     query_kernel<<<tokens, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projection.data), first,
         direct_weight(*weights.query_norm), eps, weights.unit_offset,
-        static_cast<float*>(queries.data), rope);
+        static_cast<float*>(queries.data), rope, /*every=*/false);
     CUDA_CHECK(cudaGetLastError());
     // A page no query scored keeps a zero key, which the keep kernel reads as no candidate.
     Tensor page_score = workspace.alloc(DType::I32, {pages});
@@ -1499,7 +1580,7 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
     query_kernel<<<tokens, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projection.data), first,
         direct_weight(*weights.query_norm), eps, weights.unit_offset,
-        static_cast<float*>(queries.data), rope);
+        static_cast<float*>(queries.data), rope, /*every=*/false);
     CUDA_CHECK(cudaGetLastError());
     // The pages' mean keys: one key a page, from the pool's own rows -- the ring's as well as the
     // ones a recall brought back, which is what the archive's page_keys cannot cover. A caller that

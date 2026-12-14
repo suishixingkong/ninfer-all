@@ -1705,3 +1705,106 @@ CLI 上复测（记录针，全 HIT）：
 一页 3/16 时，262K 每一档保留量都 MISS）。所以 `off` 不是一个调试开关，而是**亚页级证据负载的正确答案**；
 CLI 帮助里就按这个写的。测量工具因此不跟默认走：`kvmem_needle_probe.py --shortlist` 默认 `off` 并**总是
 显式传**，这样 §8.1 / §12.18 那些早于短名单的表仍能重建，而想测短名单的格必须自己说。
+
+### 12.32 窗口化的选择改成按块打分：键矩阵一次读一个 tile，而不是一次读一个 query（2026-12-14）
+
+结论先写：**窗口化预填的 −20% 不在门控、也不在"多扫的那些行"，而在"每个 query 把整份键矩阵重读一遍"**。
+把窗口化路径从 scalar 路由换成 tile 路由（门控跟着 tile 走），同一批行、同一套选择，预填 16K +4%、
+65K +25%、262K **+67%**；解码不动（1 个 query 仍走 scalar），kvmem 关时一行代码都没变。
+
+**为什么以前是 scalar**。§12.23 抄过那条注释：窗口化的选择必须一个 query 一个 CTA，因为门控是
+per-(query,row) 的——"the tiles score a row for sixteen queries at once, and a row a chunk wrote ahead
+of one of them is behind another"。但门控**只决定 key 的值，不决定点积**：tile 在写 key 的那一步本来
+就是逐 (token, row) 的（`for k / for j`），把门控放到那里，点积仍可以 16 个 query 共用一次键读。
+§12.25 测的是"把门控算便宜"和"少扫行"，都没测到这一层：**同样的行，读的次数少 16 倍**。
+
+**两个单调性把它变成一个 per-tile 判断**：
+
+1. `KvWindow::readable(b, own, written, 16)` 对 `own` 单调——own 越大，可读集越大（弧往后退、ahead 变小）。
+   所以一个 tile 读哪些行，用最新的那个 query 的 `own_max` 判一次就够（并集）；写 key 时再逐 query 判
+   一次精确的（差集只有 `own_max - own_min ≤ Tok/4` 行，16 token 的 tile 是 4 行）。
+2. 归档槽没被召回、页被短名单丢掉，这两种"整份调用都不可读"的行与 query 无关，在 **load** 处就跳过
+   （`key_ok`），所以 tile 连它们的内存都不读。512K 上是 133,376 行里只读 33,344 + 环。
+
+**实现**（`qsa_indexer.cu`）：`qsa_tile_score_kernel<Tok, Windowed>`（默认 `false`，非窗口的实例化为
+旧代码）；`select_rows` 的路由从"窗口化一律 Scalar"改成"窗口化看 query 数"——`score_route` 给 Scalar
+（<64 query，解码一步与投机校验）就仍走 `qsa_score_kernel`，否则 Narrow/Wide 的 tile 带门控，A100 的
+tensor tile 退回 Narrow（它拆 TF32 操作数，门控不是它的事）。query 准备多一个 `every`：窗口化的选择扫
+整行，`own ≤ 512` 的早 query 也要**真**分数（它会把"全部可读行"交回去），所以 `qsa_query_kernel` 不能
+再按 512 块早退。
+
+**两个坑，都是量出来的**：
+
+1. **`written` 是 `(first + tokens) / 4`，不是 `tokens`。** 第一版按后者写：16K 竟然 HIT（早期 chunk 的
+   `ahead` 算成 ≤ 0，全部环行变可读，恰好那批块还没写、注意力按位置也读不到），65K 直接把不可读的行交进
+   选择，`qsa_indexer_blocks` 把它们映成窗口外的块，稀疏注意力非法地址（`sparse_attention.cu:1021`）。
+2. **`visible > kTopBlocks` 那条早退在窗口化下不成立。** 非窗口的 tile 只写"本 query 之前的前缀"，窗口化
+   的选择要扫整行——早 query 的 key 必须写，否则选择读到上一轮留在 workspace 里的陈旧 key。改成
+   `Windowed || visible > kTopBlocks`。
+
+**单测**（`tests/ops/test_qsa_indexer.cpp` 新增 `window_case`）：环形池；FP64 逐行 oracle；可读集用
+`KvWindow::readable`（`kv_window` 的穷举测试已经单独验收过它）；行→块用 `absolute_block`。覆盖 5 query
+（scalar 路由）与 128 query（tile 路由）、identity 与已绕环、带 sink 前缀，近并列按 1e-5 相对带放行。
+**负向对照**：把 `written` 改回 `tokens`，测试在 `p=12041` 报 `row 883 (score 30.3212, 512th 30.2629)`
+⇒ 这个测试抓得住那个 bug，不是摆设。
+
+**实测**（V100-16GB / `Qwen4-35B-A3B-UD-IQ1_S` / `--temperature 0` / `--kvmem-page-shortlist off`，
+`NINFER_WINDOWED_TILES=0|1` 两臂，同一条 prompt）：
+
+| 格（上下文 / 深度 / 窗 / 归档） | scalar（HEAD） | 窗口化 tile | Δ | 解码（两臂） |
+|---|---|---|---|---|
+| 16K / 0.30 / 4,096 / 8,192 | 2.02k、2.04k | **2.12k、2.12k** | +4% | 110–113 / 103–108 |
+| 65K / 0.20 / 32,768 / 65,536 | 1.59k、1.59k | **1.98k、1.98k** | **+25%** | 107、118 / 110、107 |
+| 262K / 0.08 / 8,192 / 262,144 | 1.00k | **1.67k** | **+67%** | 47.9 / 43.8 |
+| 512K / 0.05 / 8,192 / 524,288 | 636.9 | **1.34k** | **+110%** | 33.5 / 43.8 |
+
+**解码那一列不是这一刀的事**：一步只有 1 个 query，路由仍是 scalar（两次都是同一段代码），差的是**池里
+装了什么页**——两臂的预填做了略微不同的选择（tile 的 FP32 partial 与 scalar 的求和顺序不同），召回池的
+驻留页因此不同，解码一步的召回工作量也不同。16K 那四臂解码 110 / 113 / 103 / 108 的离散度就是这个量级；
+要按解码比这两臂，得先把池的内容钉住，本节不声称解码有任何变化。
+
+**收益随"键矩阵是否装得进 L2"走**，这正是它以前看不出来的原因：16K 的键矩阵是 3,328 行 × 512 B =
+1.7 MB，常驻 6 MB 的 L2，重读本来就便宜（+4%）；65K 是 12.7 MB，一半靠 DRAM（+25%）；262K 是 34.7 MB、
+512K 是 68 MB，每 token 都是实打实的 DRAM 读（262K +67%）。每个 query 的键矩阵读量从
+`rows × 512 B` 降到 `rows × 512 B / Tok`（Tok = 16 或 32）。
+
+**短名单与窗口化 tile 是乘法的，不是择一的**（262K，`--kvmem-page-shortlist auto` → 1,060 页）：
+
+| 262K / 0.08 / 窗 8,192 / 归档 262,144 | 预填 |
+|---|---|
+| 无短名单 + scalar | 1.00k |
+| 短名单（1,060 页）+ scalar | 1.39k（§12.31） |
+| 无短名单 + tile | 1.67k |
+| **短名单 + tile** | **1.82k**（+82% 对 1.00k） |
+
+两者省的不是同一笔钱：短名单把**行数**从 133,376 砍到 33,344（选择扫的 keys 矩阵），tile 把**每行的读次数**
+从每 query 一次砍到每 tile 一次。所以 262K 的 1.82k = 1.00k × 1.39/1.00 × 1.67/1.00 量级，几乎可以乘。
+
+512K 同一套（`keep=2084 of 8336 pages`，即产品默认）：
+
+| 512K / 0.05 / 窗 8,192 / 归档 524,288 | 预填 | 整跑 |
+|---|---|---|
+| 都不开（§12.24 基线） | 636.9 | 841 s |
+| 只短名单（§12.31 默认） | 1.02k | 542 s |
+| 只 tile | 1.34k | — |
+| **短名单 + tile（新默认）** | **1.58k** | — |
+
+即同一个格，一节之内从 636.9 到 1.58k（**+148%**）：`tokens × rows` 的键矩阵读被换成 `tokens/Tok × rows`，
+再叠上页短名单把 `rows` 砍到四分之一。
+
+**kvmem 关（无窗）不变**：`Windowed=false` 的实例化是原代码，路由还是 `score_route`，所以无窗的预填与
+§8.1 的表逐位可比（这一条靠 `if constexpr` 保证，不是靠测出来的）。实测两臂：16K 无窗 2.85k / 2.84k，
+65K 无窗 2.19k / 2.19k —— 同一个二进制、同一个 0.3% 内的噪声。解码也不变：1 个 query 走 scalar，短名单的
+形态门槛（§12.30）同理。
+
+**顺带修掉一个真实的产品 bug**（这一轮的控制臂才跑到）：kvmem 关、上下文 ≥ 65K 时，`auto` 短名单把
+`pool_page_count`（= 上下文的页数）当池页数，解析出 288 页，然后在第一个被捕获的 prompt chunk 上
+`qsa_indexer_pool_page_select` 抛 `a pool page shortlist needs a window` —— 启动即失败。页短名单本来是
+**窗口**的机制（它排的是环的页，键在环的淘汰处写），所以没有窗口时解析成 0。§12.31 的"默认路径复核"表
+是在窗口里测的，这一格一直没被跑过。
+
+**召回没被这一刀碰到**：65K / 262K / 512K 三格在 tile 路由下都是 HIT（探针 `--shortlist off`，与本节
+表格同一条 prompt、同一个码）；512K 那一格整跑 841 → **415 s**（预填 636.9 → 1.34k），答案的码仍逐字出现。
+
+**`NINFER_WINDOWED_TILES=0`** 是这一节的 A/B 杠杆，保留为 harness 覆盖（与 `NINFER_PAGE_SHORTLIST`
+同一性质）：一个格要能把产品默认动的这根旋钮钉住。

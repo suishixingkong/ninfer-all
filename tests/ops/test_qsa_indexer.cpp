@@ -255,6 +255,127 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
     return failures;
 }
 
+// A windowed selection (docs §12.32): the pool is a ring of `capacity_pages` 64-token pages, one
+// row a block, and a query may read the rows `KvWindow::readable` admits -- which after the ring
+// wraps is not a prefix of the row numbers. The oracle scores every readable row in FP64 and keeps
+// the best 512, then names each as the block its row holds now; the selection returns blocks.
+int window_case(int tokens, int capacity_pages, int sink_pages, int first, const Yarn& yarn = {}) {
+    const int rows = capacity_pages * 16;
+    Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
+                 std::vector<float>(kDim), std::vector<float>(kDim)};
+    fill_uniform(seq.projection, 9300 + tokens + capacity_pages, -2.0f, 2.0f);
+    fill_uniform(seq.query_norm, 9310, -0.5f, 0.5f);
+    round_to_bf16(seq.projection);
+    round_to_bf16(seq.query_norm);
+    std::vector<float> keys(std::size_t(rows) * kDim);
+    fill_uniform(keys, 9311, -2.0f, 2.0f);
+    std::vector<std::vector<double>> pooled(rows, std::vector<double>(kDim));
+    for (int b = 0; b < rows; ++b) {
+        std::copy_n(keys.data() + std::size_t(b) * kDim, kDim, pooled[b].begin());
+    }
+    GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * 2),
+        d_pooled(keys.size() * 4), d_first(4), d_selected(std::size_t(tokens) * kTop * 4),
+        d_counts(tokens * 4);
+    const auto bits = encode_bf16(seq.projection), norms = encode_bf16(seq.query_norm);
+    d_projection.copy_from_host(bits.data(), d_projection.bytes());
+    d_qn.copy_from_host(norms.data(), d_qn.bytes());
+    d_pooled.copy_from_host(keys.data(), d_pooled.bytes());
+    d_first.copy_from_host(&first, 4);
+    Tensor projection(d_projection.data(), DType::BF16, {kProjection, tokens});
+    Tensor norm(d_qn.data(), DType::BF16, {kDim});
+    Tensor positions(d_first.data(), DType::I32, {1});
+    Tensor pool(d_pooled.data(), DType::FP32, {kDim, rows});
+    Tensor selected(d_selected.data(), DType::I32, {kTop, tokens});
+    Tensor counts(d_counts.data(), DType::I32, {tokens});
+    const ops::QsaIndexerWeights weights{&norm, nullptr};
+    WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(tokens, rows));
+    const KvWindow window{sink_pages, capacity_pages};
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    ops::qsa_indexer_select(projection, positions, weights, kEps, yarn.op(), pool, workspace,
+                            selected, counts, stream, 0, window, {}, nullptr);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got    = from_device<int>(d_selected.data(), std::size_t(tokens) * kTop);
+    const auto sizes  = from_device<int>(d_counts.data(), tokens);
+    const int written = (first + tokens) / 4;
+    int failures      = 0;
+    for (int t = 0; t < tokens; ++t) {
+        const std::string label = "qsa window T=" + std::to_string(tokens) + " pages=" +
+                                  std::to_string(capacity_pages) + " sink=" +
+                                  std::to_string(sink_pages) + " p=" + std::to_string(first + t);
+        const int p = first + t, own = (p + 1) / 4;
+        std::vector<int> usable;
+        for (int b = 0; b < rows; ++b) {
+            if (window.readable(b, own, written, 16)) { usable.push_back(b); }
+        }
+        std::vector<double> score(rows, 0.0);
+        std::vector<std::vector<double>> q(kHeads);
+        for (int h = 0; h < kHeads; ++h) {
+            std::vector<double> raw(kDim);
+            for (int d = 0; d < kDim; ++d) {
+                raw[d] = seq.projection[static_cast<std::size_t>(t) * kProjection + h * kDim + d];
+            }
+            q[h] = norm_rope(raw, seq.query_norm, p, yarn, seq.unit_offset);
+        }
+        for (int b : usable) {
+            double s = 0;
+            for (int h = 0; h < kHeads; ++h) {
+                double dot = 0;
+                for (int d = 0; d < kDim; ++d) dot += q[h][d] * pooled[b][d];
+                s += std::max(dot, 0.0);
+            }
+            score[b] = s;
+        }
+        std::vector<int> order(usable);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return score[a] > score[b]; });
+        if (static_cast<int>(order.size()) > kTop) { order.resize(kTop); }
+        const int used = p / 64 + 1;
+        std::vector<int> expected;
+        for (int b : order) { expected.push_back(window.absolute_block(b, used, 16)); }
+        std::sort(expected.begin(), expected.end());
+        if (sizes[t] != static_cast<int>(expected.size())) {
+            std::cerr << label << ": selected " << sizes[t] << " blocks, expected "
+                      << expected.size() << '\n';
+            ++failures;
+            continue;
+        }
+        std::vector<int> actual(got.begin() + std::size_t(t) * kTop,
+                               got.begin() + std::size_t(t) * kTop + sizes[t]);
+        if (!std::is_sorted(actual.begin(), actual.end())) {
+            std::cerr << label << ": selection not in increasing block order\n";
+            ++failures;
+            continue;
+        }
+        if (actual == expected) { continue; }
+        // Only rows tied with the 512th score within 1e-5 relative may differ.
+        double edge = 0.0;
+        if (static_cast<int>(usable.size()) > kTop) {
+            std::vector<double> sorted;
+            for (int b : usable) { sorted.push_back(score[b]); }
+            std::sort(sorted.begin(), sorted.end(), std::greater<>());
+            edge = sorted[kTop - 1];
+        }
+        const std::set<int> a(actual.begin(), actual.end()), e(expected.begin(), expected.end());
+        for (int b : usable) {
+            const int block = window.absolute_block(b, used, 16);
+            if (a.count(block) == e.count(block)) { continue; }
+            if (std::abs(score[b] - edge) > 1e-5 * std::abs(edge)) {
+                std::cerr << label << ": row " << b << " (score " << score[b] << ", 512th " << edge
+                          << ") selected=" << a.count(block) << " expected=" << e.count(block)
+                          << '\n';
+                ++failures;
+                break;
+            }
+        }
+    }
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    for (auto* buffer : {&d_projection, &d_qn, &d_pooled, &d_first, &d_selected, &d_counts}) {
+        failures += buffer->verify_guards("qsa window selection");
+    }
+    return failures;
+}
+
 int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
                    int workspace_tokens = 0, std::size_t key_bytes = 0) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
@@ -388,6 +509,14 @@ int main() {
     // A split call of 63 queries in the workspace of 64 (which select unsplit).
     failures += selection_case(63, 8300, 32700, false, {}, 64);
     failures += selection_case(128, 8192, 32700);
+    // A windowed pool: the ring's rows are not a prefix once it wraps, so the gate travels with the
+    // keys -- five queries on the scalar route, 128 on the tiles, identity-mapped and wrapped, with
+    // and without a kept sink prefix (docs §12.32).
+    failures += window_case(5, 80, 0, 6000);
+    failures += window_case(128, 80, 0, 6000);
+    failures += window_case(128, 96, 32, 3000);
+    failures += window_case(128, 96, 32, 7000);
+    failures += window_case(64, 120, 8, 12000);
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
     failures += selection_case(512, 32768, 1800);
