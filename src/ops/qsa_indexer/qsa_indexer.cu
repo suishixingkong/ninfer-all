@@ -1439,6 +1439,18 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The mask's tally, for a caller that has to know how many pages a shortlist really kept (a
+// diagnostic: a page-level shortlist that silently keeps fewer pages than it asks for gates the
+// rows the recall brought back, which shows up as speed, not as an error). It reports the first
+// call of the process only, so on a prompt's first chunk it counts the ring's pages and nothing of
+// a pool no recall has filled yet -- read it as the geometry (pages, ring pages), not as a verdict.
+__global__ void qsa_count_kernel(const std::uint8_t* __restrict__ mask, int n,
+                                 unsigned* __restrict__ total) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        if (mask[i] != 0) { atomicAdd(total, 1u); }
+    }
+}
+
 void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_position,
                                   const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                                   const Tensor& pooled, WorkspaceArena& workspace,
@@ -1489,6 +1501,22 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
                                                      pages, keep, page_keep,
                                                      /*exact=*/true);
     CUDA_CHECK(cudaGetLastError());
+    if (std::getenv("NINFER_PAGE_SHORTLIST_TALLY") != nullptr) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+            unsigned* tally = nullptr;
+            CUDA_CHECK(cudaMalloc(&tally, sizeof(unsigned)));
+            CUDA_CHECK(cudaMemsetAsync(tally, 0, sizeof(unsigned), stream));
+            qsa_count_kernel<<<1, kThreads, 0, stream>>>(page_keep, pages, tally);
+            unsigned count = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&count, tally, sizeof(unsigned), cudaMemcpyDeviceToHost,
+                                       stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(tally));
+            std::fprintf(stderr, "KVMEM_PAGE_TALLY kept=%u of %d pages (%d ring, %d rows)\n", count,
+                         int(pages), int(ring_pages), int(keep) * kPageBlocks);
+        }
+    }
 }
 
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
