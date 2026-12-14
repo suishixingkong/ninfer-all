@@ -490,9 +490,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // refuses it with its own reason rather than quietly archiving nothing.
     executor.kv_archive_positions = options.kvmem.archive_tokens;
     executor.kv_recall_positions  = options.kvmem.recall_tokens;
-    // The capability pool's page shortlist: a quarter of the pool's pages under `auto`, a count, or
-    // off. Resolved against the pool inside the executor, which is where its geometry is known.
-    executor.kv_page_shortlist_auto  = options.kvmem.page_shortlist_auto;
+    // The capability pool's page shortlist: a quarter of the pool's pages under `auto` (the
+    // default), a count, or off. Resolved against the pool inside the executor, which is where its
+    // geometry is known.
+    executor.kv_page_shortlist       = options.kvmem.page_shortlist;
     executor.kv_page_shortlist_pages = options.kvmem.page_shortlist_pages;
     // The archive's evictions and the recall's brings are host-scheduled by the call's position
     // range and its names, so they run outside a captured pass (the executor's prologue and

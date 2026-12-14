@@ -193,11 +193,10 @@ def run_cell(args, cell):
                 command += ["--kvmem-archive", str(args.archive)]
             if args.recall:
                 command += ["--kvmem-recall", str(args.recall)]
-        # The capability pool's page shortlist (docs §12.26-§12.28), through the CLI option it now is:
-        # `auto` keeps a quarter of the pool's pages from 65K up, a number that many. Unset leaves
-        # the option alone, which is off unless NINFER_PAGE_SHORTLIST says otherwise.
-        if getattr(args, "shortlist", None):
-            command += ["--kvmem-page-shortlist", str(args.shortlist)]
+        # The capability pool's page shortlist (docs §12.26-§12.31), through the CLI option it now
+        # is. Always passed, and `off` by default: the CLI's own default is `auto`, while these
+        # cells' tables (T4, §12.18) predate the shortlist, so a cell has to say which it measured.
+        command += ["--kvmem-page-shortlist", str(getattr(args, "shortlist", "off") or "off")]
         if args.verify:
             command += ["--kvmem-verify-transfers"]
         # The rank diagnostic: the engine locates the code's tokens in the prompt and reports
@@ -303,8 +302,9 @@ def main():
                         help="--kvmem-archive positions (0: off); needs a window")
     parser.add_argument("--recall", type=int, default=0,
                         help="--kvmem-recall positions (0: off); needs an archive")
-    parser.add_argument("--shortlist", help="--kvmem-page-shortlist K: 'auto' or a page count "
-                                            "(unset leaves the option off)")
+    parser.add_argument("--shortlist", default="off",
+                        help="--kvmem-page-shortlist MODE: 'off' (the cells' baseline, default), "
+                             "'auto' or a page count")
     parser.add_argument("--verify", action="store_true",
                         help="pass --kvmem-verify-transfers and report key-ring read-backs")
     parser.add_argument("--rank", action="store_true",

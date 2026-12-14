@@ -133,9 +133,10 @@ const std::int32_t kNameEvery = [] {
 // The pool's own page shortlist (docs §12.26): pass 2's selection scores a mean key a page of the
 // capability pool -- the window's ring pages, then the recall pool's -- and reads only the rows of
 // the pages it keeps, which is the archive's coarse filter (docs §12.13) extended past the pool's
-// own small page count. The keep count comes from `--kvmem-page-shortlist N|auto` (options
+// own small page count. The keep count comes from `--kvmem-page-shortlist auto|off|N` (options
 // page_shortlist_*, resolved against the pool once its geometry is known); NINFER_PAGE_SHORTLIST is
-// the diagnostic override the cell harness uses, and the options win when both are set.
+// the harness's override -- unset follows the option, `0` forces off, `auto`, a count -- and it wins
+// over the option, because a cell has to be able to pin the knob the product default now moves.
 //
 // The row that matters: a quarter of the pool's pages is where a needle filling three of a page's
 // sixteen blocks survives, an eighth drops it, and what a shortlist saves shrinks with the ratio.
@@ -150,10 +151,10 @@ constexpr std::int32_t kPageShortlistAutoKeep  = 64;
 // matrix that at one token is half a megabyte, so a shortlisted decode step was 45.0 where ranking
 // the whole pool was 50.5: the pass only earns its keep in prefill chunks.
 constexpr std::int32_t kPageShortlistMinTokens = 64;
-// -1 is `auto`, a count is that many pages, 0 (or unset) leaves the selection whole.
-std::int32_t env_page_shortlist() {
+// -1 is `auto`, a count is that many pages, 0 forces off; no value leaves the option's own choice.
+std::optional<std::int32_t> env_page_shortlist() {
     const char* value = std::getenv("NINFER_PAGE_SHORTLIST");
-    if (value == nullptr) { return 0; }
+    if (value == nullptr) { return std::nullopt; }
     if (std::strcmp(value, "auto") == 0) { return -1; }
     return std::atoi(value);
 }
@@ -1775,18 +1776,22 @@ struct Executor::Impl {
             archive_slots =
                 std::uint32_t(kv_archive.capacity_pages) * (kPagedKVPageSize / config.indexer_compress_ratio);
         }
-        // The pool's page shortlist, now that the pool has a size: the option, or the harness's
-        // environment override when the option says nothing. `auto` keeps a quarter of the pool's
-        // pages from the floor where that pays for a mean-key threshold, and both a pool below that
-        // floor and a count the selection's 512 rows could not fill leave the pool whole.
+        // The pool's page shortlist, now that the pool has a size: the option (`auto` by default),
+        // or the harness's override. `auto` keeps a quarter of the pool's pages from the floor
+        // where that pays for a mean-key threshold, and both a pool below that floor and a count the
+        // selection's 512 rows could not fill leave the pool whole.
         {
             const auto page_blocks     = std::int32_t(kPagedKVPageSize / config.indexer_compress_ratio);
             const auto pool_page_count = std::int32_t((pooled_slots + archive_slots) / page_blocks);
-            std::int32_t asked         = options.kv_page_shortlist_auto
-                                             ? -1
-                                             : static_cast<std::int32_t>(
-                                                   options.kv_page_shortlist_pages);
-            if (asked == 0) { asked = env_page_shortlist(); }
+            std::int32_t asked         = 0;
+            switch (options.kv_page_shortlist) {
+            case KvPageShortlist::Fixed:
+                asked = static_cast<std::int32_t>(options.kv_page_shortlist_pages);
+                break;
+            case KvPageShortlist::Off: asked = 0; break;
+            case KvPageShortlist::Auto: asked = -1; break;
+            }
+            if (const auto override = env_page_shortlist()) { asked = *override; }
             if (asked < 0) {
                 asked = pool_page_count >= kPageShortlistAutoPages
                             ? std::max(kPageShortlistAutoKeep, pool_page_count / 4)

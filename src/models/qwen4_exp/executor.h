@@ -123,13 +123,13 @@ struct ExecutorOptions {
     // attention reads it beside the window's own pages. Costs the QSA layers' KV on the device,
     // per sequence. Needs kv_archive_positions.
     std::uint32_t kv_recall_positions = 0;
-    // The capability pool's page shortlist (docs §12.26-§12.28): rank the pool's pages by one mean
-    // key a page and score only the kept pages' rows. `kv_page_shortlist_pages` is a count and
-    // `kv_page_shortlist_auto` a quarter of the pool's pages from the floor where the win pays
-    // (§12.27: +2.5% at 16K, +13% at 65K, +39% at 262K, +58% at 512K); 0 with auto off is the
-    // whole-pool selection this repository measured before the shortlist existed.
+    // The capability pool's page shortlist (docs §12.26-§12.31): rank the pool's pages by one mean
+    // key a page and score only the kept pages' rows. `Auto` -- the default -- keeps a quarter of
+    // the pool's pages from the floor where the win pays (§12.27: +2.5% at 16K, +13% at 65K, +39% at
+    // 262K, +58% at 512K), `Off` ranks them all (the page-level recall of thin evidence), `Fixed`
+    // takes `kv_page_shortlist_pages`.
+    KvPageShortlist kv_page_shortlist       = KvPageShortlist::Auto;
     std::uint32_t kv_page_shortlist_pages = 0;
-    bool kv_page_shortlist_auto           = false;
     // The absolute indexer blocks a rank diagnostic tracks (four tokens each): every scoring call
     // reports where each landed among the selection's rows and how far from the top it was.
     // `kv_track_block_last < kv_track_block_first` is off (the default).
