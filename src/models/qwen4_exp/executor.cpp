@@ -6742,7 +6742,14 @@ struct Executor::Impl {
                 select_key_bytes, kv_window, kv_archive,
                 static_cast<const std::int32_t*>(block_table), std::int32_t(pooled_slots),
                 track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
-                /*best_first=*/pool_pages != 0, pool_keep);
+                /*best_first=*/pool_pages != 0, pool_keep,
+                // The compact domain the shortlist makes possible (docs §12.27): the kept pages'
+                // rows only, so the keys matrix the selection scans is the shortlist's size rather
+                // than the whole pool's. A rank diagnostic reads that matrix at the pool's stride,
+                // so it keeps the whole domain.
+                pool_keep != nullptr && rank.rank_scores.p == nullptr
+                    ? kPageShortlistKeep * (kPagedKVPageSize / config.indexer_compress_ratio)
+                    : 0);
         }
         if (track) {
             report_ranks(rank, 2, in.first, n, static_cast<std::int32_t>(domain), boundary, used);

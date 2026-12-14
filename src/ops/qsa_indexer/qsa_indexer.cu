@@ -505,7 +505,8 @@ __global__ void __launch_bounds__(kThreads)
                      const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
                      int capacity, const QsaRope rope, unsigned* __restrict__ done,
                      KvWindow window, KvArchive archive, const int* __restrict__ block_table,
-                     int ring_rows, const std::uint8_t* __restrict__ page_keep) {
+                     int ring_rows, const std::uint8_t* __restrict__ page_keep,
+                     const std::int32_t* __restrict__ row_map) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int t        = blockIdx.y;
@@ -574,13 +575,20 @@ __global__ void __launch_bounds__(kThreads)
     for (int h = 0; h < kHeads; ++h) {
         q[h] = reinterpret_cast<const float4*>(query + h * kHeadDim)[warp_lane];
     }
-    for (int b = b0 + warp; b < min(b0 + kScoreBlocks, capacity); b += kThreads / 32) {
+    for (int i = b0 + warp; i < min(b0 + kScoreBlocks, capacity); i += kThreads / 32) {
+        // A compact domain (docs §12.27) scores the shortlist's rows only: `row_map[i]` is the pool
+        // row the compact row `i` stands for (-1 past the kept pages), and the key goes to slot `i`.
+        const int b = row_map != nullptr ? __ldg(row_map + i) : i;
+        if (b < 0) {
+            if (warp_lane == 0) keys[i] = kUnreadable;
+            continue;
+        }
         // The pool's page shortlist (docs §12.26): a page is `b / kPageBlocks` in the capability
         // pool's own index space -- the ring's pages, then the recalled pages at their slots --
         // and a row of a page the shortlist dropped is not read. With `ring_rows` 0 that index is
-        // the archive slot, which is the pass 1 mask.
+        // the archive slot, which is the pass 1 mask. A compact domain has already applied it.
         if (page_keep != nullptr && page_keep[b / kPageBlocks] == 0) {
-            if (warp_lane == 0) keys[b] = kUnreadable;
+            if (warp_lane == 0) keys[i] = kUnreadable;
             continue;
         }
         if (b >= ring_rows) {
@@ -593,11 +601,11 @@ __global__ void __launch_bounds__(kThreads)
             // were not among the best the page keys showed, so scoring them would spend the
             // query's 512 names on what a cheaper rank already put behind.
             if (page < 0 || (block_table != nullptr && block_table[page] < window.capacity_pages)) {
-                if (warp_lane == 0) keys[b] = kUnreadable;
+                if (warp_lane == 0) keys[i] = kUnreadable;
                 continue;
             }
         } else if (window.enabled() ? !window.readable(b, block, written, kPageBlocks) : b >= own) {
-            if (warp_lane == 0) keys[b] = kUnreadable;
+            if (warp_lane == 0) keys[i] = kUnreadable;
             continue;
         }
         const float4 k = reinterpret_cast<const float4*>(pooled + static_cast<std::int64_t>(b) *
@@ -610,7 +618,7 @@ __global__ void __launch_bounds__(kThreads)
             for (int offset = 16; offset > 0; offset >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, offset);
             score += fmaxf(dot, 0.0f);
         }
-        if (warp_lane == 0) keys[b] = order_key(score);
+        if (warp_lane == 0) keys[i] = order_key(score);
     }
 }
 
@@ -725,10 +733,12 @@ __global__ void __launch_bounds__(kThreads)
 
 // The shortlist: the `keep` best pages of the call by their coarse score, every page at or above
 // the keep-th score marked 1 in `page_keep`. Ties at the threshold keep their whole run, so the
-// mask may hold a page or two more than `keep` -- it only has to hold the best.
+// mask may hold a page or two more than `keep` -- it only has to hold the best. With `exact` the
+// mask holds exactly `keep` pages instead (the ties truncated by index), which is what lets a
+// caller size a compact row domain off `keep * kPageBlocks` rows.
 __global__ void __launch_bounds__(kThreads)
     qsa_page_keep_kernel(const unsigned* __restrict__ page_score, int pages, int keep,
-                         std::uint8_t* __restrict__ page_keep) {
+                         std::uint8_t* __restrict__ page_keep, bool exact) {
     __shared__ RadixSelectStorage storage;
     __shared__ unsigned threshold;
     __shared__ int keep_equal;
@@ -739,9 +749,58 @@ __global__ void __launch_bounds__(kThreads)
         return page_score[i];
     };
     radix_select_threshold<kThreads>(key_at, pages, keep, storage, threshold, keep_equal);
+    if (exact) {
+        // Exactly `keep` pages, so a caller can size a compact row domain off the count: every page
+        // above the threshold and the first `keep_equal` ties by index -- radix_select_threshold's
+        // own contract, taken literally. One lane, page order (a few thousand compares), because
+        // the tie quota is sequential; deterministic, which a mask used as an index must be.
+        if (threadIdx.x != 0) { return; }
+        int ties = keep_equal;
+        for (int i = 0; i < pages; ++i) {
+            const unsigned key = page_score[i];
+            std::uint8_t mark  = 0;
+            if (key >= 0x80000000u) {
+                if (key > threshold) {
+                    mark = 1;
+                } else if (key == threshold && ties > 0) {
+                    mark = 1;
+                    --ties;
+                }
+            }
+            page_keep[i] = mark;
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < pages; i += kThreads) {
         page_keep[i] = page_score[i] >= threshold ? std::uint8_t(1) : std::uint8_t(0);
     }
+}
+
+// The compact row domain a shortlisted selection scores (docs §12.27): `row_map[i]` is the pool row
+// the i-th compact row stands for -- every kept page's `kPageBlocks` rows, in page order -- and a
+// slot past the kept pages holds -1, which the score kernel leaves unreadable. One lane, page
+// order, a few thousand compares: the map is an index, so it must be deterministic.
+__global__ void qsa_shortlist_map_kernel(const std::uint8_t* __restrict__ page_keep, int pages,
+                                         std::int32_t* __restrict__ row_map, int rows) {
+    if (threadIdx.x != 0) { return; }
+    int n = 0;
+    for (int p = 0; p < pages && n < rows; ++p) {
+        if (page_keep[p] == 0) { continue; }
+        for (int k = 0; k < kPageBlocks && n < rows; ++k) { row_map[n++] = p * kPageBlocks + k; }
+    }
+    for (; n < rows; ++n) { row_map[n] = -1; }
+}
+
+// A shortlisted selection's rows back to the pool's own: `selected` holds compact indices, and the
+// row-to-block step (qsa_indexer_blocks) reads pool rows. Run after the selection's ordering -- a
+// best-first order is a permutation, so mapping after it keeps the order.
+__global__ void qsa_shortlist_unmap_kernel(const std::int32_t* __restrict__ row_map,
+                                           int* __restrict__ selected,
+                                           const int* __restrict__ counts) {
+    const int t = blockIdx.x, j = threadIdx.x;
+    if (j >= counts[t]) { return; }
+    int* const slot = selected + std::int64_t(t) * kTopBlocks + j;
+    *slot           = row_map[*slot];
 }
 
 // The query's selection by one CTA: every block when at most 512 are visible.
@@ -1123,7 +1182,7 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                              KvWindow window, KvArchive archive,
                              const std::int32_t* block_table, std::int32_t ring_rows,
                              unsigned* score_rows, bool best_first,
-                             const std::uint8_t* page_keep) {
+                             const std::uint8_t* page_keep, std::int32_t shortlist_rows) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1140,12 +1199,23 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
     const std::int32_t capacity = pooled.ne[1];
     // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
     require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
+    // A shortlisted call scores a compact row domain (docs §12.27): `shortlist_rows` rows, the pages
+    // a page shortlist kept, standing for the pool's own rows through `row_map`. Everything the
+    // selection touches -- the keys' stride, the chosen rows, the ordering -- speaks the compact
+    // index; only the score kernel's gate and the row-to-block step speak pool rows, and the map is
+    // what carries one to the other. A rank diagnostic reads the keys matrix the pool sized, so a
+    // compact domain and `score_rows` never run together.
+    const bool compact = page_keep != nullptr && shortlist_rows > 0 && score_rows == nullptr;
+    require(!compact || (shortlist_rows % kPageBlocks == 0 && shortlist_rows <= capacity &&
+                         shortlist_rows > kTopBlocks),
+            "a compact row domain must be whole pages of the pool and more than 512 rows");
+    const std::int32_t rows = compact ? shortlist_rows : capacity;
     // A window never selects a query's whole row: the rows a chunk filled ahead of it are hidden
     // with a sentinel key, and a row of at most 512 blocks is taken as it is (select_row).
     require(!window.enabled() || capacity > kTopBlocks,
             "a window's pool must hold more than 512 blocks, so that its gate can exclude rows");
     auto scope                  = workspace.scope();
-    const std::int32_t span     = select_span(tokens, capacity, key_bytes);
+    const std::int32_t span     = select_span(tokens, rows, key_bytes);
     if (span < tokens) {
         Tensor position = workspace.alloc(DType::I32, {1});
         for (std::int32_t begin = 0; begin < tokens; begin += span) {
@@ -1166,33 +1236,43 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                                         ? score_rows + std::size_t(begin) *
                                                           std::size_t(capacity)
                                         : nullptr,
-                                    best_first, page_keep);
+                                    best_first, page_keep, shortlist_rows);
         }
         return;
     }
-    Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
-    const bool split            = split_selection(tokens, capacity);
+    Tensor keys                 = workspace.alloc(DType::I32, {rows, tokens});
+    const bool split            = split_selection(tokens, rows);
+    // A compact domain's map: compact row -> pool row (docs §12.27). It is what the score kernel
+    // reads instead of walking the pool, and what a chosen row is unmapped through afterwards.
+    Tensor row_map;
+    if (compact) {
+        row_map = workspace.alloc(DType::I32, {rows});
+        qsa_shortlist_map_kernel<<<1, 1, 0, stream>>>(
+            page_keep, capacity / kPageBlocks, static_cast<std::int32_t*>(row_map.data), rows);
+        CUDA_CHECK(cudaGetLastError());
+    }
     Tensor candidates, done;
     if (split) {
-        candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
+        candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(rows), tokens});
         done       = workspace.alloc(DType::I32, {tokens});
     }
-    if (capacity > kTopBlocks) {
+    if (rows > kTopBlocks) {
         // A windowed pool scores the scalar route, whose per-query kernel is the only one that
         // carries the row gate (kv_window.h readable()): the tiles score a row for sixteen queries
         // at once, and a row a chunk wrote ahead of one of them is behind another.
-        const ScoreRoute route = window.enabled() ? ScoreRoute::Scalar : score_route(tokens, capacity);
+        const ScoreRoute route = window.enabled() ? ScoreRoute::Scalar : score_route(tokens, rows);
         if (route == ScoreRoute::Scalar) {
-            const dim3 grid(static_cast<unsigned>((capacity + kScoreBlocks - 1) / kScoreBlocks),
+            const dim3 grid(static_cast<unsigned>((rows + kScoreBlocks - 1) / kScoreBlocks),
                             static_cast<unsigned>(tokens));
             auto* const score_kernel =
                 rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
             score_kernel<<<grid, kThreads, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
-                static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
+                static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), rows,
                 rope, split ? static_cast<unsigned*>(done.data) : nullptr, window, archive,
-                block_table, ring_rows, page_keep);
+                block_table, ring_rows, page_keep,
+                compact ? static_cast<const std::int32_t*>(row_map.data) : nullptr);
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -1205,7 +1285,7 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
             const int tile_tokens = route == ScoreRoute::Narrow ? kNarrowTokens : kWideTokens;
             const int tile_blocks = route == ScoreRoute::Tensor ? kTensorBlocks : kTileBlocks;
             const dim3 grid(static_cast<unsigned>((tokens + tile_tokens - 1) / tile_tokens),
-                            static_cast<unsigned>((capacity + tile_blocks - 1) / tile_blocks));
+                            static_cast<unsigned>((rows + tile_blocks - 1) / tile_blocks));
             auto* const score_kernel = route == ScoreRoute::Tensor ? qsa_tensor_score_kernel
                                        : route == ScoreRoute::Wide
                                            ? qsa_tile_score_kernel<kWideTokens>
@@ -1213,27 +1293,34 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
             score_kernel<<<grid, kTileThreads, 0, stream>>>(
                 static_cast<const float*>(queries.data), first,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), tokens,
-                capacity);
+                rows);
         }
         CUDA_CHECK(cudaGetLastError());
     }
     if (split) {
-        const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
+        const dim3 grid(static_cast<unsigned>(select_parts(rows)),
                         static_cast<unsigned>(tokens));
         qsa_split_select_kernel<<<grid, kThreads, 0, stream>>>(
-            first, static_cast<const unsigned*>(keys.data), capacity,
+            first, static_cast<const unsigned*>(keys.data), rows,
             static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
             static_cast<int*>(selected.data), static_cast<int*>(counts.data), window.enabled());
     } else {
         qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
-            first, static_cast<const unsigned*>(keys.data), capacity,
+            first, static_cast<const unsigned*>(keys.data), rows,
             static_cast<int*>(selected.data), static_cast<int*>(counts.data), window.enabled());
     }
     CUDA_CHECK(cudaGetLastError());
     if (best_first) {
         qsa_order_selected_kernel<<<tokens, kTopBlocks, 0, stream>>>(
-            static_cast<const unsigned*>(keys.data), capacity,
+            static_cast<const unsigned*>(keys.data), rows,
             static_cast<int*>(selected.data), static_cast<const int*>(counts.data));
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (compact) {
+        // The chosen compact rows back to the pool's rows, after the ordering (a permutation keeps).
+        qsa_shortlist_unmap_kernel<<<tokens, kTopBlocks, 0, stream>>>(
+            static_cast<const std::int32_t*>(row_map.data), static_cast<int*>(selected.data),
+            static_cast<const int*>(counts.data));
         CUDA_CHECK(cudaGetLastError());
     }
     if (score_rows != nullptr) {
@@ -1347,7 +1434,8 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
         archive, boundary, static_cast<unsigned*>(page_score.data));
     CUDA_CHECK(cudaGetLastError());
     qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(static_cast<const unsigned*>(page_score.data),
-                                                     pages, keep, page_keep);
+                                                     pages, keep, page_keep,
+                                                     /*exact=*/false);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1398,7 +1486,8 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
         static_cast<unsigned*>(page_score.data));
     CUDA_CHECK(cudaGetLastError());
     qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(static_cast<const unsigned*>(page_score.data),
-                                                     pages, keep, page_keep);
+                                                     pages, keep, page_keep,
+                                                     /*exact=*/true);
     CUDA_CHECK(cudaGetLastError());
 }
 

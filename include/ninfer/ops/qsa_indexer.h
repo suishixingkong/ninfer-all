@@ -102,7 +102,11 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
 // the rows come must not let rows a query ranked lower take the slots. `page_keep`, when given, is
 // a byte a page of the capability pool indexed by `row / kPageBlocks` (so an archive-only call with
 // `ring_rows` 0 reads it at its slot, and a whole-pool call reads the ring's pages and the pool's
-// in one space): a row of a page marked 0 is not scored.
+// in one space): a row of a page marked 0 is not scored. `shortlist_rows`, when given, makes the
+// call score a **compact** domain instead (docs §12.27): that many rows, standing for the pages the
+// mask kept (`shortlist_rows / kPageBlocks` of them) through a map the call builds itself, so the
+// keys matrix and the selection span the shortlist rather than the whole pool; the chosen rows are
+// mapped back to pool rows before the call returns, and `score_rows` may not be asked for.
 void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_position,
                              const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                              const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
@@ -110,7 +114,8 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
                              KvWindow window = {}, KvArchive archive = {},
                              const std::int32_t* block_table = nullptr, std::int32_t ring_rows = -1,
                              unsigned* score_rows = nullptr, bool best_first = false,
-                             const std::uint8_t* page_keep = nullptr);
+                             const std::uint8_t* page_keep = nullptr,
+                             std::int32_t shortlist_rows = 0);
 
 // The coarse filter of a large archive (docs/maintainer/qwen4-kvmem.md §12.13): one key a page
 // (the mean of its `kPageBlocks` pooled keys) instead of sixteen rows, written at `page_keys[slot]`
