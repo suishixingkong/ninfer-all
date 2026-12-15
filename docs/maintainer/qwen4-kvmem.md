@@ -2071,3 +2071,58 @@ chunk 1/2/4/8 模板、cooperative loads、PDL 提前启动）；单看每个 ke
 **本轮没有改 kernel**：① 的落地项是下一轮要选的 fused kernel 工程（优先 MoE 的 prep+route 合成一
 kernel——4 个 CTA 的 prep 与 12 µs 的 route 每层各一次；以及 hc 读链的 norm+down+up 之间只能靠
 层内重写合并）。文件：`perf-run/qsa_node16.nsys-rep` / `node16_gpu.csv`（node 粒度，含 graph 节点）。
+
+### 12.37 commit() 图化：单序列的层追加 + GDN fold + MTP catch-up 一条图（2026-12-15）
+
+§12.36 的两个候选：① 先试了 MoE 的 prep+route 融合；② commit() 图化。结果 ① 为零（退回），② 成立。
+
+**① MoE prep+route 融合（零，已退回）**。把 `moe_decode_prep_kernel` 的输入量化与清零并进
+`moe_route_logits_kernel`：比行 CTA 多 `tokens+1` 个 prep CTA（量化函数从 `ggml_bridge_vec.cuh` 抽到
+`decode_quantize.cuh` 共用），`decode_open` 把准备延后给路由，单测补 q8_1/qsum/zero 的宿主对照与
+“有/无 prep 输出逐位相同”。16K 格 max-new 384 四对交替：融合臂 122.1/127.6/125.9/126.1、原臂
+126.2/122.1/124.5/125.7（合计 8 跑均值 124.8 vs 124.6）——**零**。node 粒度 trace 说明了原因：稳态图里
+side stream 的 prep（13.4 µs）与主 stream 的 route（14.5 µs）本来就锁步并发（起始差 0.3 µs），关键路径是
+`max` 而不是和；融合只能省节点列表、省不掉时间。按惯例退回。
+
+**② commit() 图化（+4.8%）**。§12.35 的账本里 commit 主机 1.0–2.4 ms，拆开（临时 `NINFER_COMMIT_TIME`
+打点，已退）：valid 55 µs、`advance` 循环 240 µs（40 层：10 次 `qsa_indexer_append` 各 2 launch + PLE
+history）、GDN fold 12 µs、**`mtp_catch_up` 740 µs**（其中 MTP 层 `mtp_pass` 的 host 发射 ~600 µs、
+`stage_mtp` 90–135 µs、host 构建 40–60 µs）。Windows/WDDM 上一次 launch ~10 µs，这段是 ~80 个小 kernel
+的发射地板，单点省不出来。
+
+实现（`src/models/qwen4_exp/executor.cpp`）：
+
+- `CommitGraph`（`PassGraphs` 旁）：单序列（`batch.size()==1`、单卡、非 TP、无 drafter/stream/cache、
+  Volta 风格无 side-chain、非诊断/传输路径、`options.cuda_graphs`）的 commit 捕获一条图：**所有层的
+  `advance`（qsa append + PLE advance）+ 各行 GDN `fold->execute` + `stage_hidden` casts +
+  `mtp_pending` D2D 拷贝 + `stage_mtp` 的上传 + `mtp_pass(drafting=false)`**。按
+  `(sequence, kept, active_verify_width, cells, pool_full)` 缓存：`kept`/`cells` 决定张量形状与网格，
+  `pool_full` 锁住 `qsa_part` 里 MTP 选择 pass-1 的 host 分支（满池单列跳过）。每种形状首次仍走 eager
+  （已初始化），第二次捕获并立即重放；`NINFER_COMMIT_GRAPH=0` 是 A/B 杠杆。
+- 主机每次只做：校验、构建 `committed` 与 `MtpCatchUpPlan`（`plan_mtp_catch_up` 纯 host，eager 与图路径
+  共用）、把 ids/positions/rope 写进 pinned `mtp_staging`、在流上做 MTP 层的 `archive_evicted`/
+  `evict_mtp_once`（图内 `graph_body` 跳过它们）、`cudaGraphLaunch`，然后返回。
+- **MTP 层的召回延后到图的后面**：图里的 `qsa_part` 以 `graph_body=true` 捕获，pass-1 的页名写进单独
+  的 `mtp_selected_named/counts_named`（捕获时临时换 `rank.selected_named` 指针，重放写这组缓冲，下一次
+  verify 的重放不会覆盖）。commit 不在图上等：图发射后在 `draft()` 末尾的流同步之后（或在下一个 `pass()`
+  之前）由 `apply_pending_mtp_recall` 异步读回并把页的准入交给 `recall_apply`（row 路径；`qsa_recall_pages`
+  的 device `first` 已被下一次 draft 的 staging 覆盖，host 直接按 `first_position`/`tokens` 算 boundary）。
+  这样 commit 的关键路径不再包含图的 GPU 时间（原 eager 里 `qsa_part` 的 inline `recall_named` 本来就有
+  一次 `wait_for_stream`，图化后这次等待也被挪出）。语义与 `kVerifyNamesAtEnd` 的一步延迟同构：MTP 层本次
+  命名页在下一次 verify 前驻留；中间的 draft 步少用一轮（64 个 token 的对照输出与 eager **逐行相同**）。
+
+**实测**（16K 格，ud-iq1_s，conv 4096，arc 8192，recall 8192，shortlist off，max-new 384，draft=2，
+四对交替）：
+
+| 臂 | decode tok/s（4 跑） | 均值 |
+|---|---|---|
+| `NINFER_COMMIT_GRAPH=1`（默认） | 129.6、131.4、129.3、133.4 | **130.9（+4.8%）** |
+| `NINFER_COMMIT_GRAPH=0` | 123.2、124.5、126.3、125.6 | 124.9 |
+
+commit 主机时间（max-new 64，同一二进制）：图臂中位 **228 µs**（valid 55 + 构建 2 + 图发射 110 + 收尾），
+eager 臂中位 **~1.05–1.5 ms**；图路径覆盖 91% 的 commit（首形状首次 eager）。图的 GPU 时间（~570 µs：
+fold 166 + 各层 append + MTP pass）在 commit 返回后与 draft 的主机发射重叠。
+
+**验收**：kvmem 开/关两格 max-new 64，`NINFER_COMMIT_GRAPH=1/0` 输出逐行相同；65K 针格（prompt 63,121，
+针 50,497，窗 32,768，档 65,536，召回 65,536，max-new 96）**HIT**；512K 针格（prompt 515,742，针 489,955，
+窗 8,192，档 524,288，召回 8,192，shortlist auto）**HIT**（`perf-run/needle512k_cg.log`）。

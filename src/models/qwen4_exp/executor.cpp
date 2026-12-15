@@ -946,6 +946,18 @@ struct PassGraphs {
     bool pass1_gated = false;
 };
 
+// The CUDA Graph of commit() for one sequence and one committed width (docs §12.37): the layer
+// appends, the GDN fold and the MTP catch-up pass, replayed from the staged positions and the
+// pinned MTP staging the caller refills first. One graph per kept count (the shape of the pass)
+// and pool-full gate (the MTP selection's pass-1 branch, baked at capture).
+struct CommitGraph {
+    DecodeGraphExecutable graph;
+    const SequenceState* sequence = nullptr;
+    std::uint32_t kept = 0, width = 0, cells = 0;
+    bool pool_full = false, ready = false;
+    std::uint32_t runs = 0;
+};
+
 // Consecutive layers on one rank, in pass order. The first segment also embeds the tokens, the
 // segment on the head rank after the last layer also runs the final mixer and the head. A rank's
 // first PLE layer starts a segment (`rows`) before which the pass uploads the n-gram rows, so the
@@ -1058,6 +1070,9 @@ struct RankState {
     float* route_shared     = nullptr;
     std::int32_t* selected  = nullptr;
     std::int32_t* counts    = nullptr;
+    // The MTP layer's parked names of a captured commit, apart from `selected_named` so the next
+    // verify's replay does not overwrite them before their recall applies (docs §12.37).
+    DeviceBuffer mtp_selected_named, mtp_counts_named;
     // Pass 1's selection of a graph-body pass (graph_body): where the archived rows' names land
     // while pass 2 takes `selected`/`counts` for the attention. The epilogue's recall_named reads
     // them back after the pass, so a captured pass keeps the names without a mid-body wait. Same
@@ -1223,6 +1238,7 @@ struct Executor::Impl {
     // early. The warm-up captures every shape the options allow, and the device memory they took
     // on the rank that gave the most.
     PassGraphs decode_graphs;
+    std::vector<CommitGraph> commit_graphs;
     std::array<PassGraphs, 17> verify_graphs;
     std::array<PassGraphs, 16> draft_graphs;
     std::array<PassGraphs, 15> step_graphs;
@@ -1431,6 +1447,12 @@ struct Executor::Impl {
     // The epilogue's host read-back of the names buffers, held across calls like the buffers it
     // reads (docs §12.34).
     std::vector<std::int32_t> recall_epilogue_host;
+    // A captured commit's MTP-layer names waiting for the next draft's end (or pass) to be read
+    // back and applied to the sequence's recall pool: the commit does not wait for its graph.
+    bool mtp_recall_pending                   = false;
+    const SequenceState* mtp_recall_sequence  = nullptr;
+    std::int32_t mtp_recall_tokens = 0, mtp_recall_first = 0;
+    std::vector<std::int32_t> mtp_recall_host;
     bool recall_batching = false;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select): a
     // call scores its queries in spans within it, the selections unchanged. Bounded rather than
@@ -5785,6 +5807,7 @@ struct Executor::Impl {
     }
 
     void reset(std::uint32_t s) {
+        mtp_recall_pending = false;
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
         // The pool's pages were recalled under the old history: their table entries go back to
@@ -8531,6 +8554,7 @@ struct Executor::Impl {
     void pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
               std::uint32_t logit_rows) {
         graph_body = false;
+        apply_pending_mtp_recall();
         const auto t = static_cast<std::int32_t>(tokens.size());
         for (const Part& part : parts) {
             if (part.sequence->position + part.offset + std::uint32_t(part.count) >
@@ -10515,23 +10539,29 @@ struct Executor::Impl {
         }
     }
 
-    // Advances the MTP block over what a target pass committed: for each sequence the cells from
-    // its last position before the pass (whose stack it kept) to the second to last committed
-    // position, each pairing that position's stack with the next token, and keeps the last
-    // committed position's stack for the next cell. The target's stacks are still in the head
-    // rank's stack plane.
-    void mtp_catch_up(std::span<const Committed> committed) {
-        RankBinding bind(device, model.head_rank());
-        RankState& rank  = ranks[model.head_rank()];
-        const auto width = std::size_t(config.hc_count) * config.hidden_size;
+    // What mtp_catch_up's host side gathers from a commit before any launch: the cells' parts,
+    // tokens, positions, rotations and media runs, the casts of their stacks, and their count.
+    struct MtpCatchUpPlan {
+        struct HiddenCopy {
+            const void* source = nullptr;
+            std::int32_t count = 0, column = 0;
+        };
         std::vector<MtpPart> parts;
-        std::vector<std::int32_t> ids, positions, rope, scatter;
-        // A cell rotates at its position's RoPE position as the target does, on three axes in a
-        // pass that holds media positions; the cell before a media token takes that token's
-        // Vision embedding.
+        std::vector<std::int32_t> ids, positions, rope, three, scatter;
         std::vector<MediaRun> media;
+        std::vector<HiddenCopy> hidden;
         bool axes      = false;
         std::int32_t n = 0;
+    };
+
+    // Builds the catch-up plan on the host; no device call. The head rank's stack plane holds the
+    // target's stacks of the pass. A cell rotates at its position's RoPE position as the target
+    // does, on three axes in a pass that holds media positions; the cell before a media token
+    // takes that token's Vision embedding.
+    MtpCatchUpPlan plan_mtp_catch_up(std::span<const Committed> committed) {
+        RankState& rank  = ranks[model.head_rank()];
+        const auto width = std::size_t(config.hc_count) * config.hidden_size;
+        MtpCatchUpPlan out;
         for (const Committed& c : committed) {
             SequenceState& sequence = *c.sequence;
             if (!sequence.drafter_follows || c.count == 0) { continue; }
@@ -10540,58 +10570,80 @@ struct Executor::Impl {
             const std::int32_t cells  = c.count - (kept ? 0 : 1);
             const std::uint32_t first = kept ? c.position - 1 : 0;
             if (cells == 0) { continue; }
-            if (kept) { stage_hidden(sequence.mtp_pending.p, 1, n); }
+            if (kept) { out.hidden.push_back({sequence.mtp_pending.p, 1, out.n}); }
             if (c.count > 1) {
-                stage_hidden(rank.stack + width * std::size_t(c.column), c.count - 1,
-                             n + (kept ? 1 : 0));
+                out.hidden.push_back({rank.stack + width * std::size_t(c.column), c.count - 1,
+                                      out.n + (kept ? 1 : 0)});
             }
-            parts.push_back({&sequence, n, cells, first});
-            ids.insert(ids.end(), c.tokens.begin() + (kept ? 0 : 1), c.tokens.end());
+            out.parts.push_back({&sequence, out.n, cells, first});
+            out.ids.insert(out.ids.end(), c.tokens.begin() + (kept ? 0 : 1), c.tokens.end());
             for (std::int32_t q = 0; q < cells; ++q) {
                 const std::size_t at = first + std::size_t(q);
-                positions.push_back(static_cast<std::int32_t>(at));
-                rope.push_back(rope_at(sequence, at, 0));
-                axes = axes || rope_at(sequence, at, 1) != rope.back() ||
-                       rope_at(sequence, at, 2) != rope.back();
+                out.positions.push_back(static_cast<std::int32_t>(at));
+                out.rope.push_back(rope_at(sequence, at, 0));
+                out.axes = out.axes || rope_at(sequence, at, 1) != out.rope.back() ||
+                           rope_at(sequence, at, 2) != out.rope.back();
                 const std::int32_t column = at + 1 < sequence.media_columns.size()
                                                 ? sequence.media_columns[at + 1]
                                                 : -1;
                 if (column < 0) { continue; }
-                if (!media.empty() && media.back().source + media.back().count == column) {
-                    ++media.back().count;
+                if (!out.media.empty() &&
+                    out.media.back().source + out.media.back().count == column) {
+                    ++out.media.back().count;
                 } else {
-                    media.push_back({.source = column,
-                                     .count  = 1,
-                                     .offset = static_cast<std::int32_t>(scatter.size())});
+                    out.media.push_back({.source = column,
+                                         .count  = 1,
+                                         .offset = static_cast<std::int32_t>(out.scatter.size())});
                 }
-                scatter.push_back(n + q);
+                out.scatter.push_back(out.n + q);
             }
-            n += cells;
+            out.n += cells;
         }
-        // The stacks the next cells start from, once the casts above have read the old ones.
+        if (out.axes) {
+            out.three.resize(3 * std::size_t(out.n));
+            for (const MtpPart& part : out.parts) {
+                for (std::int32_t q = 0; q < part.count; ++q) {
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        out.three[axis * std::size_t(out.n) + std::size_t(part.column + q)] =
+                            rope_at(*part.sequence, part.first + std::size_t(q), axis);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // The stacks the next cells start from, once the casts of the plan's hidden copies have read
+    // the old ones.
+    void stage_mtp_pending(std::span<const Committed> committed) {
+        RankState& rank  = ranks[model.head_rank()];
+        const auto width = std::size_t(config.hc_count) * config.hidden_size;
         for (const Committed& c : committed) {
             if (!c.sequence->drafter_follows || c.count == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(c.sequence->mtp_pending.p,
                                        rank.stack + width * std::size_t(c.column + c.count - 1),
                                        width * 4, cudaMemcpyDeviceToDevice, rank.stream));
         }
-        if (n == 0) { return; }
-        std::vector<std::int32_t> three;
-        if (axes) {
-            three.resize(3 * std::size_t(n));
-            for (const MtpPart& part : parts) {
-                for (std::int32_t q = 0; q < part.count; ++q) {
-                    for (std::size_t axis = 0; axis < 3; ++axis) {
-                        three[axis * std::size_t(n) + std::size_t(part.column + q)] =
-                            rope_at(*part.sequence, part.first + std::size_t(q), axis);
-                    }
-                }
-            }
+    }
+
+    // Advances the MTP block over what a target pass committed: for each sequence the cells from
+    // its last position before the pass (whose stack it kept) to the second to last committed
+    // position, each pairing that position's stack with the next token, and keeps the last
+    // committed position's stack for the next cell. The target's stacks are still in the head
+    // rank's stack plane.
+    void mtp_catch_up(std::span<const Committed> committed) {
+        RankBinding bind(device, model.head_rank());
+        RankState& rank           = ranks[model.head_rank()];
+        const MtpCatchUpPlan plan = plan_mtp_catch_up(committed);
+        for (const MtpCatchUpPlan::HiddenCopy& copy : plan.hidden) {
+            stage_hidden(copy.source, copy.count, copy.column);
         }
-        stage_mtp(ids, positions, rope, three, scatter);
-        mtp_pass(parts, n, static_cast<const std::int32_t*>(mtp_ids.p),
+        stage_mtp_pending(committed);
+        if (plan.n == 0) { return; }
+        stage_mtp(plan.ids, plan.positions, plan.rope, plan.three, plan.scatter);
+        mtp_pass(plan.parts, plan.n, static_cast<const std::int32_t*>(mtp_ids.p),
                  static_cast<const std::int32_t*>(mtp_positions.p),
-                 static_cast<const std::int32_t*>(mtp_rope.p), false, media, axes);
+                 static_cast<const std::int32_t*>(mtp_rope.p), false, plan.media, plan.axes);
     }
 
     std::uint32_t draft(std::span<const std::uint32_t> batch, std::span<const std::int32_t> anchors,
@@ -10803,6 +10855,7 @@ struct Executor::Impl {
         }
         CUDA_CHECK(cudaMemcpyAsync(host, ids + b, ran * b * 4, cudaMemcpyDeviceToHost, rank.stream));
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        apply_pending_mtp_recall();
         if (hybrid) { hybrid->finish(); }
         if (draft_prefetch) { draft_prefetch->check(); }
         for (std::size_t j = 0; j < b; ++j) {
@@ -10902,6 +10955,71 @@ struct Executor::Impl {
         verifying = false;
     }
 
+    // Whether commit() replays a captured graph (NINFER_COMMIT_GRAPH=0 pins the eager path, the
+    // A/B lever of a cell, docs §12.37).
+    [[nodiscard]] static bool commit_graphs_now() {
+        const char* value = std::getenv("NINFER_COMMIT_GRAPH");
+        return value == nullptr || std::atoi(value) != 0;
+    }
+
+    // Writes an MTP catch-up plan into the pinned staging buffer stage_mtp's layout names, after
+    // the previous upload has been read.
+    void fill_mtp_staging(const MtpCatchUpPlan& plan) {
+        CUDA_CHECK(ninfer::wait_for_event(mtp_staged));
+        auto* host                 = static_cast<std::int32_t*>(mtp_staging->data());
+        const std::size_t capacity = mtp_ids.bytes / 4;
+        const auto put = [&](std::size_t at, std::span<const std::int32_t> values) {
+            if (!values.empty()) { std::memcpy(host + at, values.data(), values.size() * 4); }
+        };
+        put(0, plan.ids);
+        put(capacity, plan.positions);
+        put(2 * capacity, plan.rope);
+        put(3 * capacity, plan.three);
+        put(6 * capacity, plan.scatter);
+    }
+
+    // The uploads of stage_mtp for `n` cells, without the host fill or the event: a graph's body
+    // (the sizes are the captured shape's).
+    void upload_mtp_staging(std::int32_t n) {
+        RankState& rank                 = ranks[model.head_rank()];
+        auto* host                      = static_cast<std::int32_t*>(mtp_staging->data());
+        const std::size_t capacity      = mtp_ids.bytes / 4;
+        const std::size_t bytes         = std::size_t(n) * 4;
+        CUDA_CHECK(cudaMemcpyAsync(mtp_ids.p, host, bytes, cudaMemcpyHostToDevice, rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(mtp_positions.p, host + capacity, bytes, cudaMemcpyHostToDevice,
+                                   rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(mtp_rope.p, host + 2 * capacity, bytes, cudaMemcpyHostToDevice,
+                                   rank.stream));
+    }
+
+    // The MTP layer's names parked by a captured commit (qsa_part with graph_body), read back
+    // and applied after the graph: the admission recall_named makes for an eager layer, without
+    // the commit waiting for its graph (docs §12.37). The next pass starts only after this.
+    void apply_pending_mtp_recall() {
+        if (!mtp_recall_pending) { return; }
+        mtp_recall_pending = false;
+        if (!kv_archive.enabled() || pool_pages == 0) { return; }
+        SequenceState& sequence  = const_cast<SequenceState&>(*mtp_recall_sequence);
+        const std::int32_t tokens = mtp_recall_tokens;
+        const auto k             = static_cast<std::int32_t>(config.indexer_block_budget());
+        RankBinding bind(device, model.head_rank());
+        RankState& rank  = ranks[model.head_rank()];
+        const std::size_t words = std::size_t(k) * std::size_t(tokens);
+        mtp_recall_host.resize(words + std::size_t(tokens));
+        CUDA_CHECK(cudaMemcpyAsync(mtp_recall_host.data(), rank.mtp_selected_named.p, words * 4,
+                                   cudaMemcpyDeviceToHost, rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(mtp_recall_host.data() + words, rank.mtp_counts_named.p,
+                                   std::size_t(tokens) * 4, cudaMemcpyDeviceToHost, rank.stream));
+        CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        const std::int32_t used =
+            (mtp_recall_first + tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        const std::int32_t boundary = kv_window.first_recent_page(used);
+        begin_recall_batch();
+        recall_apply(sequence.mtp, sequence, rank, mtp_recall_host.data(),
+                     mtp_recall_host.data() + words, tokens, boundary, 0);
+        flush_recall_batch();
+    }
+
     void commit(std::span<const std::uint32_t> batch, std::span<const std::uint32_t> kept) {
         require_drafts("commit");
         const std::uint32_t w = active_verify_width;
@@ -10963,25 +11081,6 @@ struct Executor::Impl {
                 ops::ple_history_advance(history, normalized, rank.stream);
             }
         };
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            for (std::size_t j = 0; j < verified.size(); ++j) {
-                each_part(*verified[j], i,
-                          [&](std::size_t r, const LayerPlan& plan, LayerState& state) {
-                              advance(i, r, plan, j, state);
-                          });
-            }
-        }
-        // The Gated DeltaNet layers replay the kept transitions into each sequence's slot.
-        std::vector<ops::GdnReplayFoldRow> rows;
-        for (std::size_t j = 0; j < verified.size(); ++j) {
-            const auto slot = static_cast<std::int32_t>(verified[j]->slot);
-            rows.push_back({slot, slot, static_cast<std::int32_t>(kept[j])});
-        }
-        for (RankState& rank : ranks) {
-            if (!rank.fold) { continue; }
-            RankBinding bind(device, rank.rank);
-            rank.fold->execute(rows, static_cast<std::int32_t>(w), rank.stream);
-        }
         std::vector<Committed> committed;
         std::vector<std::uint64_t> scratch;
         for (std::size_t j = 0; j < verified.size(); ++j) {
@@ -10995,6 +11094,148 @@ struct Executor::Impl {
             committed.push_back({&sequence, verified_columns[j],
                                  static_cast<std::int32_t>(kept[j]), sequence.position, tokens});
             sequence.position += kept[j];
+        }
+        // A single sequence's commit with MTP catch-up runs from a graph when the shape is known
+        // (the first call of a shape is eager): the layer appends, the GDN fold and the MTP pass,
+        // one launch instead of their tens (docs §12.37). The plan is built host-side either way.
+        bool mtp_done = false;
+        apply_pending_mtp_recall();
+        if (batch.size() == 1 && mtp && !drafter && commit_graphs_now() && options.cuda_graphs &&
+            device.size() == 1 && !tensor() && !stream && !cache && !side_chains() &&
+            !options.kv_verify_transfers &&
+            options.kv_track_block_last < options.kv_track_block_first) {
+            MtpCatchUpPlan mtp_plan = plan_mtp_catch_up(committed);
+            if (mtp_plan.n > 0 && mtp_plan.media.empty() && mtp_plan.scatter.empty() &&
+                !mtp_plan.axes) {
+                SequenceState& sequence = *verified[0];
+                const bool pool_full    = sequence.recall.full();
+                CommitGraph* graph      = nullptr;
+                for (CommitGraph& candidate : commit_graphs) {
+                    if (candidate.sequence == &sequence && candidate.kept == kept[0] &&
+                        candidate.width == w && candidate.cells == mtp_plan.n &&
+                        candidate.pool_full == pool_full) {
+                        graph = &candidate;
+                        break;
+                    }
+                }
+                if (graph == nullptr) {
+                    commit_graphs.emplace_back();
+                    graph            = &commit_graphs.back();
+                    graph->sequence  = &sequence;
+                    graph->kept      = kept[0];
+                    graph->width     = w;
+                    graph->cells     = mtp_plan.n;
+                    graph->pool_full = pool_full;
+                }
+                if (graph->runs++ > 0) {
+                    RankBinding bind(device, model.head_rank());
+                    RankState& rank    = ranks[model.head_rank()];
+                    const MtpPart& part = mtp_plan.parts.front();
+                    const auto k_named = std::size_t(config.indexer_block_budget());
+                    if (pool_pages != 0 && rank.mtp_selected_named.bytes < k_named * 16 * 4) {
+                        rank.mtp_selected_named = DeviceBuffer(k_named * 16 * 4);
+                        rank.mtp_counts_named   = DeviceBuffer(16 * 4);
+                    }
+                    fill_mtp_staging(mtp_plan);
+                    // The MTP layer's evictions of the positions its appends take, outside the
+                    // capture (qsa_part skips them under graph_body).
+                    archive_evicted(sequence, sequence.mtp, rank,
+                                    [&](std::size_t q) { return sequence.mtp.kv[q].p; },
+                                    part.first, part.count);
+                    evict_mtp_once(sequence, part.first, part.count);
+                    const auto body = [&] {
+                        const pdl::ArchScope dependents;
+                        for (std::size_t i = 0; i < layers.size(); ++i) {
+                            each_part(*verified[0], i,
+                                      [&](std::size_t r, const LayerPlan& plan, LayerState& state) {
+                                          advance(i, r, plan, 0, state);
+                                      });
+                        }
+                        std::vector<ops::GdnReplayFoldRow> rows;
+                        const auto slot = static_cast<std::int32_t>(verified[0]->slot);
+                        rows.push_back({slot, slot, static_cast<std::int32_t>(kept[0])});
+                        for (RankState& fold_rank : ranks) {
+                            if (!fold_rank.fold) { continue; }
+                            RankBinding fold_bind(device, fold_rank.rank);
+                            fold_rank.fold->execute(rows, static_cast<std::int32_t>(w),
+                                                    fold_rank.stream);
+                        }
+                        for (const MtpCatchUpPlan::HiddenCopy& copy : mtp_plan.hidden) {
+                            stage_hidden(copy.source, copy.count, copy.column);
+                        }
+                        stage_mtp_pending(committed);
+                        upload_mtp_staging(mtp_plan.n);
+                        const bool saved_graph_body = graph_body;
+                        graph_body = true;
+                        try {
+                            mtp_pass(mtp_plan.parts, mtp_plan.n,
+                                     static_cast<const std::int32_t*>(mtp_ids.p),
+                                     static_cast<const std::int32_t*>(mtp_positions.p),
+                                     static_cast<const std::int32_t*>(mtp_rope.p), false, {}, false);
+                        } catch (...) {
+                            graph_body = saved_graph_body;
+                            throw;
+                        }
+                        graph_body = saved_graph_body;
+                    };
+                    if (!graph->ready) {
+                        // The captured pass parks the MTP layer's names in `selected_named`; they
+                        // go to their own buffers, which the next verify's replay leaves alone.
+                        std::int32_t* const saved_named  = rank.selected_named;
+                        std::int32_t* const saved_counts = rank.counts_named;
+                        if (pool_pages != 0 && rank.mtp_selected_named.p != nullptr) {
+                            rank.selected_named =
+                                static_cast<std::int32_t*>(rank.mtp_selected_named.p);
+                            rank.counts_named =
+                                static_cast<std::int32_t*>(rank.mtp_counts_named.p);
+                        }
+                        DecodeGraphDefinition definition;
+                        try {
+                            definition.capture(rank.stream, body);
+                        } catch (...) {
+                            rank.selected_named = saved_named;
+                            rank.counts_named   = saved_counts;
+                            throw;
+                        }
+                        rank.selected_named = saved_named;
+                        rank.counts_named   = saved_counts;
+                        graph->graph.instantiate(definition);
+                        graph->ready = true;
+                    }
+                    graph->graph.launch(rank.stream);
+                    // The pinned staging is free once the graph's uploads have been read.
+                    CUDA_CHECK(cudaEventRecord(mtp_staged, rank.stream));
+                    if (kv_archive.enabled() && pool_pages != 0 && rank.selected_named != nullptr &&
+                        !(part.count == 1 && pool_full)) {
+                        mtp_recall_pending  = true;
+                        mtp_recall_sequence = &sequence;
+                        mtp_recall_tokens   = part.count;
+                        mtp_recall_first    = static_cast<std::int32_t>(part.first);
+                    }
+                    mtp_done = true;
+                }
+            }
+        }
+        if (!mtp_done) {
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                for (std::size_t j = 0; j < verified.size(); ++j) {
+                    each_part(*verified[j], i,
+                              [&](std::size_t r, const LayerPlan& plan, LayerState& state) {
+                                  advance(i, r, plan, j, state);
+                              });
+                }
+            }
+            // The Gated DeltaNet layers replay the kept transitions into each sequence's slot.
+            std::vector<ops::GdnReplayFoldRow> rows;
+            for (std::size_t j = 0; j < verified.size(); ++j) {
+                const auto slot = static_cast<std::int32_t>(verified[j]->slot);
+                rows.push_back({slot, slot, static_cast<std::int32_t>(kept[j])});
+            }
+            for (RankState& rank : ranks) {
+                if (!rank.fold) { continue; }
+                RankBinding bind(device, rank.rank);
+                rank.fold->execute(rows, static_cast<std::int32_t>(w), rank.stream);
+            }
         }
         verified.clear();
         if (drafter) {
@@ -11021,7 +11262,7 @@ struct Executor::Impl {
                 dflash2_context(runs, feature_rows.p, static_cast<std::int32_t>(w));
             }
         }
-        if (mtp) { mtp_catch_up(committed); }
+        if (mtp && !mtp_done) { mtp_catch_up(committed); }
     }
 
     void snapshot(std::uint32_t s, SequenceSnapshot& out) {
