@@ -987,6 +987,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
+#pragma unroll
         for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
@@ -1002,6 +1003,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
+#pragma unroll
         for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
@@ -1233,6 +1235,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_kernel(MoeVecArgs p) {
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
+#pragma unroll
         for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
@@ -1376,6 +1379,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_rows_kernel(MoeVecArgs p) 
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
+#pragma unroll
         for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
@@ -1561,6 +1565,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_rows1_kernel(MoeVecArgs p)
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
+#pragma unroll
         for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
@@ -1946,7 +1951,8 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     if (n == 0) { return; }
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
-        for (int i = threadIdx.x; i < D::kTableWords; i += blockDim.x) { table[i] = src[i]; }
+#pragma unroll
+        for (int i = threadIdx.x; i < D::kTableWords; i += kUpWarps * 32) { table[i] = src[i]; }
     }
     // Prepared inputs are read where moe_decode_prep left them, by token; else this block
     // quantizes its pairs' tokens into shared memory, by pair.
@@ -2160,6 +2166,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
     if (n > 0) {
         if constexpr (D::kTableWords > 0) {
             const std::uint32_t* src = D::table();
+#pragma unroll
             for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
         }
         // Prepared middles are read by pair where the up launches left them; else
@@ -2321,7 +2328,8 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
     }
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
-        for (int i = threadIdx.x; i < D::kTableWords; i += blockDim.x) { table[i] = src[i]; }
+#pragma unroll
+        for (int i = threadIdx.x; i < D::kTableWords; i += kDownWarps * 32) { table[i] = src[i]; }
     }
     __syncthreads();
     // Every slot's rows, a slot without pairs pointing at a served one (its loads are then
@@ -2684,7 +2692,8 @@ __launch_bounds__(256) __global__
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
-        for (int i = threadIdx.x; i < D::kTableWords; i += blockDim.x) { table[i] = src[i]; }
+#pragma unroll
+        for (int i = threadIdx.x; i < D::kTableWords; i += 256) { table[i] = src[i]; }
         __syncthreads();
     }
     const int slices          = k / 32;

@@ -2262,3 +2262,47 @@ base 137.7、137.6、135.4、136.9（均 136.9）vs new 139.9、140.2、140.6、
 kvmem 关烟测（max-new 64）140.3 tok/s；`ninfer_argmax_test` OK、`ninfer_qsa_indexer_test` PASS、
 `ninfer_sparse_attention_test` PASS。剩余：proposal head 2×184 µs ≈ 825 GB/s 的读带宽地板，
 MTP 层 kernel 链再往下只能靠把 MoE/hc 链融合成更少 kernel（当前各链已无重复读，收益 ≤ 1%）。
+
+### 12.41 verify 前向的账簿与 IQ 共享查表加载（2026-12-16，+2.1%）
+
+verify 前向占一轮 ~17 ms 的 ~12 ms（§12.36），是解码第一大块。node 粒度 trace（16K 格，max-new 24，
+draft 2，`perf-run/nxt2_*` / `tbl_*`）按层拆开：一层 ~300 µs 基本就是各 kernel 时长之和，没有大块空洞
+（kernel 间 gap 仅 ~1 µs/个）：
+
+| 段 | 每层 µs | 构成（T=3 列） |
+|---|---|---|
+| attention / GDN | ~149–165 | `vec::jobs_kernel<Q4_K,3>` ~42（qkv/z/a/b 多产物一发射）、`jobs<Q8_0>` 10.7、`causal_conv1d` 4.1、`recurrent_record` 13.3、`rmsnorm` 4.4、`quantize_vector` 2.7、`vec::kernel<Q4_K>` 14.8、`hc_norm/down/up` 两条链 ×~26 |
+| router | 17.4 | `moe_route_logits`，grid 65 CTA（<80 SM），4 warp/CTA |
+| routed MoE | 95.6 关键路径 | `moe_decode_up`（IQ1_S / IQ1_M / IQ2_XXS，grid 64×24）48.6 + `moe_decode_down`（IQ2_XXS/IQ2_XS，grid 32×24）47.0；prep 15.7 与路由并行 |
+| shared expert | 22.4 + 26.3 | Q5_K `moe_decode_up`（grid 64×3，仅 slot0 干活）/ `down`；体量小但 grid 窄，40 个 CTA 在 routed 的 1536 个 CTA 之后才拿到 SM：v 晚 39.6 µs 起步、比 routed down 晚 ~16.5 µs 收尾，`decode_store` 等它 |
+| store | 2.2 | `decode_store` |
+
+即整个 verify 是 **40 层 × ~26 个小 T（T=3）kernel 的延迟/吞吐账**：routed MoE 与 dense GEMV 的寄存器
+用量 128/线程（4 blocks/SM，25% 占用）是其设计（ILP 换占用，已按 V100 profile 校准），有效带宽
+150–450 GB/s，离 825 GB/s 的 dense 地板还远，但差额来自小 T 下的 IQ 解码与固定开销，不是单纯带宽。
+**三处候选**（先便宜后贵）：
+
+- **side stream 最高优先级（零，退回）**：把 `rank.side.stream` 建为 `cudaStreamCreateWithPriority`
+  greatest（临时 `NINFER_SIDE_PRIORITY`）：trace 中 shared up 仍晚 routed up 39.7 µs 起步（图内节点的
+  block 调度不吃 stream 优先级），A/B 139.98 vs 139.08（均 139.1，+0.6% 噪声内）→ 退回。
+- **shared expert 的 up 挪到 `decode_open` 预跑（零，退回）**：`moe_experts_gguf.cu` 里 `run_shared_up`
+  原只在 tensor-core 形态于 open 期间（路由前）跑，普通 decode 形态放到 `decode_begin` 的 side stream。
+  放开到全形态后 trace 证实 shared_up 由“晚 routed up 39.6 µs”变为“早 2.0 µs”，store 等 shared 的
+  16.5 µs 降到 3.2 µs；但共享专家 20 µs 的算力只是移到与 routed up 完全重叠，routed up 中位从 48.6
+  涨到 58.8 µs（GPU 总工作量不变，只是重叠方式变了），层周期 303 vs 311 µs，A/B 139.05 vs 138.9
+  （4 对交替）→ 净零，退回。**MoE 段是工作量之和守恒**：重排只搬 7 µs 的尾巴，不能省总时间。
+- **IQ 共享查表加载 unroll（+2.1%，保留）**：带 decoder 查表的类型（IQ1_S/IQ1_M 2048 word、IQ2_XXS/XS
+  512/1024、IQ3_* 等）每个 CTA 要把 `D::table()` 拷进 shared；`moe_decode_up/down(_rows)` 的循环步长
+  写的是运行期 `blockDim.x`，IQ1_S 每线程 16 次加载是**串行发射**的（无 `#pragma unroll`，循环上界被
+  运行期步长挡住），每块多等 ~2 µs；routed up 一层 1536 块 × 5 波。改成编译期步长
+  （`kVecWarps*32` / `kUpWarps*32` / `kDownWarps*32` / 256）+ `#pragma unroll`，共 9 处
+  （`ggml_bridge_vec.cuh` 的 `kernel`/`jobs_kernel`/`moe_kernel`/`moe_rows*`/`moe_decode_up/down/down_rows`/
+  `slice_dequantize`）。trace：IQ1_S routed up 中位 **48.6→42.7 µs**（×24 层），`jobs_kernel`/`vec::kernel`
+  的中位 42.1→40.4、25.5→23.6，层周期 310.8→298.3 µs。16K 格 max-new 384 A/B（同 build-id 轮换 DLL，
+  4 对）：HEAD 135.0、138.7、138.7、137.4（均 137.5）vs unroll 141.9、139.3、140.0、140.5（均 **140.4**）
+  → **+2.1%**（去掉首对 135.0/141.9 为 +1.6%）。**验收**：16K max-new 64 stdout 与 HEAD 逐字节相同；
+  `ninfer_moe_experts_gguf_test` OK；kvmem 关烟测 146.2 tok/s。
+
+剩下的 verify 大头只有两类：routed MoE（IQ1_S/IQ2_XXS 96 µs/层，25% 占用、小 T GEMV）与 dense/hc 链
+（~150 µs/层，kernel 数多）；再要显著降只能改写 MoE 解码 kernel 或把层内 kernel 融合，属独立工程。
+另：`--draft-tokens 3`（4 列 verify）每轮多摊薄一次权重读，仍是最大的“免 kernel”杠杆（§12.36 +4%）。
