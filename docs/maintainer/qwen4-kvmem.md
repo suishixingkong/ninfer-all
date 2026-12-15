@@ -2126,3 +2126,50 @@ fold 166 + 各层 append + MTP pass）在 commit 返回后与 draft 的主机发
 **验收**：kvmem 开/关两格 max-new 64，`NINFER_COMMIT_GRAPH=1/0` 输出逐行相同；65K 针格（prompt 63,121，
 针 50,497，窗 32,768，档 65,536，召回 65,536，max-new 96）**HIT**；512K 针格（prompt 515,742，针 489,955，
 窗 8,192，档 524,288，召回 8,192，shortlist auto）**HIT**（`perf-run/needle512k_cg.log`）。
+
+### 12.38 ③ draft 在 kvmem 下每步一图 + commit staging 拆分（2026-12-15，+3.7%）
+
+§12.35/§12.36 的 ③：draft 的 2.0–2.6 ms 主机时间被当作"已是 MTP 两步前向的 GPU 时间"。临时账本
+（`NINFER_DRAFT_TIME`，已退）推翻了这一点：**kvmem 开时 draft 整条走 eager**——`draft()` 的图判据带
+`!kv_archive.enabled()`，因为 `qsa_part` 里的归档拷贝按位置在主机构造、不能进 capture。实测（16K 格，
+max-new 64，graph=0）：`launch` 1.46 ms（两遍 MTP 层 eager 发射，约 120 个小 kernel × WDDM ~10 µs）、
+`front` 0.47 ms（其中 `stage_mtp` 等 `mtp_staged` 占 0.20–0.43 ms）、收尾 `wait` 0.30 ms。两处都真实：
+
+- **draft 图化 + 归档 prologue**（`src/models/qwen4_exp/executor.cpp`）：
+  - `draft()` 的图判据允许 `kv_archive` 开：`!kv_archive.enabled() || pool_pages == 0 ||
+    drafting.front()->recall.full()`。满池时 MTP 层单 token 的 pass-1 names 本来就跳过（`name_pages`
+    的 `!(n == 1 && recall.full())`），所以捕获的图不需要 read-back epilogue；池未满（或不靠池）时
+    保留 eager，eager 与图路径的召回/名字语义保持逐位一致。诊断/传输路径（`kv_verify_transfers`、
+    `kv_track_*`）仍走 eager。`NINFER_DRAFT_GRAPH=0` 是 A/B 杠杆。
+  - 捕获期间置 `graph_body=true`，`qsa_part` 因而跳过 `archive_evicted`/`evict_mtp_once` 与内联
+    names；每步的归档拷贝改由主机在图外（capture/instantiate 之后、launch 之前）按
+    `first = position - 1 + i` 调用 `archive_evicted(sequence.mtp, ...)` + `evict_mtp_once`，顺序与
+    eager 的 `!graph_body` 分支一致（prologue）。
+  - 归档开启时整链改走 **每步一张图**（`step_graphs`/`sampled_step_graphs`），每步有自己位置相关的
+    prologue（prologue 只在 `run` 时调用，首次 eager 跑仍由 `qsa_part` 自己做归档）；非归档保持原
+    来的整链图（`draft_graphs`）。全层 2 步 = 2 次 `cudaGraphLaunch`。
+- **commit 图的 staging 拆分**：§12.37 在 commit 图发射后记的 `mtp_staged` 要等**整条 commit 图**
+  跑完才触发，而 draft 的 `stage_mtp` 正等这个事件来复用 pinned staging——于是 draft 前端被 commit 图
+  尾部卡 0.2–0.4 ms。给 commit 图独立的 `mtp_commit_staging` + `mtp_commit_staged`（`fill_mtp_staging`/
+  `upload_mtp_staging` 捕获的上传节点读它；`stage_mtp` 仍用 draft 的 `mtp_staging`/`mtp_staged`），
+  两者互不等：draft 的 `stagewait` 从 0.2–0.4 ms 降到 ~44 µs。（试过把 `cudaEventRecord` 放进 commit
+  图体当 event record node，运行期 `cudaEventWait` 报 `cudaErrorInvalidValue`，已撤回。）
+
+**实测**（V100-16GB，UD-IQ1_S，`--spec mtp --draft-tokens 2`，温度 0）：
+
+| 格 | `NINFER_DRAFT_GRAPH=0`（eager） | `=1`（默认，每步图） | 变化 |
+|---|---|---|---|
+| 16K，budget 4096 / arc 8192 / rec 8192 / shortlist off，max-new 384（4 对交替） | 129.7、128.7、128.6、127.9（均 128.7） | 132.9、133.6、133.5、133.7（均 **133.4**） | **+3.7%** |
+| 65K，budget 32768 / arc 65536 / rec 8192 / shortlist auto，max-new 128（2 对） | 108.2、108.0（均 108.1） | 109.3、110.3（均 **109.8**） | +1.6%，预填 2.09k 不变 |
+
+draft 主机账本（临时打点，同一二进制，16K 格）：图臂 `front≈100 µs / launch≈176 µs / wait≈1.5 ms /
+total≈1.85 ms`；eager 臂（拆分 staging 后）`front≈100 / launch≈1.27 ms / wait≈0.73 ms / total≈2.12 ms`；
+改前 `front≈470 / launch≈1.46 ms / wait≈0.30 ms / total≈2.2–2.3 ms`。图臂的 wait 变长是因为 GPU 不再被
+主机发射拖住；净省下的是 draft 返回前的全部时间（~0.3 ms/轮），且 commit 图的尾部可与 draft 前端
+重叠。draft 两步本身的 GPU 时间（~1.5 ms）未变，仍是下一层的大头（MTP 层 ~0.8 ms/步）。
+
+**验收**：16K 格 max-new 64、kvmem 开/关两格，`NINFER_DRAFT_GRAPH=1/0` 输出逐行相同；65K 格
+rec 65536/arc 65536（池未满→eager 门）max-new 64 输出逐行相同；65K 针格（63,121 prompt，针
+50,497，win 32,768，arc 65,536，rec 8,192，shortlist auto，满池走 draft 图）**HIT**，预填 2.09k /
+解码 109.7；512K 针格（515,742 prompt，针 489,955，win 8,192，arc 524,288，rec 8,192，shortlist auto）
+**HIT**，预填 1.59k / 解码 72.6，361 s（`perf-run/needle512k_dg.log`）。

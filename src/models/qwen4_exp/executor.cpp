@@ -1324,10 +1324,14 @@ struct Executor::Impl {
     DeviceBuffer mtp_ids, mtp_positions, mtp_rope, mtp_axes, mtp_scatter, ngram_prefetch_tokens;
     DeviceBuffer mtp_logprobs;
     std::unique_ptr<PinnedHostBuffer> mtp_staging;
+    // The commit graph's own staging: its captured upload nodes read this buffer, separate from
+    // the draft/eager `mtp_staging`, so a draft's stage_mtp does not wait for the commit graph.
+    std::unique_ptr<PinnedHostBuffer> mtp_commit_staging;
     // A sampled chain's samplers [sequences] and keys [draft_tokens][rows], and their staging.
     DeviceBuffer mtp_draft_configs, mtp_draft_keys;
     std::unique_ptr<PinnedHostBuffer> mtp_draft_staging;
-    cudaEvent_t mtp_staged       = nullptr;
+    cudaEvent_t mtp_staged        = nullptr;
+    cudaEvent_t mtp_commit_staged = nullptr;
     std::uint32_t mtp_routes     = 0; // MTP route pairs recorded for the expert cache
     // While a draft chain is captured: its replays count no routes for the expert cache (the
     // catch-up passes after a commit still do).
@@ -2032,6 +2036,10 @@ struct Executor::Impl {
             if (rank.side.fork != nullptr) { cudaEventDestroy(rank.side.fork); }
             if (rank.side.join != nullptr) { cudaEventDestroy(rank.side.join); }
             if (rank.side.stream != nullptr) { cudaStreamDestroy(rank.side.stream); }
+        }
+        if (mtp_commit_staged != nullptr) {
+            RankBinding bind(device, model.head_rank());
+            cudaEventDestroy(mtp_commit_staged);
         }
         if (mtp_staged != nullptr) {
             RankBinding bind(device, model.head_rank());
@@ -5044,7 +5052,8 @@ struct Executor::Impl {
             mtp_rope      = DeviceBuffer(cells * 4);
             mtp_axes      = DeviceBuffer(cells * 3 * 4);
             mtp_scatter   = DeviceBuffer(cells * 4);
-            mtp_staging   = std::make_unique<PinnedHostBuffer>(cells * 7 * 4);
+            mtp_staging        = std::make_unique<PinnedHostBuffer>(cells * 7 * 4);
+            mtp_commit_staging = std::make_unique<PinnedHostBuffer>(cells * 7 * 4);
             if (options.draft_min_p > 0) {
                 mtp_logprobs =
                     DeviceBuffer(std::uint64_t(options.draft_tokens) * options.sequences * 4);
@@ -5059,6 +5068,7 @@ struct Executor::Impl {
                 mtp_draft_staging = std::make_unique<PinnedHostBuffer>(config_bytes + key_bytes);
             }
             CUDA_CHECK(cudaEventCreateWithFlags(&mtp_staged, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&mtp_commit_staged, cudaEventDisableTiming));
         }
         if (table && options.ngram_read.residency != NgramResidency::Ram) {
             draft_prefetch = std::make_unique<NgramDraftPrefetch>(
@@ -10770,17 +10780,42 @@ struct Executor::Impl {
         // Tokens and positions stay in the staged buffers. Native hybrid experts use the same
         // captured exchange as text decode; GGUF host experts replay too, without counting the
         // draft steps' routes. A chain or step of one sequence runs from its shape's graph
-        // (PassGraphs). Under tensor parallelism the MTP block runs on rank 0 alone. A draft's
-        // body reaches qsa_part, whose archive copies are host-scheduled per call: an archiving
-        // run drafts eagerly (the text pass's own graphs take the prologue/epilogue split).
-        const bool graph  = options.cuda_graphs && b == 1 &&
-                            (device.size() == 1 || tensor()) && !stream &&
-                            !kv_archive.enabled();
-        const auto replay = [&](PassGraphs& shape, const auto& body) {
+        // (PassGraphs). Under tensor parallelism the MTP block runs on rank 0 alone. With the
+        // archive on, a step's archive copies are host-scheduled before its graph (the prologue
+        // below, the same split a decode/verify pass takes); the body skips them under
+        // `graph_body`, and the MTP layer's names are skipped by a pool with every slot held, so
+        // the graph needs no read-back epilogue. A pool still filling drafts eagerly (docs
+        // §12.38).
+        const char* draft_graph_env = std::getenv("NINFER_DRAFT_GRAPH");
+        const bool draft_graph_on   = draft_graph_env == nullptr || std::atoi(draft_graph_env) != 0;
+        const bool draft_pool_full  = drafting.front()->recall.full();
+        const bool graph =
+            options.cuda_graphs && draft_graph_on && b == 1 &&
+            (device.size() == 1 || tensor()) && !stream &&
+            !options.kv_verify_transfers &&
+            options.kv_track_block_last < options.kv_track_block_first &&
+            (!kv_archive.enabled() || pool_pages == 0 || draft_pool_full);
+        // The host-scheduled archive work of a captured step `i`: the pages the MTP layer's
+        // append at its cell pushes out of the window are copied before the graph reads/writes
+        // the ring; `qsa_part` skips these calls while `graph_body` is set. Mirrors the eager
+        // call's order (archive_evicted then evict_mtp_once).
+        const auto prologue = [&](std::size_t i) {
+            if (!kv_archive.enabled()) { return; }
+            SequenceState& sequence = *drafting.front();
+            RankBinding bind(device, model.head_rank());
+            RankState& head            = ranks[model.head_rank()];
+            const std::uint32_t first  = sequence.position - 1 + static_cast<std::uint32_t>(i);
+            archive_evicted(sequence, sequence.mtp, head,
+                            [&](std::size_t q) { return sequence.mtp.kv[q].p; }, first, 1);
+            evict_mtp_once(sequence, first, 1);
+        };
+        const auto replay = [&](PassGraphs& shape, std::size_t step_index, const auto& body) {
             const bool run = graph && (!shape.graphs.empty() || shape.runs++ > 0);
             if (run && (shape.graphs.empty() || shape.sequence != drafting.front())) {
                 DecodeGraphDefinition definition;
+                const bool saved_graph_body = graph_body;
                 capturing_draft = true;
+                graph_body      = kv_archive.enabled();
                 try {
                     definition.capture(rank.stream, [&] {
                         const pdl::ArchScope dependents;
@@ -10788,9 +10823,11 @@ struct Executor::Impl {
                     });
                 } catch (...) {
                     capturing_draft = false;
+                    graph_body      = saved_graph_body;
                     throw;
                 }
                 capturing_draft = false;
+                graph_body      = saved_graph_body;
                 if (shape.graphs.empty()) {
                     shape.graphs.emplace_back().instantiate(definition);
                 } else {
@@ -10799,6 +10836,9 @@ struct Executor::Impl {
                 shape.sequence = drafting.front();
             }
             if (run) {
+                // Queued on the stream ahead of the graph launch (after its capture, outside
+                // it): position-dependent addresses, so never captured.
+                prologue(step_index);
                 shape.graphs.front().launch(rank.stream);
             } else {
                 body();
@@ -10810,13 +10850,24 @@ struct Executor::Impl {
         std::vector<std::uint32_t> lengths(b, static_cast<std::uint32_t>(k));
         std::size_t ran = k;
         if (confidence == nullptr || extents.empty()) {
-            replay((sampled ? sampled_draft_graphs : draft_graphs).at(k), [&] {
+            if (kv_archive.enabled()) {
+                // With the archive each step's graph needs its own host prologue (position
+                // dependent archive copies), so the chain runs as per-step graphs.
                 for (std::size_t i = 0; i < k; ++i) {
-                    step(i);
+                    replay((sampled ? sampled_step_graphs : step_graphs).at(i), i,
+                           [&] { step(i); });
                     prefetch(i);
                 }
                 if (draft_prefetch) { draft_prefetch->join(rank.stream); }
-            });
+            } else {
+                replay((sampled ? sampled_draft_graphs : draft_graphs).at(k), 0, [&] {
+                    for (std::size_t i = 0; i < k; ++i) {
+                        step(i);
+                        prefetch(i);
+                    }
+                    if (draft_prefetch) { draft_prefetch->join(rank.stream); }
+                });
+            }
             // The expert cache takes the last verification's routes while the device drafts; the
             // table uploads it queues follow the draft on the stream, before the next pass.
             settle_routes();
@@ -10827,7 +10878,8 @@ struct Executor::Impl {
             const float floor = std::log(options.draft_min_p);
             std::vector<char> open(b, 1);
             for (std::size_t i = 0; i < k; ++i) {
-                replay((sampled ? sampled_step_graphs : step_graphs).at(i), [&] { step(i); });
+                replay((sampled ? sampled_step_graphs : step_graphs).at(i), i,
+                       [&] { step(i); });
                 prefetch(i);
                 CUDA_CHECK(cudaMemcpyAsync(logprobs + i * b, confidence + i * b,
                                            b * sizeof(float), cudaMemcpyDeviceToHost, rank.stream));
@@ -10965,8 +11017,8 @@ struct Executor::Impl {
     // Writes an MTP catch-up plan into the pinned staging buffer stage_mtp's layout names, after
     // the previous upload has been read.
     void fill_mtp_staging(const MtpCatchUpPlan& plan) {
-        CUDA_CHECK(ninfer::wait_for_event(mtp_staged));
-        auto* host                 = static_cast<std::int32_t*>(mtp_staging->data());
+        CUDA_CHECK(ninfer::wait_for_event(mtp_commit_staged));
+        auto* host                 = static_cast<std::int32_t*>(mtp_commit_staging->data());
         const std::size_t capacity = mtp_ids.bytes / 4;
         const auto put = [&](std::size_t at, std::span<const std::int32_t> values) {
             if (!values.empty()) { std::memcpy(host + at, values.data(), values.size() * 4); }
@@ -10982,7 +11034,7 @@ struct Executor::Impl {
     // (the sizes are the captured shape's).
     void upload_mtp_staging(std::int32_t n) {
         RankState& rank                 = ranks[model.head_rank()];
-        auto* host                      = static_cast<std::int32_t*>(mtp_staging->data());
+        auto* host                      = static_cast<std::int32_t*>(mtp_commit_staging->data());
         const std::size_t capacity      = mtp_ids.bytes / 4;
         const std::size_t bytes         = std::size_t(n) * 4;
         CUDA_CHECK(cudaMemcpyAsync(mtp_ids.p, host, bytes, cudaMemcpyHostToDevice, rank.stream));
@@ -11203,8 +11255,9 @@ struct Executor::Impl {
                         graph->ready = true;
                     }
                     graph->graph.launch(rank.stream);
-                    // The pinned staging is free once the graph's uploads have been read.
-                    CUDA_CHECK(cudaEventRecord(mtp_staged, rank.stream));
+                    // The commit staging is free once this graph's uploads have read it; only a
+                    // later commit's fill waits this event (never a draft's stage_mtp).
+                    CUDA_CHECK(cudaEventRecord(mtp_commit_staged, rank.stream));
                     if (kv_archive.enabled() && pool_pages != 0 && rank.selected_named != nullptr &&
                         !(part.count == 1 && pool_full)) {
                         mtp_recall_pending  = true;
