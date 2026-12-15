@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cstdint>
@@ -25,5 +26,16 @@ void argmax(const Tensor& logits, Tensor& out, std::int32_t valid_rows, cudaStre
 // Requires 2 <= valid_rows <= physical_rows. Inputs and outputs must not overlap. No workspace.
 void argmax_top2(const Tensor& logits, Tensor& first, Tensor& second,
                  std::int32_t valid_rows, cudaStream_t stream);
+
+// One-pass top-two BF16 argmax with the winning rows mapped through `id_map` (null means the
+// row itself) into public ids: first[t] = id_map[row] of the best row and, when `second` is not
+// null, second[t] = id_map[row] of the runner-up excluding that row. Ties order by lower row.
+// Same tie/domain rules as argmax_top2; `second` only requires valid_rows >= 2. `workspace` holds
+// the tile partials; `argmax_top2_remap_workspace_bytes` is its capacity for a call.
+[[nodiscard]] std::size_t argmax_top2_remap_workspace_bytes(std::int32_t valid_rows,
+                                                            std::int32_t tokens);
+void argmax_top2_remap(const Tensor& logits, Tensor& first, Tensor* second,
+                       const std::int32_t* id_map, std::int32_t valid_rows,
+                       WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops

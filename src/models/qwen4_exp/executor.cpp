@@ -2848,6 +2848,11 @@ struct Executor::Impl {
                  mtp->proposal ? projection_workspace(*mtp->proposal,
                                                       static_cast<std::int32_t>(max_logit_rows))
                                : 0,
+                 // The proposal head's fused top-two/remap tile partials, one sequence a column.
+                 mtp->proposal ? ops::argmax_top2_remap_workspace_bytes(
+                                     mtp->proposal_rows,
+                                     static_cast<std::int32_t>(options.sequences))
+                               : 0,
                  // A sampled draft step's sampler, beside the step's argmax pair for the prefetch;
                  // with a proposal head, beside its logits spread over the public tokens.
                  options.sampled_drafts
@@ -2857,6 +2862,10 @@ struct Executor::Impl {
                            2 * round_up(std::uint64_t(options.sequences) * 4) +
                            (mtp->proposal ? round_up(std::uint64_t(options.sequences) *
                                                      model.resources().public_token_count * 4)
+                                          : 0) +
+                           (mtp->proposal ? ops::argmax_top2_remap_workspace_bytes(
+                                                mtp->proposal_rows,
+                                                static_cast<std::int32_t>(options.sequences))
                                           : 0)
                      : 0});
         }
@@ -10456,18 +10465,27 @@ struct Executor::Impl {
         Tensor subset(rank.logits, DType::BF16, {rows, n});
         project(*mtp->proposal, mixed, subset, ws, s);
         auto scope = ws.scope();
+        // A logprob over the shortlist reads the winning shortlist row, so that path keeps the raw
+        // argmax and the two later remaps; every other path selects and maps in one pass pair.
+        const bool raw_logprobs = logprobs != nullptr && sampled_step < 0;
         if (second) {
             Tensor alternative(second, DType::I32, {n});
-            ops::argmax_top2(subset, tokens, alternative, rows, s);
-            ops::proposal_remap_token_ids(alternative, ids, rows, s);
-        } else {
+            if (raw_logprobs) {
+                ops::argmax_top2(subset, tokens, alternative, rows, s);
+                ops::proposal_remap_token_ids(alternative, ids, rows, s);
+            } else {
+                ops::argmax_top2_remap(subset, tokens, &alternative, ids, rows, ws, s);
+            }
+        } else if (raw_logprobs) {
             ops::argmax(subset, tokens, rows, s);
+        } else {
+            ops::argmax_top2_remap(subset, tokens, nullptr, ids, rows, ws, s);
         }
         Tensor probabilities(logprobs, DType::FP32, {n});
-        if (logprobs && sampled_step < 0) {
+        if (raw_logprobs) {
             ops::target_logprobs(subset, tokens, rows, probabilities, s);
+            ops::proposal_remap_token_ids(tokens, ids, rows, s);
         }
-        ops::proposal_remap_token_ids(tokens, ids, rows, s);
         if (sampled_step < 0) { return; }
         const auto* configs = static_cast<const ops::SamplingConfig*>(mtp_draft_configs.p);
         Tensor expanded     = ws.alloc(DType::FP32, {domain, n});

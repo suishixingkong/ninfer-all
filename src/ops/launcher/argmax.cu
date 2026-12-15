@@ -90,6 +90,42 @@ void argmax_second_launch(const Tensor& logits, const Tensor& first, Tensor& sec
 
 namespace {
 
+constexpr int kTop2TileRows = 1024; // 256 threads x 4 rows
+
+template <typename Logit>
+void argmax_top2_remap_typed(const Tensor& logits, Tensor& first, Tensor* second,
+                             const std::int32_t* id_map, std::int32_t valid_rows, void* partial,
+                             cudaStream_t stream) {
+    const std::int32_t physical_rows = logits.ne[0];
+    const std::int32_t t_count       = logits.ne[1];
+    if (t_count == 0) { return; }
+    const std::int32_t tiles = div_up(valid_rows, kTop2TileRows);
+    const dim3 tiles_grid(static_cast<unsigned>(tiles), static_cast<unsigned>(t_count));
+    argmax_top2_tiles_kernel<Logit><<<tiles_grid, 256, 0, stream>>>(
+        static_cast<const Logit*>(logits.data), static_cast<float*>(partial), valid_rows,
+        physical_rows, tiles);
+    CUDA_CHECK(cudaGetLastError());
+    argmax_top2_reduce_kernel<<<static_cast<unsigned>(t_count), 256, 0, stream>>>(
+        static_cast<const float*>(partial), tiles, id_map, static_cast<std::int32_t*>(first.data),
+        second != nullptr ? static_cast<std::int32_t*>(second->data) : nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void argmax_top2_remap_launch(const Tensor& logits, Tensor& first, Tensor* second,
+                              const std::int32_t* id_map, std::int32_t valid_rows, void* partial,
+                              cudaStream_t stream) {
+    if (logits.dtype == DType::FP32) {
+        argmax_top2_remap_typed<float>(logits, first, second, id_map, valid_rows, partial, stream);
+        return;
+    }
+    argmax_top2_remap_typed<__nv_bfloat16>(logits, first, second, id_map, valid_rows, partial,
+                                           stream);
+}
+
+namespace {
+
 template <typename Logit>
 void argmax_tiled_atomic_launch(const Tensor& logits, Tensor& out, std::int32_t valid_rows,
                                 int block, cudaStream_t stream) {

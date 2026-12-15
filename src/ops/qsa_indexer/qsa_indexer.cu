@@ -180,6 +180,47 @@ __global__ void qsa_tail_kernel(const __nv_bfloat16* __restrict__ projection,
     }
 }
 
+// One-token calls complete at most one block and leave at most the same token's tail: one CTA of
+// 128 threads does both, the pool row first (it reads the tail slots the call leaves behind only
+// when no block completes, where the tail write is empty) and then the incomplete block's tail.
+// The separate launches cost a kernel's launch/teardown between them on a token's step.
+template <bool Yarn>
+__global__ void __launch_bounds__(kHeadDim)
+    qsa_pool_tail_kernel(const __nv_bfloat16* __restrict__ projection,
+                         const int* __restrict__ first, DirectWeight key_norm, float eps,
+                         bool unit_offset, float* __restrict__ tail, int capacity,
+                         float* __restrict__ pooled, const QsaRope rope, KvWindow window) {
+    __shared__ float row[kHeadDim];
+    __shared__ float reduce[4];
+    const int first_position = *first;
+    const int block          = first_position / kBlock;
+    const int d              = threadIdx.x;
+    if (block < (first_position + 1) / kBlock) {
+        const int slot = window.enabled() ? window.block(block, kPageBlocks) : block;
+        float sum      = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kBlock; ++i) {
+            const int position = block * kBlock + i;
+            sum += position < first_position
+                       ? tail[(position % kBlock) * kHeadDim + d]
+                       : __bfloat162float(
+                             projection[static_cast<std::int64_t>(position - first_position) *
+                                            kProjection +
+                                        kHeads * kHeadDim + d]);
+        }
+        row[d] = sum * 0.25f;
+        __syncthreads();
+        norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
+        pooled[static_cast<std::int64_t>(slot) * kHeadDim + d] = row[d];
+    }
+    __syncthreads();
+    // Unless the token completes its block, it joins the incomplete block's tail (slot 0..3).
+    if (first_position % kBlock != kBlock - 1) {
+        tail[(first_position % kBlock) * kHeadDim + d] =
+            __bfloat162float(projection[kHeads * kHeadDim + d]);
+    }
+}
+
 // Orderable key of a non-negative or negative float: larger floats give larger keys.
 __device__ __forceinline__ unsigned order_key(float value) {
     const unsigned bits = __float_as_uint(value);
@@ -880,29 +921,106 @@ __global__ void qsa_shortlist_unmap_kernel(const std::int32_t* __restrict__ row_
     *slot           = row_map[*slot];
 }
 
-// The query's selection by one CTA: every block when at most 512 are visible.
+// The query's selection by one CTA: every block when at most 512 are visible. `staged` holds the
+// row's keys in shared memory when the caller copied them there (`staged` non-null, `blocks` at
+// most kPartBlocks): the radix passes then read shared memory instead of a single CTA's repeated
+// dependent global loads (19.6 us at 3,328 blocks before staging).
 __device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, int blocks,
                                            int* __restrict__ out, int* __restrict__ count,
-                                           RadixSelectStorage& storage) {
+                                           RadixSelectStorage& storage,
+                                           const unsigned* __restrict__ staged) {
     const int tid = threadIdx.x;
     if (blocks <= kTopBlocks) {
         for (int b = tid; b < blocks; b += kThreads) out[b] = b;
         if (tid == 0) *count = blocks;
         return;
     }
-    const auto key_at = [keys](int b, bool& valid) {
-        // A row the call could not read holds kUnreadable (qsa_score_kernel's gate): it is no
-        // candidate at all, so the selection neither ranks nor counts it. A wide row -- a ring plus
-        // a pool past it, or an archive -- is scanned whole and leaves its unreadable rows out here.
-        valid = keys[b] != kUnreadable;
-        return keys[b];
+    const auto run = [&](const auto& key_at) {
+        unsigned threshold = 0;
+        int keep_equal     = 0;
+        radix_select_threshold<kThreads>(key_at, blocks, kTopBlocks, storage, threshold,
+                                         keep_equal);
+        const int taken = radix_select_compact<kThreads>(
+            key_at, blocks, threshold, keep_equal, storage,
+            [out](int b, int slot) { out[slot] = b; });
+        if (tid == 0) *count = taken;
     };
-    unsigned threshold = 0;
-    int keep_equal     = 0;
-    radix_select_threshold<kThreads>(key_at, blocks, kTopBlocks, storage, threshold, keep_equal);
-    const int taken = radix_select_compact<kThreads>(key_at, blocks, threshold, keep_equal, storage,
-                                                     [out](int b, int slot) { out[slot] = b; });
-    if (tid == 0) *count = taken;
+    if (staged != nullptr) {
+        run([staged](int b, bool& valid) {
+            valid = staged[b] != kUnreadable;
+            return staged[b];
+        });
+    } else {
+        run([keys](int b, bool& valid) {
+            // A row the call could not read holds kUnreadable (qsa_score_kernel's gate): it is no
+            // candidate at all, so the selection neither ranks nor counts it. A wide row -- a ring
+            // plus a pool past it, or an archive -- is scanned whole and leaves its unreadable rows
+            // out here.
+            valid = keys[b] != kUnreadable;
+            return keys[b];
+        });
+    }
+}
+
+// The 512-element bitonic network of the ordering and window-block steps, one value a thread in
+// registers: compare-exchanges at distances below 32 run on warp shuffles, the ten stages at 32
+// and above exchange through shared memory. Every comparison keeps the network's direction and
+// tie rule bit for bit, and replaces 45 block barriers with twenty.
+// Sorts `(score, row)` descending by score and then ascending by row, each thread one element.
+__device__ __forceinline__ void bitonic_sort_scored_512(unsigned& score, int& row,
+                                                        unsigned* __restrict__ sscore,
+                                                        int* __restrict__ srow) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    for (int k = 2; k <= kTopBlocks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            unsigned other_score;
+            int other_row;
+            if (j < 32) {
+                other_score = __shfl_xor_sync(0xffffffffu, score, j);
+                other_row   = __shfl_xor_sync(0xffffffffu, row, j);
+            } else {
+                __syncthreads();
+                sscore[tid] = score;
+                srow[tid]   = row;
+                __syncthreads();
+                other_score = sscore[tid ^ j];
+                other_row   = srow[tid ^ j];
+            }
+            const bool pref = score != other_score ? score > other_score : row < other_row;
+            const bool up   = (tid & k) == 0;
+            const bool low  = (tid & j) == 0;
+            const bool keep = low ? (pref == up) : (pref != up);
+            if (!keep) {
+                score = other_score;
+                row   = other_row;
+            }
+            (void)lane;
+        }
+    }
+}
+
+// Sorts `value` ascending, each thread one element.
+__device__ __forceinline__ void bitonic_sort_int_512(int& value, int* __restrict__ scratch) {
+    const int tid = threadIdx.x;
+    for (int k = 2; k <= kTopBlocks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int other;
+            if (j < 32) {
+                other = __shfl_xor_sync(0xffffffffu, value, j);
+            } else {
+                __syncthreads();
+                scratch[tid] = value;
+                __syncthreads();
+                other = scratch[tid ^ j];
+            }
+            const bool pref = value < other;
+            const bool up   = (tid & k) == 0;
+            const bool low  = (tid & j) == 0;
+            const bool keep = low ? (pref == up) : (pref != up);
+            if (!keep) { value = other; }
+        }
+    }
 }
 
 // The selection's rows, best first: a recall fills its pool in the order the rows come, and the
@@ -912,38 +1030,17 @@ __device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, in
 __global__ void __launch_bounds__(kTopBlocks)
     qsa_order_selected_kernel(const unsigned* __restrict__ keys_workspace, int capacity,
                               int* __restrict__ selected, const int* __restrict__ counts) {
-    __shared__ int rows[kTopBlocks];
-    __shared__ unsigned scores[kTopBlocks];
-    const int t        = blockIdx.x;
-    int* out           = selected + static_cast<std::int64_t>(t) * kTopBlocks;
-    const int n        = counts[t];
+    __shared__ int srow[kTopBlocks];
+    __shared__ unsigned sscore[kTopBlocks];
+    const int t          = blockIdx.x;
+    int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    const int n          = counts[t];
     const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
-    const int tid      = threadIdx.x;
-    rows[tid]          = tid < n ? out[tid] : 0x7fffffff;
-    scores[tid]        = tid < n ? keys[out[tid]] : 0u;
-    __syncthreads();
-    for (int k = 2; k <= kTopBlocks; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int partner = tid ^ j;
-            if (partner > tid) {
-                const bool up = (tid & k) == 0;
-                const bool a_first =
-                    scores[tid] != scores[partner]
-                        ? scores[tid] > scores[partner]
-                        : rows[tid] < rows[partner];
-                if (a_first != up) {
-                    const int row = rows[tid];
-                    rows[tid]     = rows[partner];
-                    rows[partner] = row;
-                    const unsigned score = scores[tid];
-                    scores[tid]          = scores[partner];
-                    scores[partner]      = score;
-                }
-            }
-            __syncthreads();
-        }
-    }
-    if (tid < n) { out[tid] = rows[tid]; }
+    const int tid        = threadIdx.x;
+    int row              = tid < n ? out[tid] : 0x7fffffff;
+    unsigned score       = tid < n ? keys[row] : 0u;
+    bitonic_sort_scored_512(score, row, sscore, srow);
+    if (tid < n) { out[tid] = row; }
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -951,13 +1048,21 @@ __global__ void __launch_bounds__(kThreads)
                       int capacity, int* __restrict__ selected, int* __restrict__ counts,
                       bool whole_row) {
     __shared__ RadixSelectStorage storage;
-    const int t = blockIdx.x;
+    __shared__ unsigned staged[kPartBlocks];
+    const int t          = blockIdx.x;
+    const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
     // A windowed call defines a key for every row of its pool (its gate writes kUnreadable where the
     // query may not read), so its selection scans the whole row and leaves those out; a tiled route
     // writes keys only up to the query's own block and its selection is that prefix.
     const int blocks = whole_row ? capacity : min((*first + t + 1) / kBlock, capacity);
-    select_row(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks,
-               selected + static_cast<std::int64_t>(t) * kTopBlocks, counts + t, storage);
+    const unsigned* stage = nullptr;
+    if (blocks <= kPartBlocks) {
+        for (int i = threadIdx.x; i < blocks; i += kThreads) { staged[i] = keys[i]; }
+        __syncthreads();
+        stage = staged;
+    }
+    select_row(keys, blocks, selected + static_cast<std::int64_t>(t) * kTopBlocks, counts + t,
+               storage, stage);
 }
 
 // CTA (x, y): part x of query y's visible blocks, [4096 x, 4096 x + 4096). Its best 512 (all of
@@ -972,6 +1077,7 @@ __global__ void __launch_bounds__(kThreads)
                             int* candidates, unsigned* __restrict__ done,
                             int* __restrict__ selected, int* __restrict__ counts, bool whole_row) {
     __shared__ RadixSelectStorage storage;
+    __shared__ unsigned staged[kPartBlocks];
     __shared__ bool last;
     const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
     const int blocks = whole_row ? capacity : min((*first + t + 1) / kBlock, capacity);
@@ -979,7 +1085,15 @@ __global__ void __launch_bounds__(kThreads)
     const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
     int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
     if (parts <= 1) {
-        if (part == 0) select_row(keys, blocks, out, counts + t, storage);
+        if (part == 0) {
+            const unsigned* stage = nullptr;
+            if (blocks <= kPartBlocks) {
+                for (int i = tid; i < blocks; i += kThreads) { staged[i] = keys[i]; }
+                __syncthreads();
+                stage = staged;
+            }
+            select_row(keys, blocks, out, counts + t, storage, stage);
+        }
         return;
     }
     if (part >= parts) return;
@@ -996,9 +1110,12 @@ __global__ void __launch_bounds__(kThreads)
             if (keys[lo + i] != kUnreadable) mine[i] = lo + i;
         }
     } else {
-        const auto key_at = [keys, lo](int i, bool& valid) {
-            valid = keys[lo + i] != kUnreadable;
-            return keys[lo + i];
+        for (int i = tid; i < length; i += kThreads) { staged[i] = keys[lo + i]; }
+        __syncthreads();
+        const unsigned* const stage_ptr = staged;
+        const auto key_at = [stage_ptr](int i, bool& valid) {
+            valid = stage_ptr[i] != kUnreadable;
+            return stage_ptr[i];
         };
         unsigned threshold = 0;
         int keep_equal     = 0;
@@ -1040,7 +1157,7 @@ __global__ void __launch_bounds__(kTopBlocks)
     qsa_window_blocks_kernel(const int* __restrict__ first, KvWindow window, KvArchive archive,
                              int ring_rows, int storage_pages, const int* __restrict__ table,
                              int* __restrict__ selected, int* __restrict__ counts) {
-    __shared__ int rows[kTopBlocks];
+    __shared__ int scratch[kTopBlocks];
     __shared__ int kept;
     const int t     = blockIdx.x;
     int* out        = selected + static_cast<std::int64_t>(t) * kTopBlocks;
@@ -1068,26 +1185,12 @@ __global__ void __launch_bounds__(kTopBlocks)
         }
     }
     if (block != 0x7fffffff) { atomicAdd(&kept, 1); }
-    rows[tid] = block;
     __syncthreads();
     // Bitonic sort of the 512 (the padded tail sorts last and is dropped).
-    for (int k = 2; k <= kTopBlocks; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int partner = tid ^ j;
-            if (partner > tid) {
-                const bool up = (tid & k) == 0;
-                if ((rows[tid] > rows[partner]) == up) {
-                    const int swap = rows[tid];
-                    rows[tid]      = rows[partner];
-                    rows[partner]  = swap;
-                }
-            }
-            __syncthreads();
-        }
-    }
+    bitonic_sort_int_512(block, scratch);
     // The drops and the padded tail sorted last, so the query attends to `kept` blocks.
     if (tid == 0) { counts[t] = kept; }
-    if (tid < kept) { out[tid] = rows[tid]; }
+    if (tid < kept) { out[tid] = block; }
 }
 
 void require(bool condition, const char* message) {
@@ -1211,6 +1314,16 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
     const std::int32_t tokens = projection.ne[1];
     // A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
     auto* const pool_kernel = rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>;
+    if (tokens == 1) {
+        auto* const fused = rope.scaled ? qsa_pool_tail_kernel<true> : qsa_pool_tail_kernel<false>;
+        fused<<<1, kHeadDim, 0, stream>>>(static_cast<const __nv_bfloat16*>(projection.data), first,
+                                          direct_weight(*weights.key_norm), eps,
+                                          weights.unit_offset, static_cast<float*>(tail.data),
+                                          pooled.ne[1], static_cast<float*>(pooled.data), rope,
+                                          window);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
         direct_weight(*weights.key_norm), eps, weights.unit_offset,

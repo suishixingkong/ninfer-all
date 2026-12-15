@@ -2214,3 +2214,51 @@ win32768/arc65536/shortlist auto）**HIT**，解码 113.7（前 109.7）；512K 
 rec8192/shortlist auto）**HIT**，预填 1.59k / 解码 73.2，351 s（`perf-run/needle512k_bf16log.log`）。
 kvmem 关烟测正常（16K max-new 64，133.0 tok/s）。draft 两步剩余大头：proposal head 2×183 µs 是
 读 2×151 MiB Q4_K 的带宽地板，MTP 层 ~2×300 µs 由逐层 kernel 的延迟下限构成（hc/MoE/QSA 各链已贴底）。
+
+### 12.40 贴底之后：proposal head 后处理融合与 MTP 层小 kernel（2026-12-16，+1.9%）
+
+§12.39 把两处地板量了出来：proposal head 2×183 µs 是读 2×151 MiB Q4_K 的 HBM 带宽地板
+（~825 GB/s，空读实测 ~890 GB/s，余量 ~13 µs/步），MTP 层 ~2×300 µs 是逐层 kernel 的延迟下限。
+地板本身不动，这一刀削的是围在地板周围的 kernel 与发射链（每步 ~40 个小 kernel，每个 1–20 µs）：
+
+- **sparse attention 的 split 与 merge**（`src/ops/sparse_attention/sparse_attention.cu`）：
+  `kSplitPositions = 2*kTile`→`kTile`（32），每头的 split 数 33→65（每 split 的位置减半），
+  partial 槽位从 `(t*kSplits+s)*QHeads+head` 改为按头连续的 `(t*QHeads+head)*kSplits+s`；
+  `sparse_attention_merge_kernel` 由每个 split 两次跨步串行全局读改为先把该头 65 个
+  `split_max/split_sum` 暂存 shared（`threadIdx.x < kSplits` 一次读完）、全线程扫出全局 max、再
+  一次算好 `split_weight = __expf(max - maximum)`，value 循环 `#pragma unroll 4` 顺序读连续槽。
+  trace：merge 11.35→7.99 µs/次；仅此一刀的 A/B 140.2 vs 136.5（+2.7%）。试过 `kSplitPositions =
+  kTile/2`（16，129 splits）：129.6–132.0 明显回归（每 split 固定开销），退回 32。
+- **QSA indexer 选择链**（`src/ops/qsa_indexer/qsa_indexer.cu`）：`select_row` 增加 `staged` 指针，
+  `qsa_select_kernel`/`qsa_split_select_kernel` 在 `blocks <= kPartBlocks` 时把键拷进 shared 再跑
+  radix 扫描（单 CTA 的重复依赖全局读改 shared；staging 后 `qsa_select` 仍 ~15.8 µs，瓶颈在 4×256
+  hist 前缀与 compaction 本身）；`qsa_order_selected_kernel`/`qsa_window_blocks_kernel` 的 512 元素
+  bitonic 网络改为每线程一个元素放寄存器，`j < 32` 的 compare-exchange 用 `__shfl_xor_sync`，只有
+  `j >= 32` 经 shared 交换，barrier 45→20；一步（T=1）的 `qsa_pool_kernel`+`qsa_tail_kernel`
+  合成 `qsa_pool_tail_kernel`（一个 CTA 128 线程先算完成块、再写未完成块的 tail）。trace：
+  `qsa_window_blocks` 8.1→5.4 µs，`pool+tail` 2 次发射→1（~2.7 µs）。
+- **proposal head 后处理融合**（`src/ops/kernel/argmax.cuh`、`launcher/argmax.cu`、`wrapper/argmax.cpp`、
+  `include/ninfer/ops/argmax.h`、`executor.cpp`）：新算子 `argmax_top2_remap`，两个 kernel——
+  `argmax_top2_tiles_kernel`（每 CTA 256 线程 × 4 行 = 1024 行一个 tile，线程内保持 (best, second)，
+  warp shuffle 归并，tile 结果写 `partial[(token*tiles+tile)*4]`）和 `argmax_top2_reduce_kernel`
+  （每列一个 CTA 归并 tiles，`threadIdx 0` 用 `id_map[row]` 直接把 shortlist 行映射成 public id 写
+  `first/second`）。替换旧的 `argmax_top2`（`cudaMemsetAsync`+`argmax_tiled_atomic`+
+  `argmax_second_init`+`argmax_second_kernel`）加两次 `proposal_remap_token_ids`：7 次发射→2 次，
+  logits 只读一遍，second 与 first 同趟选出，remap 无额外读回。`proposal_head()` 在无 raw-logprob
+  需求时走它（`sampled_step >= 0` 或无 logprobs）；`target_logprobs` 路径仍保留 raw argmax + remap。
+  workspace 为 `tiles × sequences × 16 B`（131072 行 = 128 tiles，~2 KB）。trace：每个 head 步
+  旧 argmax/remap 链 ~34 µs（nsys 放大）→ tiles 5.2 + reduce 4.6 µs。
+  `tests/ops/test_argmax.cpp` 增加 `argmax_top2_remap` 用例（跨 tile 的次优、平局取小行、行域截断、
+  id_map 映射与 second 为空）——`ninfer_argmax_test` OK。
+- **试过并退回**：proposal head `vec::kernel` 的 runtime-K 切片循环 `#pragma unroll 2`
+  （`ggml_bridge_vec.cuh`）无收益（184 µs 即带宽），已回退；`sparse_attention_kernel` plain 分支
+  每 tile 预算 `row_offset` 到 shared 无收益，也已回退。
+
+**实测**（V100-16GB，UD-IQ1_S，16K 格 budget 4096/arc 8192/rec 8192/shortlist off，
+`--spec mtp --draft-tokens 2`，max-new 384）：同 build-id 交替 A/B（base/new 轮换 DLL）：
+base 137.7、137.6、135.4、136.9（均 136.9）vs new 139.9、140.2、140.6、137.3（均 **139.5**）→ **+1.9%**
+（上一轮基线 136.5，本轮分段 A/B：sparse attention +2.7%，其余两项在 trace 中各削数 µs）。
+**验收**：16K 格 max-new 64 的完整 stdout base 与 new 逐字节相同（`chk_base.out` vs `chk_new.out`）；
+kvmem 关烟测（max-new 64）140.3 tok/s；`ninfer_argmax_test` OK、`ninfer_qsa_indexer_test` PASS、
+`ninfer_sparse_attention_test` PASS。剩余：proposal head 2×184 µs ≈ 825 GB/s 的读带宽地板，
+MTP 层 kernel 链再往下只能靠把 MoE/hc 链融合成更少 kernel（当前各链已无重复读，收益 ≤ 1%）。

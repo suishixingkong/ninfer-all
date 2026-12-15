@@ -57,7 +57,7 @@ constexpr int kTopBlocks   = 512;
 constexpr int kTile        = 32;
 constexpr int kRowStride   = kHeadDim + 2; // BF16 elements; 129 words per row spreads the banks
 constexpr int kSplitTokens    = 8;
-constexpr int kSplitPositions = 2 * kTile;
+constexpr int kSplitPositions = kTile;
 constexpr int kMaxPositions   = 4 * kTopBlocks + 3; // the selected blocks and the query's own
 constexpr int kSplits         = (kMaxPositions + kSplitPositions - 1) / kSplitPositions;
 constexpr int kPartialFloats  = kHeadDim + 2; // unnormalised output, running max, running sum
@@ -432,9 +432,10 @@ __global__ void __launch_bounds__(Group * 32)
         for (int i = 0; i < 8; ++i) acc[i] = scratch[lane * 8 + i];
     }
     if constexpr (Split) {
+        // Split-major over the head's slots: the merge CTA reads a head's splits contiguously.
         float* slot =
             partial +
-            ((static_cast<std::int64_t>(t) * kSplits + blockIdx.z) * q_heads + q_head) *
+            ((static_cast<std::int64_t>(t) * q_heads + q_head) * kSplits + blockIdx.z) *
                 kPartialFloats;
 #pragma unroll
         for (int i = 0; i < 8; ++i) slot[lane * 8 + i] = acc[i];
@@ -876,21 +877,32 @@ __global__ void __launch_bounds__(kHeadDim)
                                   __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     const float* first_split =
-        partial + (static_cast<std::int64_t>(t) * kSplits * QHeads + head) * kPartialFloats;
-    constexpr std::int64_t kStride = std::int64_t(QHeads) * kPartialFloats;
-    float maximum                  = -INFINITY;
-    for (int s = 0; s < kSplits; ++s) {
-        const float* slot = first_split + s * kStride;
-        if (slot[kHeadDim + 1] > 0.0f) maximum = fmaxf(maximum, slot[kHeadDim]);
+        partial + static_cast<std::int64_t>(t * QHeads + head) * kSplits * kPartialFloats;
+    // Each split's maximum and sum are staged once (the splits sit a stride apart), and the value
+    // pass then reads the head's splits contiguously, several in flight.
+    __shared__ float split_max[kSplits], split_sum[kSplits], split_weight[kSplits];
+    if (threadIdx.x < kSplits) {
+        const float* slot     = first_split + threadIdx.x * kPartialFloats;
+        split_max[threadIdx.x] = slot[kHeadDim];
+        split_sum[threadIdx.x] = slot[kHeadDim + 1];
     }
-    float sum = 0.0f, value = 0.0f;
+    __syncthreads();
+    float maximum = -INFINITY;
     for (int s = 0; s < kSplits; ++s) {
-        const float* slot = first_split + s * kStride;
-        if (slot[kHeadDim + 1] > 0.0f) {
-            const float weight = __expf(slot[kHeadDim] - maximum);
-            sum += slot[kHeadDim + 1] * weight;
-            value += slot[d] * weight;
-        }
+        if (split_sum[s] > 0.0f) maximum = fmaxf(maximum, split_max[s]);
+    }
+    if (threadIdx.x < kSplits) {
+        const float sum        = split_sum[threadIdx.x];
+        split_weight[threadIdx.x] = sum > 0.0f ? __expf(split_max[threadIdx.x] - maximum) : 0.0f;
+    }
+    __syncthreads();
+    // Empty splits write zeros (and a negative maximum), so a zero weight already zeroes them.
+    float sum = 0.0f, value = 0.0f;
+#pragma unroll 4
+    for (int s = 0; s < kSplits; ++s) {
+        const float weight = split_weight[s];
+        sum += split_sum[s] * weight;
+        value += first_split[s * kPartialFloats + d] * weight;
     }
     out[(static_cast<std::int64_t>(t) * QHeads + head) * kHeadDim + d] =
         __float2bfloat16_rn(sum > 0.0f ? value / sum : 0.0f);

@@ -76,6 +76,37 @@ void argmax(const Tensor& logits, Tensor& out, std::int32_t valid_rows, cudaStre
     }
 }
 
+std::size_t argmax_top2_remap_workspace_bytes(std::int32_t valid_rows, std::int32_t tokens) {
+    if (valid_rows <= 0 || tokens <= 0) {
+        throw std::invalid_argument("argmax_top2_remap: valid_rows and tokens must be positive");
+    }
+    constexpr std::int64_t kTileRows = 1024; // matches the launcher's 256 threads x 4 rows
+    const std::int64_t tiles = (static_cast<std::int64_t>(valid_rows) + kTileRows - 1) / kTileRows;
+    return static_cast<std::size_t>(tiles) * static_cast<std::size_t>(tokens) * 16;
+}
+
+void argmax_top2_remap(const Tensor& logits, Tensor& first, Tensor* second,
+                       const std::int32_t* id_map, std::int32_t valid_rows,
+                       WorkspaceArena& workspace, cudaStream_t stream) {
+    if (valid_rows < 1) { throw std::invalid_argument("argmax_top2_remap needs at least one token"); }
+    if (second != nullptr && valid_rows < 2) {
+        throw std::invalid_argument("argmax_top2_remap needs at least two tokens for a second");
+    }
+    if (logits.dtype != DType::BF16) {
+        throw std::invalid_argument("argmax_top2_remap: logits must be BF16");
+    }
+    const bool populated = validate(logits, first, valid_rows);
+    if (second != nullptr) { (void)validate(logits, *second, valid_rows); }
+    if (!populated) { return; }
+    if (second != nullptr && first.data == second->data) {
+        throw std::invalid_argument("argmax_top2_remap outputs must not overlap");
+    }
+    void* partial = workspace
+                        .alloc_bytes(argmax_top2_remap_workspace_bytes(valid_rows, logits.ne[1]))
+                        .data;
+    detail::argmax_top2_remap_launch(logits, first, second, id_map, valid_rows, partial, stream);
+}
+
 void argmax_top2(const Tensor& logits, Tensor& first, Tensor& second,
                  std::int32_t valid_rows, cudaStream_t stream) {
     if (valid_rows < 2) { throw std::invalid_argument("argmax_top2 needs at least two tokens"); }

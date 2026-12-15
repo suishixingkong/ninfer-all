@@ -231,6 +231,62 @@ int run_top2(std::int32_t physical_rows, std::int32_t valid_rows, std::int32_t t
     return failures;
 }
 
+int run_top2_remap(std::int32_t physical_rows, std::int32_t valid_rows, std::int32_t tokens) {
+    auto logits = make_logits(physical_rows, tokens, valid_rows);
+    std::vector<std::int32_t> id_map(static_cast<std::size_t>(valid_rows));
+    for (std::int32_t r = 0; r < valid_rows; ++r) {
+        id_map[static_cast<std::size_t>(r)] = (r * 37 + 5) % (valid_rows + 100);
+    }
+    GuardedDeviceBuffer input(logits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer ids(id_map.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer first(static_cast<std::size_t>(tokens) * sizeof(std::int32_t));
+    GuardedDeviceBuffer second(first.bytes());
+    const auto workspace_bytes = ops::argmax_top2_remap_workspace_bytes(valid_rows, tokens);
+    GuardedDeviceBuffer scratch(workspace_bytes);
+    input.copy_from_host(logits.data(), input.bytes());
+    ids.copy_from_host(id_map.data(), ids.bytes());
+    Tensor x(input.data(), DType::BF16, {physical_rows, tokens});
+    Tensor a(first.data(), DType::I32, {tokens}), b(second.data(), DType::I32, {tokens});
+    const auto map = [&](std::int32_t row) { return id_map[static_cast<std::size_t>(row)]; };
+    const auto check = [&](bool with_second, const char* label) {
+        first.fill(0xcd);
+        second.fill(0xcd);
+        WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
+        ops::argmax_top2_remap(x, a, with_second ? &b : nullptr,
+                               static_cast<const std::int32_t*>(ids.data()), valid_rows, workspace,
+                               nullptr);
+        cuda_synchronize();
+        const auto winners = argmax_oracle(logits, physical_rows, tokens, valid_rows);
+        std::vector<std::int32_t> expected_first(tokens), expected_second(tokens);
+        for (int t = 0; t < tokens; ++t) {
+            const auto base = static_cast<std::size_t>(t) * physical_rows;
+            int best = winners[t] == 0 ? 1 : 0;
+            for (int v = 0; v < valid_rows; ++v) {
+                if (v != winners[t] && double(bf16_to_f32(logits[base + v])) >
+                                           double(bf16_to_f32(logits[base + best]))) { best = v; }
+            }
+            expected_first[t]  = map(winners[t]);
+            expected_second[t] = map(best);
+        }
+        int failures = 0;
+        failures += verify_exact(label, from_device<std::int32_t>(a.data, tokens), expected_first);
+        if (with_second) {
+            failures += verify_exact(label, from_device<std::int32_t>(b.data, tokens),
+                                     expected_second);
+        }
+        return failures;
+    };
+    int failures = 0;
+    failures += check(true, "argmax_top2_remap remapped");
+    failures += check(false, "argmax_top2_remap single");
+    failures += verify_exact("top2 remap preserves logits",
+                             from_device<std::uint16_t>(input.data(), logits.size()), logits);
+    failures += input.verify_guards("top2 remap input");
+    failures += first.verify_guards("top2 remap first");
+    failures += second.verify_guards("top2 remap second");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -258,6 +314,11 @@ int main() {
     for (const auto rows : {2, 3, 511, 512, 513, 248320}) {
         for (const auto tokens : {1, 8, 17}) {
             failures += run_top2(rows, rows == 248320 ? 248077 : rows, tokens);
+        }
+    }
+    for (const auto rows : {2, 3, 511, 512, 513, 1024, 1025, 131072, 248320}) {
+        for (const auto tokens : {1, 3, 8}) {
+            failures += run_top2_remap(rows, rows == 248320 ? 248077 : rows, tokens);
         }
     }
     std::cout << (failures ? "FAIL" : "OK") << " argmax\n";

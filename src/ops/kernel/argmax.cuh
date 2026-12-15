@@ -145,6 +145,126 @@ __global__ void argmax_second_init(const std::int32_t* first, std::int32_t* seco
     if (t < tokens) { second[t] = first[t] == 0 ? 1 : 0; }
 }
 
+// A top-two pair of candidates; an unused slot holds (-inf, INT32_MAX), which loses to every
+// real logit (including -inf, whose row index is below INT32_MAX) under argmax_better.
+struct ArgmaxCandidate {
+    float value;
+    std::int32_t index;
+};
+struct ArgmaxTop2 {
+    ArgmaxCandidate first;
+    ArgmaxCandidate second;
+};
+
+__device__ __forceinline__ ArgmaxTop2 argmax_top2_empty() {
+    return {{-CUDART_INF_F, INT32_MAX}, {-CUDART_INF_F, INT32_MAX}};
+}
+
+// The top two candidates of the union: the best of both firsts and the better of the losing
+// first and both seconds. Tiles/threads cover disjoint rows, so the candidates are distinct.
+__device__ __forceinline__ ArgmaxTop2 argmax_top2_merge(const ArgmaxTop2& a, const ArgmaxTop2& b) {
+    const bool a_first = argmax_better(a.first.value, a.first.index, b.first.value, b.first.index);
+    const ArgmaxCandidate loser = a_first ? b.first : a.first;
+    const ArgmaxCandidate top   = a_first ? a.first : b.first;
+    const ArgmaxCandidate other =
+        argmax_better(a.second.value, a.second.index, b.second.value, b.second.index) ? a.second
+                                                                                      : b.second;
+    ArgmaxTop2 out;
+    out.first  = top;
+    out.second = argmax_better(loser.value, loser.index, other.value, other.index) ? loser
+                                                                                   : other;
+    return out;
+}
+
+__device__ __forceinline__ void argmax_top2_warp_reduce(ArgmaxTop2& value) {
+    constexpr unsigned int kMask = 0xffffffffu;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        ArgmaxTop2 other;
+        other.first.value  = __shfl_xor_sync(kMask, value.first.value, offset);
+        other.first.index  = __shfl_xor_sync(kMask, value.first.index, offset);
+        other.second.value = __shfl_xor_sync(kMask, value.second.value, offset);
+        other.second.index = __shfl_xor_sync(kMask, value.second.index, offset);
+        value              = argmax_top2_merge(value, other);
+    }
+}
+
+// Four rows a thread over a 1,024-row tile per CTA: each column's tile top two, written as
+// {first value/index, second value/index} to `partial[(token * tiles + tile) * 4]`.
+template <typename Logit>
+__launch_bounds__(256) __global__ void argmax_top2_tiles_kernel(
+    const Logit* __restrict__ logits, float* __restrict__ partial, std::int32_t valid_rows,
+    std::int32_t physical_rows, std::int32_t tiles) {
+    constexpr int kBlock     = 256;
+    constexpr int kItems     = 4;
+    constexpr int kTileRows  = kBlock * kItems;
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int tile           = static_cast<int>(blockIdx.x);
+    const int t              = static_cast<int>(blockIdx.y);
+    const std::int64_t base  = static_cast<std::int64_t>(t) * physical_rows;
+    const int row0           = tile * kTileRows + tid;
+    ArgmaxTop2 best          = argmax_top2_empty();
+#pragma unroll
+    for (int item = 0; item < kItems; ++item) {
+        const int v = row0 + item * kBlock;
+        if (v < valid_rows) {
+            const float value = argmax_logit(logits, base + v);
+            const ArgmaxCandidate candidate{value, v};
+            if (argmax_better(candidate.value, candidate.index, best.first.value,
+                              best.first.index)) {
+                best.second = best.first;
+                best.first  = candidate;
+            } else if (argmax_better(candidate.value, candidate.index, best.second.value,
+                                     best.second.index)) {
+                best.second = candidate;
+            }
+        }
+    }
+    argmax_top2_warp_reduce(best);
+    __shared__ ArgmaxTop2 warps[8];
+    if ((tid & 31) == 0) { warps[tid >> 5] = best; }
+    __syncthreads();
+    if (tid < 32) {
+        ArgmaxTop2 total = tid < 8 ? warps[tid] : argmax_top2_empty();
+        argmax_top2_warp_reduce(total);
+        if (tid == 0) {
+            auto* out = reinterpret_cast<ArgmaxTop2*>(partial) +
+                        static_cast<std::int64_t>(t) * tiles + tile;
+            *out = total;
+        }
+    }
+}
+
+// Reduces the tiles' pairs (one CTA per column) and maps the winning rows to public ids through
+// `id_map` when given; `second_out` is only written for a top-two call.
+__launch_bounds__(256) __global__ void argmax_top2_reduce_kernel(
+    const float* __restrict__ partial, std::int32_t tiles,
+    const std::int32_t* __restrict__ id_map, std::int32_t* __restrict__ first_out,
+    std::int32_t* __restrict__ second_out) {
+    constexpr int kBlock = 256;
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int t          = static_cast<int>(blockIdx.x);
+    const auto* pairs    = reinterpret_cast<const ArgmaxTop2*>(partial) +
+                        static_cast<std::int64_t>(t) * tiles;
+    ArgmaxTop2 best = argmax_top2_empty();
+    for (int i = tid; i < tiles; i += kBlock) { best = argmax_top2_merge(best, pairs[i]); }
+    argmax_top2_warp_reduce(best);
+    __shared__ ArgmaxTop2 warps[8];
+    if ((tid & 31) == 0) { warps[tid >> 5] = best; }
+    __syncthreads();
+    if (tid < 32) {
+        ArgmaxTop2 total = tid < 8 ? warps[tid] : argmax_top2_empty();
+        argmax_top2_warp_reduce(total);
+        if (tid == 0) {
+            const auto map = [&](std::int32_t row) {
+                return id_map != nullptr ? id_map[row] : row;
+            };
+            first_out[t] = map(total.first.index);
+            if (second_out != nullptr) { second_out[t] = map(total.second.index); }
+        }
+    }
+}
+
 __launch_bounds__(kArgmaxBlock) __global__
 void argmax_second_kernel(const __nv_bfloat16* logits, const std::int32_t* first,
                           std::int32_t* second, std::int32_t valid_rows,
