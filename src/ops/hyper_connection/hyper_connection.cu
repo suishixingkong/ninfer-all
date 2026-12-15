@@ -80,11 +80,12 @@ struct Geometry {
     // The narrow down product over Q8_0: a warp per run of 32 blocks (1,024 inputs) of each of a
     // CTA's rows. Every CTA reads the activations whole: four rows share them at hidden 2560 (81
     // CTAs for 324 rows), which measured faster than two at every width up to eight on an RTX
-    // 3090, and at hidden 2048 (65 CTAs for 260 rows, eight warps, not measured apart); two at
-    // hidden 5120, whose twenty warps' staged runs of four rows would pass the 48 KiB of static
-    // shared memory.
+    // 3090; at hidden 5120 twenty warps' staged runs of four rows would pass the 48 KiB of static
+    // shared memory. At hidden 2048 two rows (130 CTAs for 260 rows, eight warps) measured 2.3%
+    // faster than four (65 CTAs) on a V100-16GB: 65 CTAs leave 15 of 80 SMs idle and stage twice
+    // the shared memory, while 130 CTAs and their smaller shared tile overlap better.
     static constexpr int kDownQ8Warps = kWidth / kQ8Values / 32;
-    static constexpr int kDownQ8Rows  = Hidden <= 2560 ? 4 : 2;
+    static constexpr int kDownQ8Rows  = Hidden == 2560 ? 4 : 2;
     // The narrow up product: eight hidden indices per CTA, as hc_up_mix_kernel, a warp per stream
     // staging its eight contiguous rows, four lanes per row.
     static constexpr int kUpQ8Rows    = kUpRows;

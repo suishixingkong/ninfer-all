@@ -7025,12 +7025,20 @@ struct Executor::Impl {
                     std::int32_t(pooled_slots), boundary, &pool_keys);
                 pool_keep = static_cast<const std::uint8_t*>(state.pool_page_keep.p);
             }
+            // Best-first serves a recall's names (the recall fills its slots in that order); the
+            // attention's row-to-block step re-sorts the blocks it reads, so the second selection
+            // needs no score order and skips its sort kernel. NINFER_SELECT_ORDER=1 restores the
+            // second selection's ordering (A/B lever).
+            static const bool select_order = [] {
+                const char* value = std::getenv("NINFER_SELECT_ORDER");
+                return value != nullptr && std::atoi(value) != 0;
+            }();
             ops::qsa_indexer_select_rows(
                 index, first, iw, config.rms_norm_eps, yarn, pooled, ws, selected, counts, s,
                 select_key_bytes, kv_window, kv_archive,
                 static_cast<const std::int32_t*>(block_table), std::int32_t(pooled_slots),
                 track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
-                /*best_first=*/pool_pages != 0, pool_keep,
+                /*best_first=*/select_order && pool_pages != 0, pool_keep,
                 // The compact domain the shortlist makes possible (docs §12.27): the kept pages'
                 // rows only, so the keys matrix the selection scans is the shortlist's size rather
                 // than the whole pool's. A rank diagnostic reads that matrix at the pool's stride,

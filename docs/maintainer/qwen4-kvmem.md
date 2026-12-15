@@ -2173,3 +2173,44 @@ rec 65536/arc 65536（池未满→eager 门）max-new 64 输出逐行相同；65
 50,497，win 32,768，arc 65,536，rec 8,192，shortlist auto，满池走 draft 图）**HIT**，预填 2.09k /
 解码 109.7；512K 针格（515,742 prompt，针 489,955，win 8,192，arc 524,288，rec 8,192，shortlist auto）
 **HIT**，预填 1.59k / 解码 72.6，361 s（`perf-run/needle512k_dg.log`）。
+
+### 12.39 draft 两步的 kernel 账与三刀（2026-12-15，+2.9%）
+
+§12.38 把 draft 的两步放进每步一图后，临时 node 粒度 trace（`perf-run/draftg16.nsys-rep`，16K 格）
+把每步的 ~550 µs kernel 时间拆开：**proposal head 183 µs**（131,072 行 × 2048 Q4_K，151 MiB，
+~825 GB/s，贴着 V100 HBM 带宽；两步各读一遍 = 366 µs）是带宽地板；余下 ~360 µs/步里 QSA 块 ~135 µs
+（其中 BF16 indexer projection `small_project` 22 µs、`qsa_select` 17 µs、`qsa_order_selected` 10.7 µs、
+`qsa_score` 9.5 µs、`qsa_window_blocks` 8 µs、attention 21+8 µs、qkv/out 投影与 gate ~40 µs）、
+MoE ~99 µs、三条 hc 读链 ~58 µs（`hc_down_narrow_q8` 3×9–11 µs）、embed/fc ~39 µs、head 数学 14 µs。
+三处可以立即拿掉的浪费：
+
+- **短 BF16 投影走 runtime-shape GEMV**（`src/ops/linear/linear.cpp`）：Volta 上 `sm70_route` 先于
+  BF16 向量路径命中，`dispatch_linear`/`linear_together` 把任何小 T 的 BF16 权重都送进 sm70 的
+  `small_project` 张量核 tile——对 QSA 的 BF16 indexer 投影 [640, 2048] 只有 20 个 CTA（80 SM 的
+  四分之一）且 T=1，实测 22–24 µs。改为在 `dispatch_linear` 最前面、并在 `linear_together` 的
+  BF16 分支放开 `sm70_route` 限制，满足 `bf16_dispatch_vector`（既有 `bf16_general_gemv_kernel`：
+  一行一个 warp，640 行 = 80 个 CTA）时走它；`NINFER_BF16_GEMV=0` 固定回 sm70 tile（A/B 杠杆）。
+  trace 复核：`small_project` 全消失，`bf16_general_gemv` 7–10 µs（grid 80）、12–15 µs（grid 256）、
+  42 µs（grid 1024）。16K 格 max-new 384 两跑：旧 132.5/132.7（均 132.6）→ 134.4/134.9（均 **134.65**，
+  **+1.5%**）；64 token 输出与旧路径逐行相同；`ninfer_linear_bf16_a16_test` 通过。
+- **第二次选择不再 best-first 排序**（`src/models/qwen4_exp/executor.cpp`）：`qsa_part` 的 pass 2 传
+  `best_first = pool_pages != 0`，每次都跑 `qsa_order_selected_kernel`（512 元素 bitonic sort，~10.7 µs）。
+  但按 `qsa_indexer.cu` 的契约，best-first 顺序只服务 recall 命名（pool 按到达顺序占位）；pass 2 的
+  `selected` 只进 attention，而 `qsa_indexer_blocks`（`qsa_window_blocks_kernel`）自己按 block 重排。
+  默认改为 `false`，`NINFER_SELECT_ORDER=1` 恢复（A/B 杠杆）。单项 133.5/132.8（均 133.15）vs 132.6
+  ≈ **+0.4%**；与上一项合并 135.3/135.3（均 135.3）vs 132.6 **+2.0%**。
+- **hc_down Q8 每个 CTA 2 行而不是 4 行（hidden 2048）**（`src/ops/hyper_connection/hyper_connection.cu`）：
+  `Geometry` 注释写明 hidden 2048 “not measured apart”：kDownQ8Rows=4 时 260 行只有 65 个 CTA（80 SM 中
+  15 个空着），共享内存 34.8 KiB/CTA。临时 `NINFER_HC_ROWS` 开关实测（已退）：4 行 134.6/133.9（均
+  134.25）vs 2 行 137.2/137.7（均 **137.45**，**+2.4%**）；1 行（260 CTA）136.1/136.7/136.9（均 136.57）
+  vs 2 行 137.0/136.1/135.1（均 136.07），因每 CTA 重读 32 KiB 激活（总 8.5 MB）不再涨。默认改为
+  `kDownQ8Rows = Hidden == 2560 ? 4 : 2`（hidden 5120 原已 2；hidden 2560 保留 RTX 3090 实测的 4）。
+  每行算术不变（warp 布局相同），输出逐行一致。
+
+**合计**（16K 格 max-new 384，V100-16GB，UD-IQ1_S，budget 4096/arc 8192/rec 8192/shortlist off，
+draft=2）：最终默认 4 跑 137.3、135.5、136.1、137.1（均 **136.5**），同会话旧基线 132.6（132.5/132.7）
+→ **+2.9%**（分项 A/B 为 +1.5% / +0.4% / +2.4%，各 2 跑，噪声约 ±0.5%）。65K 针格（rec8192/
+win32768/arc65536/shortlist auto）**HIT**，解码 113.7（前 109.7）；512K 针格（win8192/arc524288/
+rec8192/shortlist auto）**HIT**，预填 1.59k / 解码 73.2，351 s（`perf-run/needle512k_bf16log.log`）。
+kvmem 关烟测正常（16K max-new 64，133.0 tok/s）。draft 两步剩余大头：proposal head 2×183 µs 是
+读 2×151 MiB Q4_K 的带宽地板，MTP 层 ~2×300 µs 由逐层 kernel 的延迟下限构成（hc/MoE/QSA 各链已贴底）。

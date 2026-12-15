@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -88,6 +89,15 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     validate_linear_policy(policy);
 }
 
+// NINFER_BF16_GEMV=0 pins the sm_70 tile for short BF16 products (A/B lever).
+bool bf16_vector_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_BF16_GEMV");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
 // The sm_70 routes take every dense format, into BF16 or an FP32 partial sum; they are this Op's
 // only routes that read the panel layout. Without an arena, the widths that need none. The NVFP4
 // int8 family is excluded: that policy is the caller telling this Op which kernels it wants, and
@@ -101,6 +111,14 @@ bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream,
                      const void* vector_input = nullptr) {
+    // A short BF16 product on any device may take the runtime-shape GEMV form: it spreads the rows
+    // over warps (a narrow matrix fills the SMs where the sm_70 tile leaves most idle) and keeps
+    // each output row's bits the same as a one-token call.
+    if (w.qtype == QType::BF16 && bf16_vector_enabled() &&
+        detail::bf16_dispatch_vector(x, w, out, policy)) {
+        detail::bf16_dispatch(x, w, out, policy, stream);
+        return;
+    }
     if (sm70_route(x, w, policy, workspace)) {
         detail::sm70::Destination all{nullptr, w.n, 0, 0, w.n, false};
         if (out.dtype == DType::FP32) {
@@ -271,8 +289,8 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
     for (const LinearInto& into : list) {
         const Weight& w = *into.weight;
         validate_linear_semantics(x, w, *into.out, into.policy);
-        if (w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
-            detail::bf16_dispatch_vector(x, w, *into.out, into.policy)) {
+        if (w.qtype == QType::BF16 && detail::bf16_dispatch_vector(x, w, *into.out, into.policy) &&
+            (bf16_vector_enabled() || !sm70_route(x, w, into.policy, &workspace))) {
             vector.push_back({.weight = into.weight, .out = into.out});
             continue;
         }
