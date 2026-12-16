@@ -926,6 +926,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                    std::vector<product::OptionSpan>* spans) {
     ServeOptions options;
     kvmem::CliOptions memory;
+    bool kvmem_gen_reserve_given = false;
     product::NativeRetentionOptions retention;
     bool kv_capacity_explicit         = false;
     bool device_explicit              = false;
@@ -1006,6 +1007,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.kvmem.query_max_tokens=kvmem::CliOptions::integer(arg,require_value(arg.c_str()),0);
             continue;
         }
+        if (arg == "--kvmem-gen-reserve") kvmem_gen_reserve_given = true;
         if (retention.parse(arg, require_value, memory) || memory.parse(arg, require_value)) continue;
         if (arg == "--kvmem-verify-transfers") {
             options.kvmem.verify_transfers = true;
@@ -2164,6 +2166,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                       "--default-graft '" + options.default_graft +
                                           "' does not name a --graft");
     }
+    // Host and disk experts on a 16 GiB device keep a 2048-token prefill chunk (the 4096 default
+    // trades ~0.6 GiB of expert cache for prefill on the model's 35B-A3B cell), and the window's
+    // append reserve must hold that chunk. Explicit options keep their values.
+    if (!memory.gen_reserve && !kvmem_gen_reserve_given &&
+        (memory.enabled_override > 0 || (memory.enabled_override < 0 && memory.budget_set)) &&
+        memory.recall_strategy == kvmem::RecallStrategy::Legacy &&
+        options.expert_residency != ExpertResidency::Device) {
+        memory.gen_reserve = 2048;
+    }
     memory.resolve();
     if (memory.enabled) {
         if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
@@ -2185,7 +2196,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
         }
         // Zero selects the device-resident engine default. Resolve it before applying R.
-        const auto requested_prefill = options.prefill_chunk ? options.prefill_chunk : 1024U;
+        const auto requested_prefill = options.prefill_chunk ? options.prefill_chunk :
+            (options.expert_residency == ExpertResidency::Device ? 1024U : 2048U);
         options.prefill_chunk = kvmem::normalize_prefill(requested_prefill, memory.gen_reserve,
             memory.recall_strategy == kvmem::RecallStrategy::Layerwise ? 64U : 128U);
         if (memory.recall_strategy == kvmem::RecallStrategy::Layerwise &&
@@ -2215,8 +2227,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         options.speculative.backend==SpeculativeBackend::Mtp,memory.layerwise_mtp_history);
     if (options.kvmem.selected_tokens != 0 &&
         (options.suspend.enabled || !options.grafts.empty() || options.router() ||
-         options.expert_residency != ExpertResidency::Device)) {
-        throw std::invalid_argument("KVMem does not support model suspend, prompt grafts, model router mode or host/disk routed experts");
+         options.expert_residency == ExpertResidency::Disk)) {
+        throw std::invalid_argument("KVMem does not support model suspend, prompt grafts, model router mode or disk routed experts");
     }
     if (original_cache_selected && hybrid_cache_selected) {
         throw std::invalid_argument(

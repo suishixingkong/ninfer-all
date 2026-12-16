@@ -519,8 +519,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         if (options.tensor_attention != TensorAttention::Heads) {
             throw std::invalid_argument("KVMem tensor parallelism requires tensor-attention heads");
         }
-        if (options.expert_residency != ExpertResidency::Device) {
-            throw std::invalid_argument("KVMem does not support host/disk routed expert residency");
+        if (options.expert_residency == ExpertResidency::Disk) {
+            throw std::invalid_argument("KVMem does not support disk routed expert residency");
         }
         if (options.suspend.enabled || !options.grafts.empty()) {
             throw std::invalid_argument("KVMem does not support model suspend or prompt grafts");

@@ -80,6 +80,10 @@ constexpr std::uint32_t kTensorPrefillChunk = 2048;
 // room. A chunk's own buffers grow with it, so this is the same trade the tensor-parallel width
 // makes, at the widest chunk the executor accepts.
 constexpr std::uint32_t kDevicePrefillChunk = 4096;
+// Host and disk experts trade the chunk's workspace for expert-cache slots: 2048 keeps most of the
+// wider chunk's prefill gain and leaves hundreds of MiB more cache than 4096 on a 16 GiB device
+// (measured on the 35B-A3B V100-16GiB cell: ~6% faster decode for ~7% slower 16K prefill).
+constexpr std::uint32_t kHostPrefillChunk = 2048;
 
 std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
     return static_cast<std::uint64_t>(
@@ -530,9 +534,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // arithmetic the tensor-parallel block above uses: 1,024-token chunks leave a V100-16GB's
     // prefill 18-25% slower than this width, because every chunk pays the pass's setup and the
     // narrower expert calls amortize a layer's weights over fewer rows (measured on
-    // Qwen4-35B-A3B UD-IQ1_S and Qwen3.8-27B IQ3_S, 4K/32K/85K prompts, decode unchanged).
+    // Qwen4-35B-A3B UD-IQ1_S and Qwen3.8-27B IQ3_S, 4K/32K/85K prompts, decode unchanged). Host
+    // and disk experts instead keep the wider chunk's workspace at the cost of expert-cache slots,
+    // so their automatic chunk is kHostPrefillChunk.
+    const std::uint32_t auto_chunk =
+        options.expert_residency == ExpertResidency::Device ? kDevicePrefillChunk
+                                                             : kHostPrefillChunk;
     if (!options.tensor_parallel && options.prefill_chunk == 0 &&
-        executor.prefill_chunk < chunk_of(kDevicePrefillChunk)) {
+        executor.prefill_chunk < chunk_of(auto_chunk)) {
         const models::qwen4_exp::ExecutorMemory memory = instance->executor->memory();
         const std::vector<std::uint64_t> free          = rank_free_bytes(device);
         bool room                                      = free.size() == 1;
@@ -545,7 +554,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         if (room) {
             instance->executor.reset();
-            executor.prefill_chunk = chunk_of(kDevicePrefillChunk);
+            executor.prefill_chunk = chunk_of(auto_chunk);
             instance->executor =
                 std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
         }

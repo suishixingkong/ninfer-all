@@ -8785,6 +8785,10 @@ struct Executor::Impl {
         const bool one_rank = std::all_of(segments.begin(), segments.end(),
                                           [](const Segment& segment) { return segment.rank == 0; });
         if (config.dense() || native || !one_rank || model.tensor_parallel()) { return 0; }
+        // A layer-major span lets an early layer recall an archived page before the later
+        // layers have archived it for that position, so a recall pool needs the chunk-major
+        // order: every layer advances a chunk's KV and archive before any layer recalls it.
+        if (options.kv_recall_positions != 0) { return 0; }
         const std::uint32_t tokens =
             std::min<std::uint32_t>(options.max_context, span_chunks * options.prefill_chunk);
         return tokens > options.prefill_chunk ? tokens : 0;

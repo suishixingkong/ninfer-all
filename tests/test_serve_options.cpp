@@ -175,7 +175,6 @@ static int kvmem_option_tests() {
     for (const std::vector<std::string> feature : {
             std::vector<std::string>{"--model-suspend"},
             std::vector<std::string>{"--graft", "g=graft.bin"},
-            std::vector<std::string>{"--expert-residency", "host"},
             std::vector<std::string>{"--expert-residency", "disk", "--expert-cache-mib", "128"},
             std::vector<std::string>{"--models-dir", "models"}}) {
         std::vector<std::string> args{"ninfer-serve", "model.ninfer",
@@ -188,6 +187,14 @@ static int kvmem_option_tests() {
             rejected = std::string(error.what()).find("KVMem does not support") != std::string::npos;
         }
         failures += check(rejected, "KVMem accepted an unadapted upstream state/serving mode");
+    }
+    // Host experts are served with KVMem; the device keeps the windowed history beside the cache.
+    {
+        const auto host = parse({"ninfer-serve", "model.ninfer", "--kvmem-budget", "128",
+                                 "--kvmem-gen-reserve", "128", "--kvmem-host-mib", "64",
+                                 "--prefill-chunk", "128", "--expert-residency", "host"});
+        failures += check(host.kvmem.selected_tokens == 128 && host.kvmem.reserve_tokens == 128,
+                          "KVMem refused host routed experts");
     }
     // Qwen4's window archive, recall pool, page shortlist and rank diagnostic reach the Engine.
     {

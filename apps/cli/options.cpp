@@ -246,9 +246,9 @@ std::string usage_text(const char* argv0) {
            "                                tokens in the prompt (overrides --kvmem-track-block)\n"
            "  --max-context N               context ceiling in tokens (default 2048)\n"
            "  --prefill-chunk N             prefill tokens; align128, layerwise align64\n"
-           "                                (default 1024; 4096 for native MoE experts\n"
-           "                                in host memory or files; 2048 for\n"
-           "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
+           "                                (default 1024; 2048 for host or disk MoE\n"
+           "                                experts; 4096 for device MoE experts; 2048\n"
+           "                                for DeepSeek-V4.1); with an int8 or rk* KV cache\n"
            "                                a Qwen3.5-core model runs the nearby multiple\n"
            "                                of 128 that best fills the GPU's attention\n"
            "                                waves (up to 256 more)\n" +
@@ -525,6 +525,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     std::optional<std::size_t> kv_headroom_mib;
     const char* unsupported_prefix_flag = nullptr;
     kvmem::CliOptions memory;
+    bool kvmem_gen_reserve_given = false;
     product::NativeRetentionOptions retention;
     std::optional<std::uint64_t> query_begin,query_end;
 
@@ -547,6 +548,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                        [&] { return value(arg); })) {
             continue;
         }
+        if (arg == "--kvmem-gen-reserve") kvmem_gen_reserve_given = true;
         if (retention.parse(std::string(arg),value, memory) || memory.parse(std::string(arg),value)) continue;
         if (arg == "--kvmem-reselect") {
             const std::string_view mode(value(arg));
@@ -952,6 +954,15 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     recorder.finish(arguments.size());
     if (recorder.splitting()) { return options; }
 
+    // Host and disk experts on a 16 GiB device keep a 2048-token prefill chunk (the 4096 default
+    // trades ~0.6 GiB of expert cache for prefill on the model's 35B-A3B cell), and the window's
+    // append reserve must hold that chunk. Explicit options keep their values.
+    if (!memory.gen_reserve && !kvmem_gen_reserve_given &&
+        (memory.enabled_override > 0 || (memory.enabled_override < 0 && memory.budget_set)) &&
+        memory.recall_strategy == kvmem::RecallStrategy::Legacy &&
+        options.expert_residency != ExpertResidency::Device) {
+        memory.gen_reserve = 2048;
+    }
     memory.resolve();
     if (memory.enabled) {
         if (memory.recall_strategy==kvmem::RecallStrategy::Legacy) {
@@ -972,7 +983,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 throw std::invalid_argument(error.what());
             }
         }
-        const auto requested=options.prefill_chunk ? options.prefill_chunk:1024U;
+        const auto requested=options.prefill_chunk ? options.prefill_chunk :
+            (options.expert_residency == ExpertResidency::Device ? 1024U : 2048U);
         options.prefill_chunk=kvmem::normalize_prefill(requested,memory.gen_reserve,
             memory.recall_strategy==kvmem::RecallStrategy::Layerwise ? 64U:128U);
     }
