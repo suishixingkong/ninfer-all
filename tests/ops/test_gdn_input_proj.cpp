@@ -6,6 +6,7 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "ops/input_projection_test_common.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include <cuda_runtime.h>
 
@@ -403,6 +404,16 @@ int run_nvfp4() {
         failures += run_nvfp4_case(valid_scale_words, tokens, ops::LinearPolicy::A16Only,
                                    "valid scale words ");
     }
+    // The Volta load-time prepacked layout (artifact/prepack_volta.h): the sm_70 route reads the
+    // parent in its slot order, direct (T <= 8), prepared (9..64) and wide (>= 65).
+    if (ops::detail::sm70::enabled()) {
+        parent.prepack();
+        for (const std::int32_t tokens : {1, 2, 4, 7, 8, 9, 16, 17, 33, 64, 65, 128, 512}) {
+            failures += run_nvfp4_case(parent, tokens, ops::LinearPolicy::A16Only, "prepack ");
+        }
+        failures += run_nvfp4_case(parent, 4, ops::LinearPolicy::AllowA4, "prepack ");
+        failures += parent.verify_preserved("prepack NVFP4 parent weight");
+    }
     return failures;
 }
 
@@ -543,6 +554,16 @@ int run_fp8() {
         failures += run_case_allowing_arch_skip(
             "gdn_input_proj FP8 A8 replay T=" + std::to_string(tokens),
             [&] { return run_fp8_case(parent, tokens, ops::LinearPolicy::AllowA8, false, true); });
+    // The Volta load-time prepacked layout: direct, prepared and wide widths, and graph replay.
+    if (ops::detail::sm70::enabled()) {
+        parent.prepack();
+        for (const std::int32_t tokens : {1, 2, 4, 5, 8, 9, 16, 17, 33, 64, 65, 128, 512}) {
+            failures += run_fp8_case(parent, tokens, ops::LinearPolicy::A16Only);
+        }
+        failures += run_fp8_case(parent, 17, ops::LinearPolicy::AllowA8);
+        failures += run_fp8_case(parent, 33, ops::LinearPolicy::A16Only, false, true);
+        failures += parent.verify_preserved("prepack FP8 parent weight");
+    }
     return failures;
 }
 

@@ -1,8 +1,11 @@
 // Public-Op benchmark for every registered GDN input-projection contract.
 // Production dispatch is owned exclusively by gdn_input_proj().
 
+#include "artifact/prepack_volta.h"
 #include "core/weight.h"
+#include "core/weight_view.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
@@ -14,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -48,6 +52,7 @@ struct Options {
     int repeat   = 30;
     bool profile = false;
     bool graph   = false;
+    bool prepack = false;
     std::string csv_out;
 };
 
@@ -76,7 +81,7 @@ struct Measurement {
                  "[--fp8-policy a16|a8] "
                  "[--tokens T,...] [--cache cold|warm|both] [--execution eager|graph] "
                  "[--warmup N] [--repeat N] "
-                 "[--profile] [--csv-out PATH]\n",
+                 "[--profile] [--prepack] [--csv-out PATH]\n",
                  message);
     std::exit(2);
 }
@@ -171,6 +176,8 @@ Options parse_options(int argc, char** argv) {
             options.repeat = parse_i32(next("--repeat requires a value"), 1, 10000, "--repeat");
         } else if (argument == "--profile") {
             options.profile = true;
+        } else if (argument == "--prepack") {
+            options.prepack = true;
         } else if (argument == "--csv-out") {
             options.csv_out = next("--csv-out requires a path");
         } else if (argument == "--help" || argument == "-h") {
@@ -198,6 +205,24 @@ const char* policy_name(ops::LinearPolicy policy) {
         return "a4";
     }
     throw std::invalid_argument("unknown linear policy");
+}
+
+// The load-time Volta prepack (artifact/prepack_volta.h), as the qwen3_5 loader applies it to
+// NVFP4 and row-scaled FP8 projections on sm_70.
+void apply_prepack(bench::PackedQuantizedWeight& parent, const Options& options) {
+    if (!options.prepack) { return; }
+    if (!ops::detail::sm70::enabled()) {
+        throw std::invalid_argument("--prepack: the Volta prepacked layout needs an sm_70 device");
+    }
+    Weight& weight = parent.weight;
+    const std::array<std::uint64_t, 2> extent{
+        static_cast<std::uint64_t>(weight.shape[0]), static_cast<std::uint64_t>(weight.shape[1])};
+    const WeightGeometry geometry = weight_geometry(weight.qtype, weight.layout, extent);
+    if (!artifact::volta_prepack_supported(geometry)) {
+        throw std::invalid_argument("--prepack: this weight cannot take the Volta prepacked layout");
+    }
+    artifact::prepack_volta_weight(geometry, static_cast<std::byte*>(parent.storage.p), nullptr);
+    weight.layout = QuantLayout::VoltaQpnPrepacked;
 }
 
 template <class Launch>
@@ -370,6 +395,7 @@ void run_nvfp4(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
     constexpr std::int32_t kOutputRows = kQkvRows + kZRows;
     const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
     bench::PackedQuantizedWeight parent = bench::make_nvfp4_weight(kOutputRows, kHidden);
+    apply_prepack(parent, options);
     const std::size_t maximum_workspace = ops::gdn_input_proj_workspace_capacity_bytes(
         QType::NVFP4, kOutputRows, kHidden, options.nvfp4_policy, max_tokens, max_tokens);
     WorkspaceArena workspace(std::max<std::size_t>(maximum_workspace, 256));
@@ -402,6 +428,7 @@ void run_fp8(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
     constexpr std::int32_t kOutputRows = kQkvRows + kZRows;
     const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
     bench::PackedQuantizedWeight parent = bench::make_fp8_weight(kOutputRows, kHidden);
+    apply_prepack(parent, options);
     const std::size_t maximum_workspace = ops::gdn_input_proj_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, kOutputRows, kHidden, options.fp8_policy, 1, max_tokens);
     WorkspaceArena workspace(std::max<std::size_t>(maximum_workspace, 256));

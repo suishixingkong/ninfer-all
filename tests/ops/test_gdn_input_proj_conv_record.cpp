@@ -5,6 +5,7 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "ops/input_projection_test_common.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include <cuda_runtime.h>
 
@@ -504,6 +505,17 @@ int run_nvfp4() {
             });
         }
     }
+    // The Volta load-time prepacked layout: the sm_70 route materializes every width.
+    if (ops::detail::sm70::enabled()) {
+        parent.prepack();
+        for (int width : {2, 4, 8, 16}) {
+            failures += run(width, 1, {}, ops::LinearPolicy::A16Only, 1900U + width);
+        }
+        failures += run(8, 8, ragged(8, 8), ops::LinearPolicy::A16Only, 1950U);
+        for (int width : {17, 33, 64}) {
+            failures += run(width, 1, {}, ops::LinearPolicy::A16Only, 1960U + width);
+        }
+    }
     failures += parent.verify_preserved("NVFP4 record parent weight");
     return failures;
 }
@@ -564,6 +576,20 @@ int run_fp8() {
                 return run_fp8_case(parent, width, 1, {width / 2}, policy, 2750U + width);
             });
         }
+    }
+    // The Volta load-time prepacked layout: the sm_70 route materializes every width.
+    if (ops::detail::sm70::enabled()) {
+        parent.prepack();
+        for (int width : {2, 4, 8, 16}) {
+            failures += run_fp8_case(parent, width, 1, {}, ops::LinearPolicy::A16Only,
+                                     2900U + width);
+        }
+        failures += run_fp8_case(parent, 8, 8, ragged(8, 8), ops::LinearPolicy::A16Only, 2950U);
+        for (int width : {17, 33, 64}) {
+            failures += run_fp8_case(parent, width, 1, {}, ops::LinearPolicy::A16Only,
+                                     2960U + width);
+        }
+        failures += run_fp8_case(parent, 8, 1, {}, ops::LinearPolicy::AllowA8, 2999U);
     }
     failures += parent.verify_preserved("FP8 record parent weight");
     return failures;

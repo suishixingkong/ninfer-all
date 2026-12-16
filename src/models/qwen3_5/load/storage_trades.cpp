@@ -148,11 +148,10 @@ void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
             }
         } else {
             const auto& g = std::get<GdnWeights>(block.mixer);
-            // The GDN input projection's query/key/value/z parent is read by the conv snapshot and
-            // record wrappers, which validate the stored layout and have no sm_70 prepacked route;
-            // keep it stored. Its output projection reaches the ordinary Linear Ops and can be
-            // prepacked.
-            for (const WeightId id : {g.query, g.key, g.value, g.z}) { take(id); }
+            // The GDN input projection's query/key/value/z parent is read by the single-parent
+            // gdn_input_proj wrappers (direct, conv snapshot and conv record), which take the
+            // sm_70 prepacked route like the attention projections.
+            for (const WeightId id : {g.query, g.key, g.value, g.z}) { take_direct(id); }
             take_direct(g.output);
         }
         ffn(block);

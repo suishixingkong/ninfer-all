@@ -24,8 +24,11 @@ using namespace ninfer::test::input_projection;
 
 namespace {
 
-// This criterion belongs to the complete A16 fused projection/conv/snapshot Op.
-constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-3, 4.0e-3, kBf16GrossRelativeFloor};
+// This criterion belongs to the complete A16 fused projection/conv/snapshot Op. The materialized
+// route (Q4/Q5, and Q8/NVFP4/FP8 on sm_70) rounds its projection plane to BF16 before the
+// convolution, a second BF16 roundoff term: measured worst rel_l2 over the sweeps is 3.17e-3, so
+// the limit leaves the same ~4% margin as the fused path.
+constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.3e-3, 4.0e-3, kBf16GrossRelativeFloor};
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
 constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA16Tolerance{1.0 / 256.0, 1.0 / 256.0,
                                                                       2.0 / 256.0};
@@ -1004,6 +1007,16 @@ int run_nvfp4() {
     failures += run_batched(6, 3, {6, 3, 1});
     // An ordinary decode round of 33 one-column rows, past the speculative eight.
     failures += run_batched(1, 33, {});
+    // The Volta load-time prepacked layout: the sm_70 route materializes every width.
+    if (ops::detail::sm70::enabled()) {
+        parent.prepack();
+        for (const std::int32_t tokens : {1, 4, 8, 16, 64, 1024}) {
+            failures += run_nvfp4_case(parent, tokens, ops::LinearPolicy::A16Only,
+                                       tokens >= 17 ? 0 : 2);
+        }
+        failures += run_batched(6, 3, {6, 3, 1});
+        failures += run_batched(1, 33, {});
+    }
     failures += parent.verify_preserved("batched NVFP4 parent weight");
     return failures;
 }
@@ -1184,6 +1197,16 @@ int run_fp8() {
     // An ordinary decode round of 64 one-column rows (ops::kMaximumDecodeRows).
     failures += run_case_allowing_arch_skip("gdn_input_proj_conv_snapshot FP8 B=64 W=1",
                                             [&] { return run_batched(1, 64, {}, 943U); });
+    // The Volta load-time prepacked layout: the sm_70 route materializes every width.
+    if (ops::detail::sm70::enabled()) {
+        parent.prepack();
+        for (const std::int32_t tokens : {1, 4, 8, 16, 64, 1024}) {
+            failures += run_fp8_case(parent, tokens, ops::LinearPolicy::A16Only, 0);
+        }
+        failures += run_fp8_case(parent, 17, ops::LinearPolicy::AllowA8, 0);
+        failures += run_batched(4, 2, {4, 2}, 957U);
+        failures += run_batched(1, 64, {}, 959U);
+    }
     failures += parent.verify_preserved("batched FP8 parent weight");
     return failures;
 }
@@ -1355,13 +1378,25 @@ int main() {
     }
     const std::size_t nvfp4_a4_4 = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
         QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 4, 4);
-    if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) != 0 ||
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 3) != 0 ||
-        nvfp4_a4_4 == 0 ||
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 4) != nvfp4_a4_4) {
+    if (ops::detail::sm70::enabled()) {
+        // sm_70 materializes every width through its projection route; there is no fused
+        // zero-workspace band and no A16/A4 split.
+        if (nvfp4_a4_4 == 0 ||
+            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 4, 4) != nvfp4_a4_4 ||
+            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) == 0) {
+            std::cerr << "NVFP4 snapshot sm_70 workspace contract mismatch\n";
+            ++failures;
+        }
+    } else if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                   QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) != 0 ||
+               ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                   QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 3) != 0 ||
+               nvfp4_a4_4 == 0 ||
+               ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                   QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 4) !=
+                   nvfp4_a4_4) {
         std::cerr << "NVFP4 snapshot interval did not preserve its A16/A4 route boundary\n";
         ++failures;
     }

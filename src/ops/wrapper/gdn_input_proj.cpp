@@ -367,6 +367,13 @@ bool sm70_takes(const Tensor& x, const Weight& first, const Weight* second) {
            (second == nullptr || detail::sm70::covers(*second, x.ne[1]));
 }
 
+// The single-parent NVFP4/FP8 projection on sm_70 takes the sm_70 routes (the same small-T and
+// dequantize routes as the integer and dense formats); AllowNvfp4Int8 names the stored-plane int8
+// kernels and is excluded, as in plain linear().
+bool sm70_single_parent_takes(const Tensor& x, const Weight& weight, LinearPolicy policy) {
+    return policy != LinearPolicy::AllowNvfp4Int8 && sm70_takes(x, weight, nullptr);
+}
+
 // The Q8 parent's projection for the conv forms: the A16 routes, or sm_70's wide route.
 void project_single(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                     LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream);
@@ -413,13 +420,25 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     policy = without_integer(policy);
     const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
-    // NVFP4 and FP8 parents keep their own composites (and workspace contracts) on sm_70; NVFP4
-    // artifacts need a 120a build anyway.
-    if (workspace != nullptr && weight.qtype != QType::NVFP4 &&
-        weight.qtype != QType::FP8_E4M3FN_ROW_BF16 && sm70_takes(x, weight, nullptr) &&
-        weight.n == qkv.ne[0] + z.ne[0] && qkv.ne[1] == cols && z.ne[1] == cols) {
-        sm70_project_gdn(x, weight, nullptr, qkv, z, policy, *workspace, stream);
-        return;
+    // The sm_70 routes take every dense parent format, NVFP4 and row-scaled FP8 included; on Volta
+    // the parents' own NVFP4/FP8 composites are Ampere/TMA kernels with slow fallbacks and read the
+    // stored layout, while the sm_70 routes also read the prepacked one.
+    if (sm70_single_parent_takes(x, weight, policy) && weight.n == qkv.ne[0] + z.ne[0] &&
+        qkv.ne[1] == cols && z.ne[1] == cols && qkv.ne[2] == 1 && qkv.ne[3] == 1 &&
+        z.ne[2] == 1 && z.ne[3] == 1) {
+        if (workspace != nullptr) {
+            sm70_project_gdn(x, weight, nullptr, qkv, z, policy, *workspace, stream);
+            return;
+        }
+        if (detail::sm70::direct_tokens(cols)) {
+            using detail::sm70::Destination;
+            const auto activation = detail::sm70::prepare_direct(x);
+            const Destination parts[] = {
+                {static_cast<__nv_bfloat16*>(qkv.data), qkv.ne[0], 0, 0, qkv.ne[0], false},
+                {static_cast<__nv_bfloat16*>(z.data), z.ne[0], 0, qkv.ne[0], z.ne[0], false}};
+            detail::sm70::project_for(activation, weight, parts, stream);
+            return;
+        }
     }
 
     if (weight.qtype == QType::NVFP4) {
@@ -566,7 +585,9 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
         constexpr std::int32_t kParentRows = kChannels + kZRows;
         const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
-        detail::validate_nvfp4_weight(weight, "nvfp4 gdn_input_proj_conv_snapshot");
+        if (weight.layout != QuantLayout::VoltaQpnPrepacked) {
+            detail::validate_nvfp4_weight(weight, "nvfp4 gdn_input_proj_conv_snapshot");
+        }
         if (weight.n != kParentRows || weight.k != kHidden) {
             throw std::invalid_argument(
                 "nvfp4 gdn_input_proj_conv_snapshot: unsupported weight shape");
@@ -581,6 +602,27 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                             "gdn_input_proj_conv_snapshot", "value");
         require_conv_tensor(z, kZRows, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_snapshot", "z");
+        if (sm70_single_parent_takes(x, weight, policy)) {
+            if (geometry.batch > 1) {
+                compose_batched_snapshot(
+                    x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                    snapshot_base_slots, query, key, value, z, kQueryRows, kKeyRows, kValueRows,
+                    geometry, workspace, stream,
+                    [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                        gdn_input_proj(x_flat, weight, projected, z_flat, policy, workspace,
+                                       stream);
+                    });
+            } else {
+                auto scope = workspace.scope();
+                ProjectedWorkspace scratch =
+                    allocate_projected_workspace(workspace, kChannels, geometry.width);
+                gdn_input_proj(x, weight, scratch.projected, z, policy, workspace, stream);
+                detail::gdn_projected_conv_snapshot_launch(
+                    scratch.projected, conv_weight, conv_states, valid_columns,
+                    initial_state_slots, snapshot_base_slots, query, key, value, stream);
+            }
+            return;
+        }
         const detail::Nvfp4GdnConvPlan plan =
             detail::nvfp4_gdn_conv_resolve_plan(policy, geometry.width, geometry.batch);
         if (geometry.batch > 1) {
@@ -611,7 +653,9 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
         constexpr std::int32_t kParentRows = kChannels + kZRows;
         const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
-        detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_snapshot");
+        if (weight.layout != QuantLayout::VoltaQpnPrepacked) {
+            detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_snapshot");
+        }
         if (weight.n != kParentRows || weight.k != kHidden) {
             throw std::invalid_argument(
                 "fp8 gdn_input_proj_conv_snapshot: unsupported weight shape");
@@ -639,6 +683,27 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                                                     &value,
                                                     &z};
         require_parent_nonoverlap(weight, tensors, workspace, "fp8 gdn_input_proj_conv_snapshot");
+        if (sm70_single_parent_takes(x, weight, policy)) {
+            if (geometry.batch > 1) {
+                compose_batched_snapshot(
+                    x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                    snapshot_base_slots, query, key, value, z, kQueryRows, kKeyRows, kValueRows,
+                    geometry, workspace, stream,
+                    [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                        gdn_input_proj(x_flat, weight, projected, z_flat, policy, workspace,
+                                       stream);
+                    });
+            } else {
+                auto scope = workspace.scope();
+                ProjectedWorkspace scratch =
+                    allocate_projected_workspace(workspace, kChannels, geometry.width);
+                gdn_input_proj(x, weight, scratch.projected, z, policy, workspace, stream);
+                detail::gdn_projected_conv_snapshot_launch(
+                    scratch.projected, conv_weight, conv_states, valid_columns,
+                    initial_state_slots, snapshot_base_slots, query, key, value, stream);
+            }
+            return;
+        }
         detail::fp8_gdn_snapshot_dispatch(x, weight, conv_weight, conv_states, valid_columns,
                                           initial_state_slots, snapshot_base_slots, query, key,
                                           value, z, policy, workspace, stream);
@@ -717,7 +782,9 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
         constexpr std::int32_t kParentRows = kChannels + kZRows;
         const ConvGeometry geometry        = require_record_input(x, kHidden);
-        detail::validate_nvfp4_weight(weight, "nvfp4 gdn_input_proj_conv_record");
+        if (weight.layout != QuantLayout::VoltaQpnPrepacked) {
+            detail::validate_nvfp4_weight(weight, "nvfp4 gdn_input_proj_conv_record");
+        }
         if (weight.n != kParentRows || weight.k != kHidden) {
             throw std::invalid_argument(
                 "nvfp4 gdn_input_proj_conv_record: unsupported weight shape");
@@ -737,6 +804,15 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                                   conv_record, query, key, value, z, workspace);
 
+        if (sm70_single_parent_takes(x, weight, policy)) {
+            compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                           conv_record, query, key, value, z, geometry, workspace, stream,
+                           [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
+                               gdn_input_proj(x_flat, weight, record_flat, z_flat, policy,
+                                              workspace, stream);
+                           });
+            return;
+        }
         const detail::Nvfp4GdnConvPlan plan =
             detail::nvfp4_gdn_conv_resolve_plan(policy, geometry.width, geometry.batch);
         if (plan.schedule == detail::Nvfp4GdnConvScheduleId::Materialized && geometry.batch > 1) {
@@ -771,7 +847,9 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
         constexpr std::int32_t kParentRows = kChannels + kZRows;
         const ConvGeometry geometry        = require_record_input(x, kHidden);
-        detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_record");
+        if (weight.layout != QuantLayout::VoltaQpnPrepacked) {
+            detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_record");
+        }
         if (weight.n != kParentRows || weight.k != kHidden) {
             throw std::invalid_argument("fp8 gdn_input_proj_conv_record: unsupported weight shape");
         }
@@ -793,6 +871,15 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
             &x,           &conv_weight, &conv_states, &valid_columns, &initial_state_slots,
             &conv_record, &query,       &key,         &value,         &z};
         require_parent_nonoverlap(weight, tensors, workspace, "fp8 gdn_input_proj_conv_record");
+        if (sm70_single_parent_takes(x, weight, policy)) {
+            compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                           conv_record, query, key, value, z, geometry, workspace, stream,
+                           [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
+                               gdn_input_proj(x_flat, weight, record_flat, z_flat, policy,
+                                              workspace, stream);
+                           });
+            return;
+        }
         detail::fp8_gdn_record_dispatch(x, weight, conv_weight, conv_states, valid_columns,
                                         initial_state_slots, conv_record, query, key, value, z,
                                         policy, workspace, stream);
@@ -1097,9 +1184,16 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
     }
-    // NVFP4 and FP8 parents keep their own routes (dispatch_single_parent).
-    if (parent_qtype != QType::NVFP4 && parent_qtype != QType::FP8_E4M3FN_ROW_BF16 &&
+    // NVFP4 and FP8 parents take the sm_70 routes too, except under AllowNvfp4Int8 (the stored
+    // plane int8 kernels), whose capacity stays the parent's own.
+    if (policy != LinearPolicy::AllowNvfp4Int8 &&
         sm70_formats(parent_qtype, parent_qtype, input_rows)) {
+        const bool nvfp4_or_fp8 = parent_qtype == QType::NVFP4 ||
+                                  parent_qtype == QType::FP8_E4M3FN_ROW_BF16;
+        if (nvfp4_or_fp8 && (parent_rows != 16384 || input_rows != 5120)) {
+            return single_parent_route_bytes(parent_qtype, parent_rows, input_rows, policy,
+                                             min_tokens, max_tokens);
+        }
         return sm70_projection_bytes(parent_qtype, parent_qtype, parent_rows, input_rows,
                                      min_tokens, max_tokens, without_integer(policy));
     }
@@ -1167,6 +1261,26 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
     validate_policy(policy);
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
+    if (policy != LinearPolicy::AllowNvfp4Int8 &&
+        sm70_formats(parent_qtype, parent_qtype, input_rows) &&
+        (parent_qtype == QType::NVFP4 || parent_qtype == QType::FP8_E4M3FN_ROW_BF16)) {
+        if ((parent_qtype == QType::NVFP4 &&
+             (parent_rows != detail::Nvfp4N16384K5120::kOutputRows ||
+              input_rows != detail::Nvfp4N16384K5120::kInputRows)) ||
+            (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+             (parent_rows != detail::Fp8N16384K5120::kOutputRows ||
+              input_rows != detail::Fp8N16384K5120::kInputRows))) {
+            throw std::invalid_argument(
+                "gdn_input_proj_conv_snapshot workspace: unsupported single-parent profile");
+        }
+        constexpr std::int32_t kChannels   = 10240;
+        const std::int32_t batch           = std::max(batch_size, 1);
+        const std::int32_t aggregate       = batch * max_width;
+        const std::size_t projection_bytes = gdn_input_proj_workspace_capacity_bytes(
+            parent_qtype, parent_rows, input_rows, without_integer(policy), batch * min_width,
+            aggregate);
+        return composed_snapshot_capacity(kChannels, aggregate, projection_bytes);
+    }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         parent_rows == detail::Fp8N16384K5120::kOutputRows &&
         input_rows == detail::Fp8N16384K5120::kInputRows) {
@@ -1268,6 +1382,23 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
     validate_policy(policy);
     require_record_capacity_domain(batch_size, min_width, max_width);
+    if (policy != LinearPolicy::AllowNvfp4Int8 &&
+        sm70_formats(parent_qtype, parent_qtype, input_rows) &&
+        (parent_qtype == QType::NVFP4 || parent_qtype == QType::FP8_E4M3FN_ROW_BF16)) {
+        if ((parent_qtype == QType::NVFP4 &&
+             (parent_rows != detail::Nvfp4N16384K5120::kOutputRows ||
+              input_rows != detail::Nvfp4N16384K5120::kInputRows)) ||
+            (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+             (parent_rows != detail::Fp8N16384K5120::kOutputRows ||
+              input_rows != detail::Fp8N16384K5120::kInputRows))) {
+            throw std::invalid_argument(
+                "gdn_input_proj_conv_record workspace: unsupported single-parent profile");
+        }
+        const std::int32_t batch = std::max(batch_size, 1);
+        return gdn_input_proj_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows,
+                                                       without_integer(policy),
+                                                       batch * min_width, batch * max_width);
+    }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         parent_rows == detail::Fp8N16384K5120::kOutputRows &&
         input_rows == detail::Fp8N16384K5120::kInputRows) {
