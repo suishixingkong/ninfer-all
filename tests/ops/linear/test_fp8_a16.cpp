@@ -104,6 +104,25 @@ int run_fp8_a16() {
         run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
                   {5120, 17408, 829U, Comparison::SampledRows, true, residual17408_invocations});
 
+    // Volta load-time prepacked layout (artifact/prepack_volta.h): the small-T kernels read the
+    // same bytes in their slot order, both direct (T <= 8) and through the prepared plane.
+    const std::vector<Invocation> prepack_invocations{{1},  {2},  {4},  {7},  {8},
+                                                      {9},  {16}, {33}, {64}, {65},
+                                                      {97}, {129}, {512}};
+    for (auto [n, k, seed] : {std::tuple{14336, 5120, 839U}, std::tuple{5120, 17408, 841U}}) {
+        ShapeCase prepack{n, k, seed, Comparison::SampledRows, true, prepack_invocations};
+        prepack.prepack = true;
+        failures += run_shape("FP8_A16 prepack", ActivationCompute::A16, make_fp8_weight, prepack);
+    }
+    {
+        const std::vector<Invocation> range_calls{{1}, {4}, {8}, {16}};
+        ShapeCase range{5120, 17408, 843U, Comparison::SampledRows, true, range_calls,
+                        ActivationSigns::CenteredWideRange};
+        range.prepack = true;
+        failures += run_shape("FP8_A16 prepack wide range", ActivationCompute::A16,
+                              make_fp8_weight, range);
+    }
+
     auto packed = make_fp8_weight(14336, 5120, 831U);
     try {
         (void)ops::detail::validate_fp8_weight(packed.weight, "FP8 validator test");

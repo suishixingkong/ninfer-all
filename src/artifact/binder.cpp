@@ -2,6 +2,7 @@
 
 #include "artifact/framing.h"
 #include "artifact/permute_row_split.h"
+#include "artifact/prepack_volta.h"
 #include "artifact/transcode.h"
 #include "core/qtype.h"
 
@@ -198,6 +199,33 @@ void Binder::panel_device(ObjectHandle object) {
     demand.panel = true;
 }
 
+void Binder::prepack_device(ObjectHandle object) {
+    if (selected(object)) {
+        auto& entry = selected_entry(object);
+        if (!volta_prepack_supported(entry.geometry)) {
+            throw ArtifactError(object_id(object) + ": object cannot take the Volta prepacked layout");
+        }
+        if (entry.panel) {
+            throw ArtifactError(object_id(object) + ": conflicting device layouts");
+        }
+        entry.qpn = true;
+        return;
+    }
+    const auto& tensor = reader_.directory().tensor(object);
+    auto& demand       = demands_.at(object.index);
+    if (!demand.device) {
+        throw ArtifactError(tensor.id +
+                            ": the Volta prepacked layout requires a device placement");
+    }
+    if (demand.panel || demand.transcode) {
+        throw ArtifactError(tensor.id + ": conflicting device layouts");
+    }
+    if (!volta_prepack_supported(reader_.geometry(object))) {
+        throw ArtifactError(tensor.id + ": object cannot take the Volta prepacked layout");
+    }
+    demand.qpn = true;
+}
+
 void Binder::evict_device(ObjectHandle object, std::uint32_t rank) {
     if (selected(object)) {
         throw ArtifactError(object_id(object) + ": a selected piece cannot be evictable");
@@ -365,7 +393,7 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
         plan.device_objects.push_back(DevicePlacement{
             .object = ObjectHandle{index}, .offset = offset, .bytes = bytes,
             .alignment = demand.alignment, .transcode = demand.transcode,
-            .rank = rank, .tail = demand.tail, .panel = demand.panel,
+            .rank = rank, .tail = demand.tail, .panel = demand.panel, .qpn = demand.qpn,
             .replica = rank != demand.device_rank.value_or(0)});
         capacity = checked_add(checked_add(offset, bytes, "device capacity"), demand.tail,
                                "device capacity");
@@ -421,6 +449,7 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
             placement.source    = entry.source;
             placement.selection = entry.selection;
             placement.panel     = entry.panel;
+            placement.qpn       = entry.qpn;
             plan.device_objects.push_back(std::move(placement));
             capacity = checked_add(checked_add(offset, entry.geometry.bytes, "device capacity"),
                                    entry.tail, "device capacity");

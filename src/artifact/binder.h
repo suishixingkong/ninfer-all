@@ -71,6 +71,10 @@ public:
     // The object must already have a device demand, or be a selected piece, and admit the layout
     // (a piece by its own rows), and every consumer must read QuantLayout::RowSplitPanel.
     void panel_device(ObjectHandle object);
+    // Materialize a device NVFP4 or row-scaled FP8 object in the Volta small-T prepacked layout
+    // (artifact/prepack_volta.h). The object must already have a device demand, or be a selected
+    // piece, and admit the layout; every consumer must read QuantLayout::VoltaQpnPrepacked.
+    void prepack_device(ObjectHandle object);
     // Moves a device object into the arena's evictable tail. Ranked objects follow every resident
     // object; ascending rank places the highest rank at the arena end, which an eviction pool
     // borrows first. A repeated request keeps the highest rank.
@@ -119,6 +123,7 @@ private:
         std::uint64_t alignment = 256;
         std::optional<QType> transcode;
         bool panel               = false;
+        bool qpn                 = false;
         std::uint32_t evict_rank = 0;
         std::uint64_t tail       = 0;
         std::optional<std::size_t> device_rank;
@@ -137,6 +142,7 @@ private:
         std::uint64_t alignment = 256;
         std::uint64_t tail      = 0;
         bool panel              = false;
+        bool qpn                = false;
     };
 
     [[nodiscard]] Selected& selected_entry(ObjectHandle object);

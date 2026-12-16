@@ -11,8 +11,10 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
+#include "artifact/prepack_volta.h"
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
+#include "core/weight_view.h"
 #include "core/qtype.h"
 #include "direct_bf16_weight.cuh"
 #include "ninfer_bench_common.h"
@@ -24,6 +26,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -113,6 +116,7 @@ struct Options {
     bool have_suite     = false;
     bool profile        = false;
     bool graph          = false;
+    bool prepack        = false;
     int graph_calls     = 1;
     QType qtype         = QType::Q4_G64_FP16;
     LinearPolicy policy = LinearPolicy::A16Only;
@@ -395,6 +399,7 @@ void usage(const char* argv0) {
                  "  --out bf16|fp32    Output dtype (default bf16); fp32 is a tensor-parallel\n"
                  "                     rank's partial sum.\n"
                  "  --execution MODE   eager (default) or graph; time the complete Op.\n"
+                 "  --prepack          Apply the Volta load-time prepack to NVFP4/FP8 weights.\n"
                  "  --graph-calls N    Calls per timed graph (1..64, default 1); report per call.\n"
                  "  --profile          Capture exactly one post-warmup public Linear call.\n"
                  "  --warmup N         Warmup calls per point (default %d).\n"
@@ -442,6 +447,8 @@ Options parse_args(int argc, char** argv) {
             opt.graph_calls = parse_nonnegative_int(next("graph-calls"), "graph-calls");
         } else if (arg == "--profile") {
             opt.profile = true;
+        } else if (arg == "--prepack") {
+            opt.prepack = true;
         } else if (arg == "--warmup") {
             opt.warmup = parse_nonnegative_int(next("warmup"), "warmup");
         } else if (arg == "--repeat") {
@@ -642,6 +649,21 @@ LinearBenchWeight make_weight(QType qtype, std::int32_t n, std::int32_t k) {
     return {std::move(packed.storage), packed.weight, model_bytes};
 }
 
+// The load-time Volta prepack (artifact/prepack_volta.h), as the qwen3_5 loader applies it to
+// NVFP4 and row-scaled FP8 projections on sm_70.
+void apply_prepack(LinearBenchWeight& weight, const Options& opt) {
+    if (!opt.prepack) { return; }
+    const Weight& w = weight.weight;
+    const std::array<std::uint64_t, 2> extent{
+        static_cast<std::uint64_t>(w.shape[0]), static_cast<std::uint64_t>(w.shape[1])};
+    const WeightGeometry geometry = weight_geometry(w.qtype, w.layout, extent);
+    if (!artifact::volta_prepack_supported(geometry)) {
+        throw std::invalid_argument("--prepack: this weight cannot take the Volta prepacked layout");
+    }
+    artifact::prepack_volta_weight(geometry, static_cast<std::byte*>(weight.storage.p), nullptr);
+    weight.weight.layout = QuantLayout::VoltaQpnPrepacked;
+}
+
 void fill_activation(DeviceBuffer& buffer, std::uint64_t elements, cudaStream_t stream) {
     fill_bf16_kernel<<<launch_grid(elements), 256, 0, stream>>>(
         static_cast<__nv_bfloat16*>(buffer.p), elements, 101U);
@@ -765,6 +787,7 @@ std::vector<Result> run_group(const PointGroup& group, const Options& opt, Devic
         checked_mul(static_cast<std::uint64_t>(group.n), max_t, "output allocation");
 
     LinearBenchWeight weight = make_weight(group.qtype, group.n, group.k);
+    apply_prepack(weight, opt);
     DeviceBuffer x(checked_mul(x_elements, 2, "activation allocation bytes"));
     DeviceBuffer out(
         checked_mul(out_elements, output_element_bytes(opt), "output allocation bytes"));
@@ -822,6 +845,7 @@ void run_profile(const BenchPoint& point, const Options& opt, DeviceBuffer& flus
     const std::uint64_t out_elements =
         checked_mul(static_cast<std::uint64_t>(point.n), point.t, "output allocation");
     LinearBenchWeight weight = make_weight(point.qtype, point.n, point.k);
+    apply_prepack(weight, opt);
     DeviceBuffer x(checked_mul(x_elements, 2, "activation allocation bytes"));
     DeviceBuffer out(
         checked_mul(out_elements, output_element_bytes(opt), "output allocation bytes"));

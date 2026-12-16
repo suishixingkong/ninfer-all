@@ -17,6 +17,14 @@ set_tests_properties(
   ninfer_artifact_permute_row_split_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_artifact_prepack_volta_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepack_volta.cpp"
+  LIBRARIES ninfer_artifact)
+
+set_tests_properties(
+  ninfer_artifact_prepack_volta_test
+  PROPERTIES SKIP_RETURN_CODE 77)
+
 # Standalone: writer_interop.py runs it as an executable path, and the symbol wrapping below must not
 # reach any other test.
 if(MSVC)

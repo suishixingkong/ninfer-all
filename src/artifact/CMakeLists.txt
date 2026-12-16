@@ -9,6 +9,7 @@ add_library(ninfer_artifact STATIC
   selection.cpp
   transcode.cpp
   permute_row_split.cu
+  prepack_volta.cu
   views.cpp
 )
 ninfer_internal_includes(ninfer_artifact)

@@ -1,4 +1,8 @@
+#include <array>
+
+#include "artifact/prepack_volta.h"
 #include "core/weight.h"
+#include "core/weight_view.h"
 #include "ops/linear_swiglu/linear_swiglu_test_common.h"
 
 #include "core/arena.h"
@@ -8,6 +12,7 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ops/linear/nvfp4/nvfp4_int8_grouped_host.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -264,6 +269,11 @@ void validate_profile(const Profile& profile) {
     if (profile.valid_scale_words && !nvfp4) {
         throw std::invalid_argument("linear_swiglu test: valid scale words are an NVFP4 fixture");
     }
+    if (profile.prepack && ((!nvfp4 && !fp8) ||
+                            profile.activation_compute != ActivationCompute::A16)) {
+        throw std::invalid_argument(
+            "linear_swiglu test: prepack is an NVFP4/FP8 A16 fixture");
+    }
 }
 
 } // namespace
@@ -274,6 +284,10 @@ int run_profile(std::string_view label, const Profile& profile,
                 std::span<const std::int32_t> token_cases,
                 std::span<const std::int32_t> graph_cases) {
     validate_profile(profile);
+    if (profile.prepack && !ops::detail::sm70::enabled()) {
+        std::cout << "SKIP " << label << ": the Volta prepacked layout needs an sm_70 device\n";
+        return 0;
+    }
     // An Int8Grouped profile names the policy that admits the int8 family, and that policy is the
     // whole switch: the plan, the capacity query and the launch all read it, at every width. The
     // wide mainloop follows the route table, so a case that wants the other one pins it itself; the
@@ -315,7 +329,24 @@ int run_profile(std::string_view label, const Profile& profile,
 
     test::GuardedDeviceBuffer device_weight(host_weight.payload.size());
     device_weight.copy_from_host(host_weight.payload.data(), host_weight.payload.size());
-    const Weight weight = host_weight.device_weight(device_weight.data());
+    Weight weight = host_weight.device_weight(device_weight.data());
+    std::vector<std::uint8_t> expected_weight = host_weight.payload;
+    if (profile.prepack) {
+        const std::array<std::uint64_t, 2> extent{
+            static_cast<std::uint64_t>(profile.gate_up_rows),
+            static_cast<std::uint64_t>(profile.input_rows)};
+        const WeightGeometry geometry =
+            weight_geometry(weight.qtype, weight.layout, extent);
+        if (!artifact::volta_prepack_supported(geometry)) {
+            throw std::invalid_argument("linear_swiglu test: profile cannot take the Volta prepack");
+        }
+        artifact::prepack_volta_weight(geometry, static_cast<std::byte*>(device_weight.data()),
+                                       nullptr);
+        test::cuda_check(cudaDeviceSynchronize(), "prepack the weight for Volta");
+        weight.layout = QuantLayout::VoltaQpnPrepacked;
+        expected_weight.resize(device_weight.bytes());
+        device_weight.copy_to_host(expected_weight.data(), expected_weight.size());
+    }
 
     test::GuardedDeviceBuffer device_activation(host_activation.size() * sizeof(std::uint16_t));
     device_activation.copy_from_host(host_activation.data(),
@@ -470,7 +501,7 @@ int run_profile(std::string_view label, const Profile& profile,
     failures += verify_unchanged(std::string(label) + " activation", device_activation,
                                  final_input.data(), final_input.size() * sizeof(std::uint16_t));
     failures += verify_unchanged(std::string(label) + " weight", device_weight,
-                                 host_weight.payload.data(), host_weight.payload.size());
+                                 expected_weight.data(), expected_weight.size());
     return failures;
 }
 

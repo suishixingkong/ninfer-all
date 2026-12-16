@@ -331,6 +331,12 @@ int main(int argc, char** argv) {
         failures += run_profile(
             "LinearSwiGLU NVFP4_A16 valid scale words",
             {QType::NVFP4, 34816, 5120, 17408, 1809U, ActivationCompute::A16, true}, kA16Cases);
+        // The Volta load-time prepacked weight layout (artifact/prepack_volta.h): the sm_70
+        // small-T route reads the decoded weight from its slot order.
+        failures += run_profile(
+            "LinearSwiGLU NVFP4_A16 prepack",
+            {QType::NVFP4, 34816, 5120, 17408, 1819U, ActivationCompute::A16, false, true},
+            kA16Cases);
         failures += run_profile("LinearSwiGLU NVFP4_A4",
                                 {QType::NVFP4, 34816, 5120, 17408, 1803U, ActivationCompute::A4},
                                 kA4Cases, std::array<std::int32_t, 4>{65, 97, 128, 129});

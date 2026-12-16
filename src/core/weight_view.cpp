@@ -163,6 +163,26 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = k / 16;
         out.code_bytes          = out.elements / 2;
         out.scale_offset        = aligned(out.code_bytes, 256);
+    } else if (layout == QuantLayout::VoltaQpnPrepacked) {
+        if (n % kVoltaPrepackRows || k % 64) {
+            throw std::invalid_argument("Volta prepacked requires N%16=0 and K%64=0");
+        }
+        if (format == QType::NVFP4) {
+            if (n % 128) { throw std::invalid_argument("NVFP4 requires N%128=0"); }
+            out.group_size          = 16;
+            out.code_bytes_per_row  = k / 2;
+            out.scale_bytes_per_row = k / 16;
+            out.code_bytes          = out.elements / 2;
+            out.scale_offset        = aligned(out.code_bytes, 256);
+        } else if (format == QType::FP8_E4M3FN_ROW_BF16) {
+            out.group_size          = k;
+            out.code_bytes_per_row  = k;
+            out.scale_bytes_per_row = 2;
+            out.code_bytes          = out.elements;
+            out.scale_offset        = aligned(out.code_bytes, 256);
+        } else {
+            throw std::invalid_argument("Volta prepacked layout requires NVFP4 or row-scaled FP8");
+        }
     } else {
         throw std::invalid_argument("unknown quantized weight layout");
     }
@@ -220,6 +240,14 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         group >= geometry.padded_columns / geometry.group_size) {
         throw std::invalid_argument("weight scale coordinate exceeds its parent");
     }
+    if (geometry.layout == QuantLayout::VoltaQpnPrepacked &&
+        geometry.format == QType::NVFP4) {
+        const auto inner  = row % kVoltaPrepackRows;
+        const auto slot   = volta_prepack_slot(static_cast<int>(inner));
+        const auto chunks = geometry.shape[1] / 64;
+        return geometry.scale_offset +
+               (row / kVoltaPrepackRows * chunks + group / 4) * 64 + slot * 4 + group % 4;
+    }
     if (geometry.layout == QuantLayout::BlockScaleK16M128x4) {
         const auto inner = row % 128;
         return geometry.scale_offset + (row / 128 * (geometry.shape[1] / 64) + group / 4) * 512 +
@@ -249,11 +277,20 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
     if (g.layout == QuantLayout::RowSplitPanel && out.row_begin % kRowSplitPanelRows) {
         throw std::invalid_argument("panel-major row slice must begin on a panel boundary");
     }
+    if (g.layout == QuantLayout::VoltaQpnPrepacked && out.row_begin != 0) {
+        throw std::invalid_argument("Volta prepacked weight cannot be row-sliced");
+    }
     out.code_row_bytes  = g.code_bytes_per_row;
     out.high_row_bytes  = g.high_bytes_per_row;
     out.scale_row_bytes = g.scale_bytes_per_row;
     if (g.row_stride_bytes) {
         out.code_row_bytes = out.scale_row_bytes = g.row_stride_bytes;
+    }
+    if (g.layout == QuantLayout::VoltaQpnPrepacked) {
+        out.codes           = parent.data;
+        out.scales          = g.scale_bytes ? parent.data + g.scale_offset : nullptr;
+        out.swizzled_scales = g.format == QType::NVFP4;
+        return out;
     }
     out.codes           = parent.data + out.row_begin * out.code_row_bytes;
     if (g.high_bytes) {
@@ -305,7 +342,8 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         throw std::invalid_argument("quantized native Weight requires unchanged parent K");
     }
     const auto planes = weight_row_planes(region);
-    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4) &&
+    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4 ||
+         g.layout == QuantLayout::VoltaQpnPrepacked) &&
         !is_complete_weight(view)) {
         throw std::invalid_argument(
             "this native Weight input requires a complete FP8/NVFP4 parent");
@@ -326,7 +364,9 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.scale_nb[0]                = scale_bytes;
         out.scale_nb[1]                = static_cast<std::int64_t>(g.scale_bytes_per_row);
         out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
-    } else if (g.layout == QuantLayout::RowScale) {
+    } else if (g.layout == QuantLayout::RowScale ||
+               (g.layout == QuantLayout::VoltaQpnPrepacked &&
+                g.format == QType::FP8_E4M3FN_ROW_BF16)) {
         out.scale_dtype = DType::BF16;
         out.scale_ne[0] = out.n;
         out.scale_nb[0] = 2;
@@ -336,7 +376,8 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.scale_ne[0] = out.n;
         out.scale_nb[0] = static_cast<std::int64_t>(g.row_stride_bytes);
         out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[0] * out.n;
-    } else if (g.layout == QuantLayout::BlockScaleK16M128x4) {
+    } else if (g.layout == QuantLayout::BlockScaleK16M128x4 ||
+               (g.layout == QuantLayout::VoltaQpnPrepacked && g.format == QType::NVFP4)) {
         out.scale_dtype         = DType::FP8_E4M3FN;
         out.weight_divisors     = region.parent->data + g.divisor_offset;
         out.weight_divisor_rows = dimension(g.shape[0] / g.divisor_count);

@@ -80,6 +80,10 @@ struct ShapeCase {
     // The row-split weight permuted into the panel layout (artifact/permute_row_split.h), as the
     // loader leaves a Volta rank's projections; the case is skipped on other devices.
     bool panel = false;
+    // The NVFP4 or row-scaled FP8 weight prepacked for the Volta small-T kernels
+    // (artifact/prepack_volta.h), as the loader leaves a Volta rank's projections; skipped on
+    // other devices.
+    bool prepack = false;
 };
 
 using WeightGenerator = quantized_weight::PackedWeight (*)(std::int32_t, std::int32_t,

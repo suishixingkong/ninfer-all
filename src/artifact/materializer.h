@@ -37,6 +37,9 @@ struct DevicePlacement {
     // Set when the row-split object is permuted into the panel layout after every upload
     // (Binder::panel_device); the device parent then carries QuantLayout::RowSplitPanel.
     bool panel = false;
+    // Set when the NVFP4/FP8 object is prepacked for the sm_70 small-T kernels after every upload
+    // (Binder::prepack_device); the device parent carries QuantLayout::VoltaQpnPrepacked.
+    bool qpn = false;
     // Set for a piece of a stored object (Binder::select_device): `object` is then a handle past
     // the artifact's objects, and the bytes are `selection` of `source`.
     std::optional<ObjectHandle> source;

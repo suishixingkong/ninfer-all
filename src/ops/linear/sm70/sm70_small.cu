@@ -106,10 +106,17 @@ void with_decoder(const Weight& w, F&& f) {
     case QType::BF16:
         return f(Bf16Decoder{static_cast<const __nv_bfloat16*>(w.qdata), w.k});
     case QType::FP8_E4M3FN_ROW_BF16:
-        return f(Fp8Decoder{static_cast<const std::uint8_t*>(w.qdata), w.k});
+        if (w.layout == QuantLayout::VoltaQpnPrepacked) {
+            return f(Fp8Decoder<true>{static_cast<const std::uint8_t*>(w.qdata), w.k});
+        }
+        return f(Fp8Decoder<false>{static_cast<const std::uint8_t*>(w.qdata), w.k});
     case QType::NVFP4:
-        return f(Nvfp4Decoder{static_cast<const std::uint8_t*>(w.qdata),
-                              static_cast<const std::uint8_t*>(w.scales), w.k});
+        if (w.layout == QuantLayout::VoltaQpnPrepacked) {
+            return f(Nvfp4Decoder<true>{static_cast<const std::uint8_t*>(w.qdata),
+                                        static_cast<const std::uint8_t*>(w.scales), w.k});
+        }
+        return f(Nvfp4Decoder<false>{static_cast<const std::uint8_t*>(w.qdata),
+                                     static_cast<const std::uint8_t*>(w.scales), w.k});
     default:
         break;
     }
@@ -294,7 +301,7 @@ void small_swiglu(const Activation& x, const Weight& gate, const Weight* up, Ten
     if (out.dtype != DType::BF16 || out.ne[1] != x.tokens || gate.k != x.k || !small_shape(gate) ||
         (joined ? gate.n != 2 * rows
                 : (gate.n != rows || up->n != rows || up->k != x.k || up->qtype != gate.qtype ||
-                   !small_shape(*up)))) {
+                   up->layout != gate.layout || !small_shape(*up)))) {
         throw std::invalid_argument("sm70 small-T swiglu: unsupported weights or output");
     }
 #if defined(NINFER_TIER_VOLTA)

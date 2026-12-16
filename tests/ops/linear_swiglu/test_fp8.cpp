@@ -96,6 +96,13 @@ int main() {
             "LinearSwiGLU FP8_A16",
             {QType::FP8_E4M3FN_ROW_BF16, 34816, 5120, 17408, 1811U, ActivationCompute::A16},
             kA16Cases, std::array<std::int32_t, 1>{16});
+        // The Volta load-time prepacked weight layout (artifact/prepack_volta.h): the sm_70
+        // small-T route reads the decoded weight from its slot order.
+        failures += run_profile(
+            "LinearSwiGLU FP8_A16 prepack",
+            {QType::FP8_E4M3FN_ROW_BF16, 34816, 5120, 17408, 1823U, ActivationCompute::A16, false,
+             true},
+            kA16Cases, std::array<std::int32_t, 1>{16});
         failures += run_profile(
             "LinearSwiGLU FP8_A8",
             {QType::FP8_E4M3FN_ROW_BF16, 34816, 5120, 17408, 1813U, ActivationCompute::A8},

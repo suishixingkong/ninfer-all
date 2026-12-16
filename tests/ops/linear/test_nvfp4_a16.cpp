@@ -46,6 +46,30 @@ int run_nvfp4_a16() {
             {n,k,739U,Comparison::SampledRows,true,draft_calls});
         failures += verify_workspace_envelopes(QType::NVFP4,n,k);
     }
+    // Volta load-time prepacked layout (artifact/prepack_volta.h): the small-T kernels read the
+    // same bytes in their slot order. Both the direct path (T <= 8) and the prepared plane, the
+    // wider small-T widths and the cuBLAS dequantize route are exercised.
+    const std::vector<Invocation> prepack_invocations{{1},   {2},   {4},   {7},   {8},
+                                                      {9},   {16},  {33},  {64},  {65},
+                                                      {97},  {129}, {512}};
+    for (auto [n, k, seed] : {std::tuple{14336, 5120, 751U}, std::tuple{16384, 5120, 753U},
+                              std::tuple{34816, 5120, 757U}, std::tuple{5120, 6144, 761U},
+                              std::tuple{5120, 17408, 763U}}) {
+        ShapeCase prepack{n, k, seed, Comparison::SampledRows, true, prepack_invocations};
+        prepack.prepack = true;
+        failures += run_shape("NVFP4_A16 prepack", ActivationCompute::A16, make_nvfp4_weight,
+                              prepack);
+    }
+    // Saturation correction (add_saturated) through the prepacked layout and a BF16 range FP16
+    // cannot hold.
+    {
+        const std::vector<Invocation> range_calls{{1}, {4}, {8}, {16}};
+        ShapeCase range{5120, 17408, 769U, Comparison::SampledRows, true, range_calls,
+                        ActivationSigns::CenteredWideRange};
+        range.prepack = true;
+        failures += run_shape("NVFP4_A16 prepack wide range", ActivationCompute::A16,
+                              make_nvfp4_weight, range);
+    }
     return failures;
 }
 

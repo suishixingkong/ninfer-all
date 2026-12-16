@@ -24,6 +24,7 @@
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_bf16_f16.cuh"
 #include "ops/linear/sm70/sm70_gemm.h"
+#include "ops/linear/sm70/sm70_nvfp4.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -374,6 +375,7 @@ __device__ __forceinline__ unsigned e4m3_lanes_to_f16x2_scaled(unsigned lanes) {
     return ((lanes & 0x007f007fu) << 7) | ((lanes & 0x00800080u) << 8);
 }
 
+template <bool Prepacked>
 struct Fp8Decoder {
     static constexpr int kChunk        = 64;
     static constexpr int kUnroll       = 2;
@@ -387,11 +389,24 @@ struct Fp8Decoder {
     };
 
     __device__ __forceinline__ Raw load(std::int32_t row, int chunk) const {
-        const uint4* p = reinterpret_cast<const uint4*>(codes + static_cast<std::int64_t>(row) * k +
-                                                        chunk * kSmallChunk);
         Raw raw;
+        if constexpr (Prepacked) {
+            // [tile16][chunk][q][slot][16 B]: a warp's 16 lanes of a tile read one contiguous run.
+            const int slot = volta_prepack_slot(row & (kVoltaPrepackRows - 1));
+            const std::int64_t chunks = k / kSmallChunk;
+            const std::uint8_t* block =
+                codes + ((static_cast<std::int64_t>(row >> 4) * chunks + chunk) * 4) * 256 +
+                slot * 16;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) { raw.v[i] = __ldg(p + i); }
+            for (int q = 0; q < 4; ++q) {
+                raw.v[q] = __ldg(reinterpret_cast<const uint4*>(block + q * 256));
+            }
+        } else {
+            const uint4* p = reinterpret_cast<const uint4*>(
+                codes + static_cast<std::int64_t>(row) * k + chunk * kSmallChunk);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { raw.v[i] = __ldg(p + i); }
+        }
         return raw;
     }
 
@@ -406,10 +421,12 @@ struct Fp8Decoder {
     }
 };
 
+template <bool Prepacked>
 struct Nvfp4Decoder {
     static constexpr int kChunk       = 64;
     static constexpr int kUnroll      = 2;
     static constexpr int kScaleGroups = 0;
+    static constexpr float kValueScale = 256.0f; // nvfp4_decode_e4m3_scale's 2^-8
     const std::uint8_t* codes         = nullptr;
     const std::uint8_t* scales        = nullptr;
     std::int32_t k                    = 0;
@@ -420,9 +437,24 @@ struct Nvfp4Decoder {
     };
 
     __device__ __forceinline__ Raw load(std::int32_t row, int chunk) const {
+        Raw raw;
+        if constexpr (Prepacked) {
+            // [tile16][chunk][half][slot][16 B] and [tile16][chunk][slot][4 B]: lanes of a tile
+            // read contiguous runs.
+            const int slot = volta_prepack_slot(row & (kVoltaPrepackRows - 1));
+            const std::int64_t chunks = k / kSmallChunk;
+            const std::uint8_t* block =
+                (codes + ((static_cast<std::int64_t>(row >> 4) * chunks + chunk) * 2) * 256) +
+                slot * 16;
+            raw.v[0]              = __ldg(reinterpret_cast<const uint4*>(block));
+            raw.v[1]              = __ldg(reinterpret_cast<const uint4*>(block + 256));
+            raw.scale_bytes       = __ldg(reinterpret_cast<const unsigned*>(
+                scales + ((static_cast<std::int64_t>(row >> 4) * chunks + chunk) * 64) +
+                slot * 4));
+            return raw;
+        }
         const uint4* p = reinterpret_cast<const uint4*>(
             codes + static_cast<std::int64_t>(row) * (k / 2) + chunk * 32);
-        Raw raw;
         raw.v[0]              = __ldg(p);
         raw.v[1]              = __ldg(p + 1);
         const int inner       = row & 127;
@@ -433,22 +465,16 @@ struct Nvfp4Decoder {
     }
 
     // Group g: codes 8g..8g+7 in the nibbles of word g, scaled by the block scale of 16-value
-    // block g / 2.
+    // block g / 2. The shift decode yields the pairs (j, j + 4) the P8 product expects directly.
     __device__ __forceinline__ void decode(const Raw& raw, int g, Fragments& a) const {
-        const unsigned w = reinterpret_cast<const unsigned*>(raw.v)[g];
-        __nv_fp8_e4m3 scale_word;
-        scale_word.__x =
-            static_cast<__nv_fp8_storage_t>((raw.scale_bytes >> ((g >> 1) * 8)) & 0xffu);
-        const float scale = float(scale_word);
-        unsigned natural[4];
+        const unsigned w              = reinterpret_cast<const unsigned*>(raw.v)[g];
+        const std::uint8_t scale_byte =
+            static_cast<std::uint8_t>((raw.scale_bytes >> ((g >> 1) * 8)) & 0xffu);
+        const __half2 scale = nvfp4_decode_e4m3_scale(scale_byte);
+        __half2 pairs[4];
+        nvfp4_decode_e2m1_quad(w, __float2half2_rn(16384.0f), pairs);
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            __nv_fp4x2_e2m1 pair;
-            pair.__x       = static_cast<__nv_fp4x2_storage_t>((w >> (8 * p)) & 0xffu);
-            const float2 f = static_cast<float2>(pair);
-            natural[p]     = half2_bits(__floats2half2_rn(f.x * scale, f.y * scale));
-        }
-        p8_from_natural(natural[0], natural[1], natural[2], natural[3], a);
+        for (int j = 0; j < 4; ++j) { a[j] = half2_bits(__hmul2(pairs[j], scale)); }
     }
 };
 
@@ -526,7 +552,7 @@ __device__ __forceinline__ void add_saturated(const Decoder& dec,
     constexpr int Span   = Decoder::kScaleGroups != 0 ? Decoder::kScaleGroups : 1;
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const int source     = (lane & 0x1c) | (lane & 1);
-#pragma unroll
+#pragma unroll 1
     for (int j = 0; j < Tiles; ++j) {
 #pragma unroll
         for (int cc = 0; cc < 8; ++cc) {
@@ -536,7 +562,7 @@ __device__ __forceinline__ void add_saturated(const Decoder& dec,
                 const uint4* column = reinterpret_cast<const uint4*>(
                     xb + static_cast<std::int64_t>(col0 + c) * k + chunk * Chunk);
                 float part = 0.0f;
-#pragma unroll 1
+#pragma unroll
                 for (int g = 0; g < Groups; ++g) {
                     // a[p] holds weights p and p + 4 of the group, v its natural pairs.
                     Fragments a;
@@ -624,6 +650,7 @@ small_tile(const Decoder& first, const Decoder& second, std::int32_t first_row0,
     }
     const int chunks = k / Chunk;
     __half* stage    = shared.stage[warp];
+    bool any_saturated = false;
     // The warps take turns of U consecutive chunks: lane reads of U records of one row at once.
     for (int first_chunk = warp * U; first_chunk < chunks; first_chunk += U * Warps) {
         typename Decoder::Raw raw[U];
@@ -692,7 +719,20 @@ small_tile(const Decoder& first, const Decoder& second, std::int32_t first_row0,
                     }
                 }
             }
-            if (saturated) { add_saturated(dec, raw[u], xb, k, col0, cols, chunk, acc); }
+            any_saturated = any_saturated || saturated;
+        }
+    }
+    // Saturation is rare; its correction is a separate pass over this warp's chunks after the hot
+    // loop so the branch does not inflate the loop's register need or halve its occupancy.
+    if (__any_sync(0xffffffffu, any_saturated)) {
+        for (int first_chunk = warp * U; first_chunk < chunks; first_chunk += U * Warps) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int chunk = first_chunk + u;
+                if (chunk >= chunks) { break; }
+                const typename Decoder::Raw raw = dec.load(row, chunk);
+                add_saturated(dec, raw, xb, k, col0, cols, chunk, acc);
+            }
         }
     }
     __syncthreads(); // every warp is done with its stage before the partial tiles overwrite them

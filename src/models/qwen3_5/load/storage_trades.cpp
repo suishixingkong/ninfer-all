@@ -1,6 +1,7 @@
 #include "models/qwen3_5/load/bindings.h"
 
 #include "artifact/permute_row_split.h"
+#include "artifact/prepack_volta.h"
 #include "core/qtype.h"
 
 #include <span>
@@ -80,7 +81,8 @@ void apply_storage_trades(Bindings& bindings, const Config& config, const ModelW
 }
 
 void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
-                          std::span<const ops::DeviceTier> rank_tiers) {
+                          std::span<const ops::DeviceTier> rank_tiers,
+                          const LoadOptions& options) {
     if constexpr (!ops::kBuildVolta) {
         (void)bindings;
         (void)weights;
@@ -109,36 +111,65 @@ void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
             projections.push_back(id);
         }
     };
+    // Projections the sm_70 small-T projection kernels read directly (attention, GDN, dense FFN
+    // and the MTP input projection). A MoE layer's shared experts are excluded: SparseMoe keeps
+    // them in the stored layout and validates it, so prepacking them would reject the model.
+    std::vector<bool> direct(bindings.weights.size(), false);
+    std::vector<WeightId> direct_projections;
+    const auto take_direct = [&](WeightId id) {
+        take(id);
+        if (id.index < direct.size() && !direct[id.index]) {
+            direct[id.index] = true;
+            direct_projections.push_back(id);
+        }
+    };
     const auto dense = [&](const DenseWeights& d) {
         take(d.gate);
         take(d.up);
         take(d.down);
     };
+    const auto dense_direct = [&](const DenseWeights& d) {
+        take_direct(d.gate);
+        take_direct(d.up);
+        take_direct(d.down);
+    };
     const auto ffn = [&](const BlockWeights& block) {
         if (const auto* d = std::get_if<DenseWeights>(&block.ffn)) {
             dense(*d);
+            dense_direct(*d);
         } else {
             dense(std::get<MoeWeights>(block.ffn).shared);
         }
     };
     for (const auto& block : weights.text.layers) {
         if (const auto* a = std::get_if<AttentionWeights>(&block.mixer)) {
-            for (const WeightId id : {a->query, a->key, a->gate, a->value, a->output}) { take(id); }
+            for (const WeightId id : {a->query, a->key, a->gate, a->value, a->output}) {
+                take_direct(id);
+            }
         } else {
             const auto& g = std::get<GdnWeights>(block.mixer);
-            for (const WeightId id : {g.query, g.key, g.value, g.z, g.output}) { take(id); }
+            // The GDN input projection's query/key/value/z parent is read by the conv snapshot and
+            // record wrappers, which validate the stored layout and have no sm_70 prepacked route;
+            // keep it stored. Its output projection reaches the ordinary Linear Ops and can be
+            // prepacked.
+            for (const WeightId id : {g.query, g.key, g.value, g.z}) { take(id); }
+            take_direct(g.output);
         }
         ffn(block);
     }
     if (weights.mtp) {
-        take(weights.mtp->input_projection);
+        take_direct(weights.mtp->input_projection);
         ffn(weights.mtp->layer);
     }
     std::unordered_map<std::size_t, bool> only_projections;
+    std::unordered_map<std::size_t, bool> only_direct;
     for (std::size_t i = 0; i < bindings.weights.size(); ++i) {
         for (const auto& part : bindings.weights[i].reference.binding.parts) {
             const auto [entry, inserted] = only_projections.emplace(part.object.index, selected[i]);
             if (!inserted) { entry->second = entry->second && selected[i]; }
+            const auto [direct_entry, direct_inserted] =
+                only_direct.emplace(part.object.index, direct[i]);
+            if (!direct_inserted) { direct_entry->second = direct_entry->second && direct[i]; }
         }
     }
     for (const WeightId id : projections) {
@@ -157,6 +188,20 @@ void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
                 geometry.layout == QuantLayout::RowSplit &&
                 artifact::row_split_panel_supported(geometry)) {
                 bindings.binder.panel_device(part.object);
+            }
+            // NVFP4 and row-scaled FP8 projections take the sm_70 small-T prepacked layout: the
+            // same bytes in the slot order those kernels read, so a warp's weight loads coalesce.
+            // The NVFP4 W4A8 int8 routes read the stored scale swizzle and code order directly
+            // (nvfp4_format), so a model that selects them keeps the stored layout.
+            const bool nvfp4_int8 = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
+            const bool prepack_format =
+                (geometry.format == QType::NVFP4 && !nvfp4_int8 &&
+                 geometry.layout == QuantLayout::BlockScaleK16M128x4) ||
+                (geometry.format == QType::FP8_E4M3FN_ROW_BF16 &&
+                 geometry.layout == QuantLayout::RowScale);
+            if (prepack_format && only_direct.at(part.object.index) &&
+                artifact::volta_prepack_supported(geometry)) {
+                bindings.binder.prepack_device(part.object);
             }
         }
     }

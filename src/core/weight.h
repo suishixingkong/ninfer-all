@@ -4,6 +4,12 @@
 
 #include <cstdint>
 
+#if defined(__CUDACC__)
+#    define NINFER_WEIGHT_HD __host__ __device__
+#else
+#    define NINFER_WEIGHT_HD
+#endif
+
 namespace ninfer {
 
 // The planes' stored format. Its formats and their ggml block shapes are in core/qtype.h, which a
@@ -23,6 +29,12 @@ enum class QuantLayout : std::uint16_t {
     // Rows of whole ggml blocks, as a GGUF stores them.
     GgufBlocks = 5,
     RowInterleaved = 6,
+    // NVFP4 and row-scaled FP8 planes permuted for the sm_70 small-T kernels (sm70_small.cuh):
+    // each 16-row tile's codes for one 64-value K chunk sit in the slot order those kernels' lanes
+    // read them, so a warp's loads are contiguous runs instead of one record per scattered row.
+    // Same size and bytes as the stored planes; device-only -- produced by a load-time prepack,
+    // never stored in a `.ninfer`.
+    VoltaQpnPrepacked = 7,
 };
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the
@@ -37,6 +49,16 @@ static_assert((1 << kRowSplitPanelShift) == kRowSplitPanelRows,
 // to the row-major one. Nothing but this decides which a kernel reads.
 [[nodiscard]] constexpr int row_split_panel_shift(QuantLayout layout) {
     return layout == QuantLayout::RowSplitPanel ? kRowSplitPanelShift : 0;
+}
+
+// Rows per slot-ordered tile of QuantLayout::VoltaQpnPrepacked, and the slot a row occupies in
+// its tile. The sm_70 small-T kernels' lanes read rows in this order (a lane's row is
+// 8 q + (lane % 4) + 4 h for its quadpair q and half h), so a tile's slots are contiguous by lane.
+inline constexpr int kVoltaPrepackRows = 16;
+[[nodiscard]] NINFER_WEIGHT_HD constexpr int volta_prepack_slot(int row_in_tile) noexcept {
+    const int quad    = (row_in_tile >> 3) & 1;
+    const int half    = (row_in_tile >> 2) & 1;
+    return (half << 3) | (quad << 2) | (row_in_tile & 3);
 }
 
 struct Weight {

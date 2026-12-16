@@ -213,10 +213,12 @@ void apply_storage_trades(Bindings& bindings, const Config& config, const ModelW
 // The FP8 A8 and NVFP4 A4 permissions a stored weight keeps only on a rank whose device runs the
 // 120a code (`rank_tiers`, one per rank): elsewhere its uses take the A16 routes (prepare.cpp).
 void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> rank_tiers);
-// sm_70: the panel layout for the projection weights its routes read, on the ranks whose devices
-// run Volta's code (`rank_tiers`, one per rank; storage_trades.cpp).
+// sm_70: the panel and prepacked layouts for the projection weights its routes read, on the ranks
+// whose devices run Volta's code (`rank_tiers`, one per rank; storage_trades.cpp). The NVFP4
+// prepack is skipped when `--nvfp4-w4a8-int` selects the integer routes that read the stored
+// BlockScaleK16M128x4 planes directly.
 void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
-                          std::span<const ops::DeviceTier> rank_tiers);
+                          std::span<const ops::DeviceTier> rank_tiers, const LoadOptions& options);
 // --vision-residency overlay: rank the device weights an exclusive Vision window may borrow.
 // `mtp_parameters` and `draft_parameters` are the half-open WeightId index ranges registered by
 // bind_mtp and bind_draft.

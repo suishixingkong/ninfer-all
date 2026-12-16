@@ -1,11 +1,14 @@
 #pragma once
 
+#include "artifact/prepack_volta.h"
 #include "core/device_buffer.h"
 #include "core/weight.h"
+#include "core/weight_view.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -50,18 +53,43 @@ public:
         device.copy_from_host(host.payload.data(), host.payload.size());
     }
 
-    Weight view() const { return host.device_weight(device.p); }
+    Weight view() const {
+        Weight weight = host.device_weight(device.p);
+        if (prepacked) { weight.layout = QuantLayout::VoltaQpnPrepacked; }
+        return weight;
+    }
+
+    // Permute the device copy into QuantLayout::VoltaQpnPrepacked, as the qwen3_5 loader leaves
+    // a Volta rank's projections (artifact/prepack_volta.h).
+    void prepack() {
+        if (prepacked) { return; }
+        Weight weight = host.device_weight(device.p);
+        const std::array<std::uint64_t, 2> extent{static_cast<std::uint64_t>(weight.n),
+                                                  static_cast<std::uint64_t>(weight.k)};
+        const WeightGeometry geometry = weight_geometry(weight.qtype, weight.layout, extent);
+        if (!artifact::volta_prepack_supported(geometry)) {
+            throw std::invalid_argument("prepacked test fixture cannot take the Volta prepack");
+        }
+        artifact::prepack_volta_weight(geometry, static_cast<std::byte*>(device.p), nullptr);
+        cuda_check(cudaDeviceSynchronize(), "prepack test weight");
+        prepacked = true;
+        expected  = host.payload;
+        device.copy_to_host(expected.data(), expected.size());
+    }
 
     int verify_preserved(std::string_view label) const {
-        std::vector<std::uint8_t> after(host.payload.size());
+        const std::vector<std::uint8_t>& reference = prepacked ? expected : host.payload;
+        std::vector<std::uint8_t> after(reference.size());
         device.copy_to_host(after.data(), after.size());
-        if (after == host.payload) { return 0; }
+        if (after == reference) { return 0; }
         std::cerr << label << ": packed weight was modified\n";
         return 1;
     }
 
     quantized_weight::PackedWeight host;
     DeviceBuffer device;
+    bool prepacked = false;
+    std::vector<std::uint8_t> expected;
 };
 
 class GuardedBf16Tensor {

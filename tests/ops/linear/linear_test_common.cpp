@@ -2,6 +2,7 @@
 #include "ops/linear/linear_test_common.h"
 
 #include "artifact/permute_row_split.h"
+#include "artifact/prepack_volta.h"
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -350,9 +351,10 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
     if (shape.invocations.empty()) {
         throw std::invalid_argument("linear test: shape has no invocations");
     }
-    if (shape.panel && !ops::detail::sm70::enabled()) {
-        std::cout << label << " [" << shape.n << "," << shape.k
-                  << "] panel: SKIP, the device runs no sm_70 route\n";
+    if ((shape.panel || shape.prepack) && !ops::detail::sm70::enabled()) {
+        std::cout << label << " [" << shape.n << "," << shape.k << "] "
+                  << (shape.panel ? "panel" : "prepack")
+                  << ": SKIP, the device runs no sm_70 route\n";
         return 0;
     }
     const auto maximum = std::max_element(
@@ -390,6 +392,22 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
                                              nullptr);
         cuda_check(cudaDeviceSynchronize(), "permute the weight into the panel layout");
         weight.layout = QuantLayout::RowSplitPanel;
+        host_weight.payload.resize(device_weight.bytes);
+        device_weight.copy_to_host(host_weight.payload.data(), device_weight.bytes);
+    }
+    if (shape.prepack) {
+        const std::array<std::uint64_t, 2> extent{static_cast<std::uint64_t>(shape.n),
+                                                  static_cast<std::uint64_t>(shape.k)};
+        const WeightGeometry geometry =
+            weight_geometry(weight.qtype, weight.layout, extent);
+        if (!artifact::volta_prepack_supported(geometry) ||
+            geometry.bytes > host_weight.payload.size()) {
+            throw std::invalid_argument("linear test: the fixture cannot take the Volta prepack");
+        }
+        artifact::prepack_volta_weight(geometry, static_cast<std::byte*>(device_weight.p),
+                                       nullptr);
+        cuda_check(cudaDeviceSynchronize(), "prepack the weight for Volta");
+        weight.layout = QuantLayout::VoltaQpnPrepacked;
         host_weight.payload.resize(device_weight.bytes);
         device_weight.copy_to_host(host_weight.payload.data(), device_weight.bytes);
     }

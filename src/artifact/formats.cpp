@@ -62,6 +62,7 @@ constexpr std::array kLayouts = {
 // describing bytes the writer could not have produced.
 constexpr std::array kDeviceLayouts = {
     std::pair{QuantLayout::RowSplitPanel, std::string_view{"row_split_panel4_v1"}},
+    std::pair{QuantLayout::VoltaQpnPrepacked, std::string_view{"volta_qpn_prepacked_v1"}},
 };
 
 } // namespace

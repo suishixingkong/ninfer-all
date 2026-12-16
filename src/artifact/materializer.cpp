@@ -2,6 +2,7 @@
 
 #include "artifact/framing.h"
 #include "artifact/permute_row_split.h"
+#include "artifact/prepack_volta.h"
 #include "artifact/transcode.h"
 #include "artifact/reader.h"
 #include "core/device_wait.h"
@@ -669,16 +670,21 @@ UploadTotals upload_device_objects(const Reader& reader,
         upload_device_bytes(reader, placements, bases, device, observer, phase, done, total);
     std::vector<bool> permuted_rank(bases.size(), false);
     for (const auto& placement : placements) {
-        if (!placement.panel) { continue; }
+        if (!placement.panel && !placement.qpn) { continue; }
         const ScopedRank bound(device, placement.rank);
-        permute_row_split_to_panel(placement_geometry(reader, placement),
-                                   bases[placement.rank] + placement.offset, nullptr);
+        std::byte* const destination = bases[placement.rank] + placement.offset;
+        if (placement.panel) {
+            permute_row_split_to_panel(placement_geometry(reader, placement), destination,
+                                       nullptr);
+        } else {
+            prepack_volta_weight(placement_geometry(reader, placement), destination, nullptr);
+        }
         permuted_rank[placement.rank] = true;
     }
     for (std::size_t rank = 0; rank < permuted_rank.size(); ++rank) {
         if (!permuted_rank[rank]) { continue; }
         const ScopedRank bound(device, rank);
-        check_cuda(ninfer::wait_for_device(), "finish the panel permutation");
+        check_cuda(ninfer::wait_for_device(), "finish the device layout transform");
     }
     return totals;
 }
@@ -1108,6 +1114,12 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 throw ArtifactError("a panel placement names an object without the layout");
             }
             geometry.layout = QuantLayout::RowSplitPanel;
+        }
+        if (placement.qpn) {
+            if (!volta_prepack_supported(geometry)) {
+                throw ArtifactError("a Volta prepacked placement names an object without the layout");
+            }
+            geometry.layout = QuantLayout::VoltaQpnPrepacked;
         }
         auto& object = out.objects_.at(placement.object.index);
         if (placement.rank >= rank_count) {

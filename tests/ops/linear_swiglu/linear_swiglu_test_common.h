@@ -34,6 +34,9 @@ struct Profile {
     // NVFP4 only: the scale plane walks every valid word, 0x00 through 0x7E, under a divisor that
     // is not a power of two, instead of the fixture's eight small words.
     bool valid_scale_words = false;
+    // NVFP4 or row-scaled FP8 only: prepack the weight into QuantLayout::VoltaQpnPrepacked, as the
+    // qwen3_5 loader leaves a Volta rank's projections (artifact/prepack_volta.h).
+    bool prepack = false;
 };
 
 // A program checks this first and skips (exit 77) without a device: run_profile returns a count

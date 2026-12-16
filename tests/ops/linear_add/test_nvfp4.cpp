@@ -1,9 +1,12 @@
+#include "artifact/prepack_volta.h"
 #include "core/qtype.h"
+#include "core/weight_view.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear_add.h"
 #include "core/device_launch.h"
 
 #include "ops/op_tester.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/quantized_weight.h"
 
 #include <cuda_runtime.h>
@@ -92,7 +95,12 @@ int verify_preserved(const GuardedDeviceBuffer& device, std::span<const std::uin
 // With valid_scale_words the scale plane walks every valid word, 0x00 through 0x7E, under a divisor
 // that is not a power of two, and only the A16 widths run: the route tables' A16 kernels differ in
 // their K splits, and each table answers to the oracle on the scales a production artifact uses.
-int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed, bool valid_scale_words = false) {
+int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed, bool valid_scale_words = false,
+              bool prepack = false) {
+    if (prepack && !ops::detail::sm70::enabled()) {
+        std::cout << "SKIP NVFP4 linear_add prepack: needs an sm_70 device\n";
+        return 0;
+    }
     const std::int32_t first_a4 = k == 6144 ? 7 : 8;
     const std::array invocations{
         Invocation{1, ops::LinearPolicy::A16Only},
@@ -151,7 +159,22 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed, bool valid_sca
     device_activation.copy_from_host(activation.data(), device_activation.bytes());
     GuardedDeviceBuffer device_weight(host_weight.payload.size());
     device_weight.copy_from_host(host_weight.payload.data(), host_weight.payload.size());
-    const Weight weight = host_weight.device_weight(device_weight.data());
+    Weight weight = host_weight.device_weight(device_weight.data());
+    std::vector<std::uint8_t> expected_payload = host_weight.payload;
+    if (prepack) {
+        const std::array<std::uint64_t, 2> extent{static_cast<std::uint64_t>(n),
+                                                  static_cast<std::uint64_t>(k)};
+        const WeightGeometry geometry = weight_geometry(weight.qtype, weight.layout, extent);
+        if (!artifact::volta_prepack_supported(geometry)) {
+            throw std::invalid_argument("NVFP4 linear_add test: shape cannot take the prepack");
+        }
+        artifact::prepack_volta_weight(geometry, static_cast<std::byte*>(device_weight.data()),
+                                       nullptr);
+        cuda_check(cudaDeviceSynchronize(), "prepack NVFP4 linear_add weight");
+        weight.layout = QuantLayout::VoltaQpnPrepacked;
+        expected_payload.resize(device_weight.bytes());
+        device_weight.copy_to_host(expected_payload.data(), expected_payload.size());
+    }
 
     int failures = 0;
     for (const Invocation invocation : invocations) {
@@ -239,7 +262,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed, bool valid_sca
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(activation.data()),
                                       activation.size() * sizeof(std::uint16_t)),
         "NVFP4 linear_add activation");
-    failures += verify_preserved(device_weight, host_weight.payload, "NVFP4 linear_add weight");
+    failures += verify_preserved(device_weight, expected_payload, "NVFP4 linear_add weight");
     return failures;
 }
 
@@ -345,6 +368,9 @@ int main() {
     failures += run_shape(5120, 17408, 821U);
     failures += run_shape(5120, 6144, 831U, true);
     failures += run_shape(5120, 17408, 833U, true);
+    // Volta load-time prepacked layout (artifact/prepack_volta.h).
+    failures += run_shape(5120, 6144, 841U, false, true);
+    failures += run_shape(5120, 17408, 843U, false, true);
     failures += check_residual_cancellation(6144);
     failures += check_residual_cancellation(17408);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " NVFP4 linear_add\n";

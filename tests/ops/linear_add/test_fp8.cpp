@@ -1,9 +1,12 @@
+#include "artifact/prepack_volta.h"
 #include "core/qtype.h"
+#include "core/weight_view.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear_add.h"
 #include "core/device_launch.h"
 
 #include "ops/op_tester.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/quantized_weight.h"
 
 #include <cuda_runtime.h>
@@ -104,7 +107,11 @@ int verify_preserved(const GuardedDeviceBuffer& device, std::span<const std::uin
 // A8 representation error, and the residual is minus the exact product, so the final BF16 store
 // exposes whether a column's scaled update was contracted into one FMA or rounded as MUL+ADD.
 int run_shape(std::int32_t n, std::int32_t k, std::int32_t first_a8, std::uint32_t seed,
-              bool wide_only, bool cancellation = false) {
+              bool wide_only, bool cancellation = false, bool prepack = false) {
+    if (prepack && !ops::detail::sm70::enabled()) {
+        std::cout << "SKIP FP8 linear_add prepack: needs an sm_70 device\n";
+        return 0;
+    }
     std::vector<Invocation> invocations{
         Invocation{1, ops::LinearPolicy::A16Only},
         Invocation{2, ops::LinearPolicy::A16Only},
@@ -180,7 +187,22 @@ int run_shape(std::int32_t n, std::int32_t k, std::int32_t first_a8, std::uint32
     device_activation.copy_from_host(activation.data(), device_activation.bytes());
     GuardedDeviceBuffer device_weight(host_weight.payload.size());
     device_weight.copy_from_host(host_weight.payload.data(), host_weight.payload.size());
-    const Weight weight = host_weight.device_weight(device_weight.data());
+    Weight weight = host_weight.device_weight(device_weight.data());
+    std::vector<std::uint8_t> expected_payload = host_weight.payload;
+    if (prepack) {
+        const std::array<std::uint64_t, 2> extent{static_cast<std::uint64_t>(n),
+                                                  static_cast<std::uint64_t>(k)};
+        const WeightGeometry geometry = weight_geometry(weight.qtype, weight.layout, extent);
+        if (!artifact::volta_prepack_supported(geometry)) {
+            throw std::invalid_argument("FP8 linear_add test: shape cannot take the prepack");
+        }
+        artifact::prepack_volta_weight(geometry, static_cast<std::byte*>(device_weight.data()),
+                                       nullptr);
+        cuda_check(cudaDeviceSynchronize(), "prepack FP8 linear_add weight");
+        weight.layout = QuantLayout::VoltaQpnPrepacked;
+        expected_payload.resize(device_weight.bytes());
+        device_weight.copy_to_host(expected_payload.data(), expected_payload.size());
+    }
 
     int failures = 0;
     for (const Invocation invocation : invocations) {
@@ -305,7 +327,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::int32_t first_a8, std::uint32
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(activation.data()),
                                       activation.size() * sizeof(std::uint16_t)),
         "FP8 linear_add activation");
-    failures += verify_preserved(device_weight, host_weight.payload, "FP8 linear_add weight");
+    failures += verify_preserved(device_weight, expected_payload, "FP8 linear_add weight");
 
     const std::size_t a16_interval = ops::linear_add_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, n, k, ops::LinearPolicy::A16Only, 1, 2048);
@@ -346,6 +368,9 @@ int main(int argc, char** argv) {
     if (!wide_only) {
         failures += run_shape(5120, 6144, 17, 877U, false, true);
         failures += run_shape(5120, 17408, 20, 881U, false, true);
+        // Volta load-time prepacked layout (artifact/prepack_volta.h).
+        failures += run_shape(5120, 6144, 17, 883U, false, false, true);
+        failures += run_shape(5120, 17408, 20, 887U, false, false, true);
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " FP8 linear_add\n";
     return failures == 0 ? 0 : 1;

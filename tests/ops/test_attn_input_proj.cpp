@@ -537,6 +537,39 @@ int run_nvfp4_target() {
     return failures;
 }
 
+int run_nvfp4_prepack_target() {
+    if (!ops::detail::sm70::enabled()) { return 0; }
+    constexpr std::int32_t kHidden     = 5120;
+    constexpr std::int32_t kParentRows = 14336;
+    quantized_weight::PatternedWeightOptions options;
+    options.weight_scale_divisor = 0.125F;
+    options.input_scale_divisor  = 3.5F;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::NVFP4, kParentRows, kHidden, 335U, options));
+    parent.prepack();
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 2, 4, 8, 16, 33}) {
+        failures += run_nvfp4_target_case(parent, tokens, ops::LinearPolicy::A16Only, false,
+                                          "prepack ");
+    }
+    return failures;
+}
+
+int run_fp8_prepack_target() {
+    if (!ops::detail::sm70::enabled()) { return 0; }
+    constexpr std::int32_t kHidden = 5120;
+    constexpr std::int32_t kRows   = 14336;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, 353U));
+    parent.prepack();
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 2, 4, 8, 16, 33, 65, 128}) {
+        failures += run_target_projection_case(parent, nullptr, tokens,
+                                               ops::LinearPolicy::A16Only);
+    }
+    return failures;
+}
+
 int run_fp8_target() {
     constexpr std::int32_t kHidden = 5120;
     constexpr std::int32_t kRows   = 14336;
@@ -762,6 +795,8 @@ int main(int argc, char** argv) {
         failures += run_bf16_target();
         failures += run_nvfp4_target();
         failures += run_fp8_target();
+        failures += run_nvfp4_prepack_target();
+        failures += run_fp8_prepack_target();
         failures += run_q8_target();
         failures += run_q8_companion();
     }
