@@ -1628,7 +1628,7 @@ a 不做。
 
 **环境变量保留为诊断覆盖**（cell harness 用它，`auto` 也认），**并且永远优先**——一个格要能把
 产品默认动的那根旋钮钉住（§12.31 把默认改成 `auto` 之后，这一条才成立：否则"未设"和"off"分不开）。
-`serve` 不暴露它——与 `--kvmem-archive` / `--kvmem-recall` 一致，那两个也只有 CLI 有。
+`serve` 原先不暴露它——与 `--kvmem-archive` / `--kvmem-recall` 一致，那两个也只有 CLI 有；2026-12-16 起 serve 已接受这五个 Qwen4 KVMem 参数（archive / recall / page-shortlist / track-block / track-text），并在 `--kvmem` 下保留 Qwen4 的上下文快照复用（I7）。
 
 CLI 上复测（记录针，全 HIT）：
 

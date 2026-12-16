@@ -189,6 +189,28 @@ static int kvmem_option_tests() {
         }
         failures += check(rejected, "KVMem accepted an unadapted upstream state/serving mode");
     }
+    // Qwen4's window archive, recall pool, page shortlist and rank diagnostic reach the Engine.
+    {
+        const auto qwen4 = parse({"ninfer-serve", "model.ninfer", "--kvmem-budget", "4096",
+                                  "--kvmem-gen-reserve", "256", "--max-context", "65536",
+                                  "--kvmem-archive", "8192", "--kvmem-recall", "2048",
+                                  "--kvmem-page-shortlist", "off", "--kvmem-track-block", "12-15",
+                                  "--kvmem-track-text", "needle"});
+        const auto options = make_engine_options(qwen4).kvmem;
+        failures += check(options.archive_tokens == 8192 && options.recall_tokens == 2048 &&
+                          options.page_shortlist == ninfer::KvPageShortlist::Off &&
+                          options.page_shortlist_pages == 0 &&
+                          options.track_block_first == 12 && options.track_block_last == 15 &&
+                          options.track_text == "needle",
+                          "Qwen4 KVMem archive/recall/shortlist/diagnostic options were lost");
+        const auto fixed = parse({"ninfer-serve", "model.ninfer", "--kvmem-budget", "4096",
+                                  "--kvmem-gen-reserve", "256", "--max-context", "65536",
+                                  "--kvmem-page-shortlist", "52"});
+        const auto fixed_options = make_engine_options(fixed).kvmem;
+        failures += check(fixed_options.page_shortlist == ninfer::KvPageShortlist::Fixed &&
+                          fixed_options.page_shortlist_pages == 52,
+                          "Qwen4 KVMem fixed page shortlist count was lost");
+    }
     const auto memory_args = kvmem_memory_args();
     const auto kvmem = parse(memory_args);
     const auto kvmem_engine = make_engine_options(kvmem);

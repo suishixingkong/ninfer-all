@@ -8,6 +8,7 @@
 #include "product/hybrid_expert_options.h"
 #include "kvmem/cli_options.h"
 #include "kvmem/token_options.hpp"
+#include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/speculative_limits.h"
 #include "product/cuda_memory_options.h"
 #include "product/post_thinking_options.h"
@@ -272,6 +273,23 @@ std::string serve_usage_text(const char* argv0) {
            "                                SSD: process-local active/idle tiering; fast prefill supports\n"
            "                                INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 text/images\n"
            "  --kvmem-verify-transfers      check restored KV/GDN bytes (diagnostic)\n"
+           "  --kvmem-archive N             Qwen4 windowed KVMem: positions of history kept in\n"
+           "                                host memory after the window drops them (default 0,\n"
+           "                                off); whole 64-token pages, at least the window's\n"
+           "                                ring, requires --kvmem-budget\n"
+           "  --kvmem-recall N              Qwen4 KVMem: device positions archived pages come\n"
+           "                                back to (default 0, off); whole 64-token pages,\n"
+           "                                requires --kvmem-archive\n"
+           "  --kvmem-page-shortlist MODE   Qwen4 KVMem: rank the capability pool's pages by one\n"
+           "                                mean key a page and score only the ones it keeps:\n"
+           "                                auto (default, a quarter from 65K up), off, or a\n"
+           "                                page count\n"
+           "  --kvmem-track-block A[-B]     Qwen4 rank diagnostic: the absolute indexer blocks\n"
+           "                                (four tokens each) whose scores' ranks every scoring\n"
+           "                                call reports (default off)\n"
+           "  --kvmem-track-text TEXT       Qwen4 rank diagnostic: track the blocks holding\n"
+           "                                TEXT's tokens in the prompt (overrides\n"
+           "                                --kvmem-track-block)\n"
            "  --max-context N               logical context ceiling of each request (default\n"
            "                                8192)\n"
            "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1); at\n"
@@ -991,6 +1009,49 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (retention.parse(arg, require_value, memory) || memory.parse(arg, require_value)) continue;
         if (arg == "--kvmem-verify-transfers") {
             options.kvmem.verify_transfers = true;
+            continue;
+        }
+        if (arg == "--kvmem-archive") {
+            options.kvmem.archive_tokens =
+                kvmem::CliOptions::integer(arg, require_value(arg.c_str()), 0);
+            continue;
+        }
+        if (arg == "--kvmem-recall") {
+            options.kvmem.recall_tokens =
+                kvmem::CliOptions::integer(arg, require_value(arg.c_str()), 0);
+            continue;
+        }
+        if (arg == "--kvmem-page-shortlist") {
+            const std::string keep = require_value("--kvmem-page-shortlist");
+            if (keep == "auto") {
+                options.kvmem.page_shortlist = KvPageShortlist::Auto;
+            } else if (keep == "off" || keep == "0") {
+                options.kvmem.page_shortlist       = KvPageShortlist::Off;
+                options.kvmem.page_shortlist_pages = 0;
+            } else {
+                options.kvmem.page_shortlist = KvPageShortlist::Fixed;
+                options.kvmem.page_shortlist_pages =
+                    kvmem::CliOptions::integer(arg, keep.c_str(), 1);
+            }
+            continue;
+        }
+        if (arg == "--kvmem-track-block") {
+            const std::string range = require_value("--kvmem-track-block");
+            const auto dash         = range.find('-');
+            options.kvmem.track_block_first =
+                kvmem::CliOptions::integer(arg,
+                                           (dash == std::string::npos ? range
+                                                                      : range.substr(0, dash))
+                                               .c_str(),
+                                           0);
+            options.kvmem.track_block_last =
+                dash == std::string::npos
+                    ? options.kvmem.track_block_first
+                    : kvmem::CliOptions::integer(arg, range.substr(dash + 1).c_str(), 0);
+            continue;
+        }
+        if (arg == "--kvmem-track-text") {
+            options.kvmem.track_text = require_value("--kvmem-track-text");
             continue;
         }
         if (arg == "--kv-headroom-mib" || arg == "--vram-headroom-mib") {
@@ -2688,6 +2749,15 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
     engine_options.context_cache            = options.context_cache;
+    // Qwen4's KVMem windows its history in the executor, and its own context-image store still
+    // owns cross-request prefix reuse (qwen4-kvmem.md I7). The server's generic KVMem path
+    // disables the Qwen3.5 Program's checkpoint catalog, which Qwen4 does not have, so restore
+    // its prefix cache when prefix reuse is allowed.
+    if (options.kvmem.selected_tokens != 0 && options.allow_prefix_reuse &&
+        ninfer::runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        engine_options.context_cache.enabled = true;
+        engine_options.context_cache.mode    = ninfer::ContextCacheMode::Legacy;
+    }
     engine_options.slot_auto_save.enabled   = options.auto_save_evicted;
     engine_options.devices                  = options.devices;
     engine_options.stage_layers             = options.stage_layers;

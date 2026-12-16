@@ -16,6 +16,7 @@
 #include "runtime/engine/device_profile.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/prefill_pacing.h"
+#include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/speculative_limits.h"
 #include "artifact/reader.h"
 #include "artifact/formats.h"
@@ -596,7 +597,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             options.kvmem.retained_sessions == 0 || options.kvmem.retained_sessions > 16 ||
             options.prefill_chunk == 0 || options.prefill_chunk % 64 != 0 ||
             options.prefill_chunk > options.kvmem.reserve_tokens ||
-            options.context_cache.enabled || (options.fast_prefill_kernel &&
+            (options.context_cache.enabled && !is_qwen4_exp_artifact(options.artifact_path)) ||
+            (options.fast_prefill_kernel &&
                 (options.kv_cache != KvCacheStorage::Int8Group64 &&
                  options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
                  options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
