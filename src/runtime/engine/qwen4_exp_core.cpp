@@ -1135,14 +1135,15 @@ struct Qwen4ExpCore::Impl {
         // A prompt pass holds one logits column per request that ends its prompt there, and
         // finish_prompt() finds a request's column by this, with structured output or without.
         vocab_rows = static_cast<std::size_t>(i.executor->logits(1).ne[0]);
-        if (structured_output) {
-            token_mask = DeviceBuffer(rows * width * mask_words() * sizeof(std::uint32_t));
-            host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
-                                                            sizeof(std::uint32_t));
-            saved_logits    = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
-            deferred_logits = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
-            hold_logits     = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
-        }
+        // Native tool constraints (strict tools, a required or named choice, allowed tools,
+        // parallel_tool_calls=false) compile a grammar without --structured-output, so the mask
+        // and held-logits buffers are always needed, not only for structured final formats.
+        token_mask = DeviceBuffer(rows * width * mask_words() * sizeof(std::uint32_t));
+        host_mask  = std::make_unique<PinnedHostBuffer>(
+            rows * width * mask_words() * sizeof(std::uint32_t));
+        saved_logits    = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
+        deferred_logits = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
+        hold_logits     = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
         sample_config   = DeviceBuffer(rows * sizeof(ops::SamplingConfig));
         sample_position = DeviceBuffer(rows * sizeof(std::int32_t));
         sample_out      = DeviceBuffer(rows * sizeof(std::int32_t));
