@@ -252,7 +252,7 @@ void HttpServer::handle_answer_now(const httplib::Request& req, httplib::Respons
     switch (answer_now_.request(id)) {
     case AnswerNowRegistry::Outcome::Accepted:
         res.set_content(nlohmann::json{{"request_id", id}, {"status", "accepted"}}.dump(),
-                        "application/json");
+                        "application/json; charset=utf-8");
         return;
     case AnswerNowRegistry::Outcome::Answering:
         error.status  = 409;
@@ -278,7 +278,7 @@ bool requires_api_key(const std::string& api_key, bool webui_enabled,
 
 void write_openai_error(httplib::Response& response, const ApiError& error) {
     response.status = error.status;
-    response.set_content(make_error_body(error), "application/json");
+    response.set_content(make_error_body(error), "application/json; charset=utf-8");
 }
 
 void write_anthropic_error(httplib::Response& response, const ApiError& api_error,
@@ -287,7 +287,7 @@ void write_anthropic_error(httplib::Response& response, const ApiError& api_erro
     response.status      = error.status;
     response.headers.erase("request-id");
     response.set_header("request-id", request_id);
-    response.set_content(make_anthropic_error_body(error, request_id), "application/json");
+    response.set_content(make_anthropic_error_body(error, request_id), "application/json; charset=utf-8");
 }
 
 httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions& options,
@@ -703,7 +703,7 @@ void HttpServer::register_routes() {
         data["hardware"] = monitor_hardware_->snapshot();
         data["backend"] = "ninfer";
         res.set_header("Cache-Control", "no-store");
-        res.set_content(data.dump(), "application/json");
+        res.set_content(data.dump(), "application/json; charset=utf-8");
     });
     server_.Get("/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_stats(req, res);
@@ -733,7 +733,7 @@ void HttpServer::register_routes() {
             res.set_content(
                 make_api_index(public_model_id_.empty() ? std::string("router") : public_model_id_)
                     .dump(),
-                "application/json");
+                "application/json; charset=utf-8");
         });
     }
     server_.Get(api_route_pattern("/models"),
@@ -932,7 +932,7 @@ void HttpServer::handle_slots(const httplib::Request& req, httplib::Response& re
                          {"speculative", speculative}});
     }
     res.set_header("Cache-Control", "no-store");
-    res.set_content(slots.dump(), "application/json");
+    res.set_content(slots.dump(), "application/json; charset=utf-8");
 }
 
 // llama.cpp-shaped session persistence: POST /slots/{id}?action=save|restore|erase with
@@ -998,7 +998,7 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
             const std::uint32_t erased = service.slot_erase(slot, if_digest);
             operational_log_.slot_erased(slot, erased);
             res.set_content(nlohmann::json{{"id_slot", slot}, {"n_erased", erased}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         if (action != "save" && action != "restore") {
@@ -1024,7 +1024,7 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
                                            {"session_digest", saved.session_digest},
                                            {"timings", {{"save_ms", saved.seconds * 1000.0}}}}
                                 .dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
         } else {
             const ninfer::SlotRestoreResult restored = service.slot_restore(slot, path);
             operational_log_.slot_restored(slot, *sanitized, restored);
@@ -1036,7 +1036,7 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
                                {"session_digest", restored.session_digest},
                                {"timings", {{"restore_ms", restored.seconds * 1000.0}}}}
                     .dump(),
-                "application/json");
+                "application/json; charset=utf-8");
         }
     } catch (const ninfer::RequestError& busy) {
         fail(409, "slot_busy", busy.what());
@@ -1062,7 +1062,7 @@ void HttpServer::handle_load(const httplib::Request& req, httplib::Response& res
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
         res.set_content(make_load_report(model_facts(lease).capacity, load_sample(lease.service())),
-                        "application/json");
+                        "application/json; charset=utf-8");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 
@@ -1072,7 +1072,7 @@ void HttpServer::handle_stats(const httplib::Request& req, httplib::Response& re
         res.set_header("Cache-Control", "no-store");
         res.set_content(
             make_stats_report(model_facts(lease).capacity, load_sample(lease.service())),
-            "application/json");
+            "application/json; charset=utf-8");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 
@@ -1117,7 +1117,7 @@ void HttpServer::handle_health(httplib::Response& res) const {
     res.set_content(nlohmann::json{{"status", available ? "ok" : "unavailable"},
                                    {"version", options_.build_version}}
                         .dump(),
-                    "application/json");
+                    "application/json; charset=utf-8");
 }
 
 void HttpServer::handle_shutdown(const httplib::Request& req, httplib::Response& res) {
@@ -1144,7 +1144,7 @@ void HttpServer::handle_shutdown(const httplib::Request& req, httplib::Response&
     res.status         = 202;
     res.set_content(R"({"status":"stopping","message":"graceful stop requested; the server "
                          "exits after cancelling requests and saving its prefix cache"})",
-                    "application/json");
+                    "application/json; charset=utf-8");
     std::function<void()> handler = shutdown_handler_;
     if (handler) {
         std::thread([handler = std::move(handler)] {
@@ -1183,7 +1183,7 @@ void HttpServer::handle_lora_adapters(const httplib::Request& req, httplib::Resp
                             {"path", adapter.path.string()},
                             {"scale", steering.lora_init_without_apply ? 0.0F : adapter.scale}});
     }
-    res.set_content(adapters.dump(), "application/json");
+    res.set_content(adapters.dump(), "application/json; charset=utf-8");
 }
 
 void HttpServer::handle_props(const httplib::Request& req, httplib::Response& res) const {
@@ -1298,7 +1298,7 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
             {"disk_budget_bytes", options.kvmem.disk_bytes},
             {"cross_backend_kv_transfer", false}};
     }
-    res.set_content(props.dump(), "application/json");
+    res.set_content(props.dump(), "application/json; charset=utf-8");
 }
 
 ModelDescription HttpServer::model_description(const ModelRegistry::Lease& lease) const {
@@ -1335,7 +1335,7 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
                                           .failed       = status.failed,
                                           .last_error   = status.last_error});
     }
-    res.set_content(make_models_list(models, unix_time_now()), "application/json");
+    res.set_content(make_models_list(models, unix_time_now()), "application/json; charset=utf-8");
 }
 
 namespace {
@@ -1388,7 +1388,7 @@ void HttpServer::handle_model_residency(const httplib::Request& req,
     if (auto lease = registry_->observe(*resolved)) {
         nlohmann::json out = residency_json(*resolved, lease->service().residency());
         out["status"]      = model_state_name(registry_->status(*resolved)->state);
-        res.set_content(out.dump(), "application/json");
+        res.set_content(out.dump(), "application/json; charset=utf-8");
         return;
     }
     res.set_content(nlohmann::json{{"object", "model.residency"},
@@ -1396,7 +1396,7 @@ void HttpServer::handle_model_residency(const httplib::Request& req,
                                    {"status", "unloaded"},
                                    {"state", "unloaded"}}
                         .dump(),
-                    "application/json");
+                    "application/json; charset=utf-8");
 }
 
 namespace {
@@ -1504,7 +1504,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
     }
     if (auto lease = registry_->observe(*resolved)) {
         res.set_content(make_model_object(model_description(*lease), unix_time_now()),
-                        "application/json");
+                        "application/json; charset=utf-8");
         return;
     }
     const auto status = registry_->status(*resolved);
@@ -1516,7 +1516,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
                                                        .failed       = status->failed,
                                                        .last_error   = status->last_error},
                                       unix_time_now()),
-                    "application/json");
+                    "application/json; charset=utf-8");
 }
 
 ModelRegistry::Lease HttpServer::lease_model(std::string_view model,
@@ -1664,7 +1664,7 @@ void HttpServer::handle_models_action(const httplib::Request& req, httplib::Resp
         } else {
             registry_->sleep(*resolved, false, /*wait=*/false);
         }
-        res.set_content(R"({"success":true})", "application/json");
+        res.set_content(R"({"success":true})", "application/json; charset=utf-8");
     } catch (const ModelBusy& error) {
         fail_residency(res, 409, "model_busy", error.what());
     } catch (const ModelNotLoaded& error) {
@@ -1680,7 +1680,7 @@ void HttpServer::handle_models_sse(const httplib::Request&, httplib::Response& r
     prepare_sse_response(res);
     auto cursor = std::make_shared<std::uint64_t>(0);
     res.set_chunked_content_provider(
-        "text/event-stream", [this, cursor](std::size_t, httplib::DataSink& sink) -> bool {
+        "text/event-stream; charset=utf-8", [this, cursor](std::size_t, httplib::DataSink& sink) -> bool {
             std::vector<ModelEvent> events;
             *cursor = registry_->events(*cursor, std::chrono::seconds(5), events);
             std::string out;

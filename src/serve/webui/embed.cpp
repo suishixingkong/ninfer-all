@@ -28,7 +28,7 @@ std::string content_type_for(const std::string& name) {
     if (ext == ".html" || ext == ".htm") { return "text/html; charset=utf-8"; }
     if (ext == ".js" || ext == ".mjs") { return "text/javascript; charset=utf-8"; }
     if (ext == ".css") { return "text/css; charset=utf-8"; }
-    if (ext == ".json" || ext == ".map") { return "application/json"; }
+    if (ext == ".json" || ext == ".map") { return "application/json; charset=utf-8"; }
     if (ext == ".webmanifest") { return "application/manifest+json"; }
     if (ext == ".svg") { return "image/svg+xml"; }
     if (ext == ".png") { return "image/png"; }

@@ -451,7 +451,7 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         return;
     }
     res.set_content(make_decision_response(request, answers, input_tokens, output_tokens),
-                    "application/json");
+                    "application/json; charset=utf-8");
 }
 
 } // namespace ninfer::serve

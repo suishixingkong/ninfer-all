@@ -46,6 +46,30 @@ std::string cuda_error_message(const char* prefix, cudaError_t err) {
     return std::string(prefix) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err);
 }
 
+// cudaErrorInsufficientDriver on a build whose runtime is newer than the installed driver otherwise
+// reads as a bare "insufficient driver" with no hint that the NVIDIA driver is the cause or which
+// version it needs. Naming the linked runtime and the installed driver turns that into an action.
+std::string cuda_set_device_message(const char* prefix, cudaError_t err) {
+    std::string message = cuda_error_message(prefix, err);
+    if (err != cudaErrorInsufficientDriver) { return message; }
+    int driver         = 0;
+    const cudaError_t driver_status = cudaDriverGetVersion(&driver);
+    message += " -- the installed NVIDIA driver is too old for this binary's CUDA runtime";
+#if defined(CUDART_VERSION)
+    message += " (CUDA " + std::to_string(CUDART_VERSION / 1000) + "." +
+               std::to_string((CUDART_VERSION % 1000) / 10) + ")";
+#endif
+    if (driver_status == cudaSuccess) {
+        message += "; the driver reports " + std::to_string(driver) +
+                   " (cudaDriverGetVersion returns version x1000)";
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    message += ". CUDA 13.x requires NVIDIA driver 580 or newer; update the driver";
+#endif
+    message += ".";
+    return message;
+}
+
 // Loaded on a device only where this build has code that runs there: its own architecture's
 // machine code, which also runs on later minor versions of that major (sm_86 code on 8.9, sm_80
 // code on 8.6 and 8.9), or its PTX compiled for a newer device.
@@ -189,7 +213,7 @@ DeviceBinding::DeviceBinding(int device) {
     restore_          = cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != nullptr;
     const cudaError_t set = cudaSetDevice(device);
     if (set != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("cudaSetDevice failed", set));
+        throw std::runtime_error(cuda_set_device_message("cudaSetDevice failed", set));
     }
 }
 
@@ -235,7 +259,7 @@ DeviceContext::DeviceContext(std::span<const int> device_ids) {
             endpoint.device       = device_ids_[rank];
             err                = cudaSetDevice(endpoint.device);
             if (err != cudaSuccess) {
-                throw std::runtime_error(cuda_error_message("cudaSetDevice failed", err));
+                throw std::runtime_error(cuda_set_device_message("cudaSetDevice failed", err));
             }
             if (sync_flags.has_value()) {
                 err = cudaSetDeviceFlags(*sync_flags);
@@ -276,7 +300,7 @@ DeviceContext::DeviceContext(std::span<const int> device_ids) {
         for (RankContext& endpoint : endpoints_) {
             err = cudaSetDevice(endpoint.device);
             if (err != cudaSuccess) {
-                throw std::runtime_error(cuda_error_message("cudaSetDevice failed", err));
+                throw std::runtime_error(cuda_set_device_message("cudaSetDevice failed", err));
             }
             cudaFuncAttributes attributes{};
             err = cudaFuncGetAttributes(&attributes, kernel_image_probe);
@@ -335,7 +359,7 @@ DeviceContext::DeviceContext(std::span<const int> device_ids) {
     err          = cudaSetDevice(endpoints_[0].device);
     if (err != cudaSuccess) {
         release();
-        throw std::runtime_error(cuda_error_message("cudaSetDevice(primary) failed", err));
+        throw std::runtime_error(cuda_set_device_message("cudaSetDevice(primary) failed", err));
     }
     refresh_active_aliases();
 }
@@ -422,7 +446,7 @@ void DeviceContext::refresh_active_aliases() noexcept {
 void DeviceContext::bind_to_current_thread() const {
     const cudaError_t err = cudaSetDevice(device);
     if (err != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("cudaSetDevice failed", err));
+        throw std::runtime_error(cuda_set_device_message("cudaSetDevice failed", err));
     }
 }
 

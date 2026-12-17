@@ -26,6 +26,7 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 | Measure external Serve TTFT | [`bench/ttft/`](bench/ttft/README.md) |
 | Watch a resident server: dashboard, and restart on a wedge | [`monitor/`](monitor/README.md) |
 | Check long-context recall, cold prefill against a cached prefix | [`longctx_recall_probe.py`](longctx_recall_probe.py) |
+| Shard a material larger than the KV pool and reduce per-shard answers (global aggregation; `--selftest`) | [`agg_gateway.py`](agg_gateway.py) |
 | Measure which depths a bounded KV history still recalls (needle probe, one CLI run a cell) | [`kvmem_needle_probe.py`](kvmem_needle_probe.py); T4 of [qwen4-kvmem.md](../docs/maintainer/qwen4-kvmem.md#81-t4-实测needle-基线2026-12-10) |
 | Run the same recall cells under every KV storage KVMem admits, each beside a no-window control | [`kvmem_storage_sweep.py`](kvmem_storage_sweep.py); §12.18 of [qwen4-kvmem.md](../docs/maintainer/qwen4-kvmem.md#1218-九种-kv-存储--两个机制格p4c-第九刀2026-12-13) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
