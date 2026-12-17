@@ -90,10 +90,51 @@ __launch_bounds__(256) __global__ void causal_attention_small_t_reduce_output_ke
     const float head_l = causal_merge_split_statistics<Geometry>(
         partial_m, partial_l, q_head, token, tokens, active_split_count, weights, warp_sums,
         scalars, q_heads);
-    const int d = d_start + tid;
-    if (tid >= DChunk || d >= kCausalHeadDim) return;
-    const float numerator = causal_weighted_split_sum(partial_acc, weights, q_head, d, token,
-                                                      tokens, active_split_count, q_heads);
+    // When DChunk < blockDim (the four- and eight-head-group geometries use DChunk 64 with 256
+    // threads), the otherwise idle threads split the split-loop: group g sums splits g, g+Groups,
+    // ... and the groups are combined through shared memory. Four times the loads in flight per
+    // output element.
+    constexpr int kGroups = (256 / DChunk) > 0 ? (256 / DChunk) : 1;
+    const int group       = tid / DChunk;
+    const int dl          = tid - group * DChunk;
+    const int d           = d_start + dl;
+    float numerator       = 0.0f;
+    if (group < kGroups && d < kCausalHeadDim) {
+        if constexpr (kGroups == 1) {
+            numerator = causal_weighted_split_sum(partial_acc, weights, q_head, d, token, tokens,
+                                                  active_split_count, q_heads);
+        } else {
+            // No per-split branch: a zero weight belongs to a neutral split whose partial is 0,
+            // and the branch-free, unrolled form keeps several independent loads in flight per
+            // thread (the guarded loop issued them one at a time).
+            int split = group;
+            for (; split + 7 * kGroups < active_split_count; split += 8 * kGroups) {
+                float value[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    value[u] = partial_acc[causal_partial_acc_index(
+                        q_head, d, token, split + u * kGroups, tokens, q_heads)];
+                }
+#pragma unroll
+                for (int u = 0; u < 8; ++u) { numerator += value[u] * weights[split + u * kGroups]; }
+            }
+            for (; split < active_split_count; split += kGroups) {
+                numerator +=
+                    partial_acc[causal_partial_acc_index(q_head, d, token, split, tokens, q_heads)] *
+                    weights[split];
+            }
+        }
+    }
+    if constexpr (kGroups > 1) {
+        __shared__ float group_sums[kGroups][DChunk];
+        if (group < kGroups) { group_sums[group][dl] = numerator; }
+        __syncthreads();
+        if (group != 0) { return; }
+        numerator = 0.0f;
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) { numerator += group_sums[g][dl]; }
+    }
+    if (group != 0 || d >= kCausalHeadDim) { return; }
 
     const float value    = (head_l > 0.0f) ? numerator / head_l : 0.0f;
     if (partial_out != nullptr) {
