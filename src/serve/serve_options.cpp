@@ -202,7 +202,8 @@ bool router_option(std::string_view argument) {
            argument == "--models-hold-seconds";
 }
 
-ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::string>& arguments,
+ServeOptions parse_serve_arguments(bool artifact_given, const char* artifact_path,
+                                   const std::vector<std::string>& arguments,
                                    std::vector<product::OptionSpan>* spans);
 
 } // namespace
@@ -264,7 +265,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --kvmem-disk-mib N            Shared SSD payload quota D, MiB; 0 = off (default)\n"
            "                                KVMem uses B+R device tokens and its own\n"
            "                                verified history reuse; BF16/INT8/FP8/NVFP4/K8V4,\n"
-           "                                RK8V4/RK4V4/RK4V4-E8/RK2V4-E8,\n"
+           "                                RK8V4/RK4V4/RK4V4-E8/RK2V4-E8; Qwen4 also bf16p,\n"
            "                                1..8 text or Vision lanes (overlay on one GPU),\n"
            "                                ordinary/fixed/adaptive MTP1..15 or DFlash2 1..15;\n"
            "                                ngram1..63,\n"
@@ -922,7 +923,8 @@ namespace {
 
 // The options after the artifact path, as one list. With `spans` it only splits them into options
 // (product::parse_layered); without, it also validates them together.
-ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::string>& arguments,
+ServeOptions parse_serve_arguments(bool artifact_given, const char* artifact_path,
+                                   const std::vector<std::string>& arguments,
                                    std::vector<product::OptionSpan>* spans) {
     ServeOptions options;
     kvmem::CliOptions memory;
@@ -2598,8 +2600,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
              options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
              options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
              options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
-             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) {
-            throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value &&
+             !(options.kv_cache == KvCacheStorage::Bf16Packed &&
+               artifact_given && artifact_path != nullptr &&
+               runtime::is_qwen4_exp_artifact(artifact_path)))) {
+            throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 (Qwen4 also bf16p) generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
                 "and exclusive ownership of history caching");
         }
         try {
@@ -2656,10 +2661,11 @@ ServeOptions parse_serve_options(const product::CommandLine& command_line) {
     }
     std::vector<std::string> effective;
     const bool artifact_given = command_line.artifact.has_value();
+    const char* artifact_path = artifact_given ? command_line.artifact->c_str() : nullptr;
     options                   = product::parse_layered(
         command_line.layer_arguments(), kSettingAliases,
         [&](const std::vector<std::string>& arguments, std::vector<product::OptionSpan>* spans) {
-            return parse_serve_arguments(artifact_given, arguments, spans);
+            return parse_serve_arguments(artifact_given, artifact_path, arguments, spans);
         },
         &effective);
     if (artifact_given) { options.artifact_path = *command_line.artifact; }

@@ -34,6 +34,7 @@
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
+#include "runtime/engine/host_expert_pinning.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/model_instance.h"
@@ -388,6 +389,33 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    if (load.experts == ExpertResidency::Host && !load.expert_host_bytes) {
+        // When the later host-pinned budget is known (a one-shot CLI request, or a server's
+        // explicit context-cache host budget) and Vision is off, cap the expert pinning so the
+        // later budget and a small safety margin fit instead of reserving a flat four GiB. This
+        // can keep every host expert out of the artifact files (which would select the disk path
+        // and turn off CUDA Graphs and the CPU share). Unknown retention and an explicit
+        // --expert-host-mib leave the existing materializer policy alone.
+        const auto& cache = options.context_cache;
+        std::optional<std::uint64_t> later_host_pin_bytes = std::uint64_t{0};
+        if (options.enable_vision) {
+            later_host_pin_bytes.reset();
+        } else if (cache.enabled) {
+            if (cache.host_cache_auto) {
+                later_host_pin_bytes.reset();
+            } else if (cache.host_cache_budget_bytes) {
+                later_host_pin_bytes = *cache.host_cache_budget_bytes;
+            } else {
+                // Separate Legacy host_kv/host_state capacities share the same budget and can
+                // grow with anchors; leave their sizing to the materializer's general policy.
+                later_host_pin_bytes.reset();
+            }
+        }
+        if (auto cap = host_expert_pin_cap(pinnable_host_memory_bytes(device.props.luid),
+                                           later_host_pin_bytes)) {
+            load.expert_host_bytes = cap;
+        }
+    }
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&

@@ -384,7 +384,15 @@ __global__ void __launch_bounds__(kTileThreads, 2)
 #pragma unroll
         for (int j = 0; j < 4; ++j) total[i][j] = 0.0f;
     }
+    // Volta's FP32 tile is compute bound; fully unrolling the eight stages removes the
+    // loop and branch overhead without changing the per-stage partial accumulation order.
+    // The kernel-iter probe measured 0.8965x time (6/6 robust wins, byte-exact) at
+    // 8K-32K capacities. Keep the smaller loop body on the other architectures.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#pragma unroll
+#else
 #pragma unroll 1
+#endif
     for (int stage = 0; stage < kStages; ++stage) {
         const int buffer = stage & 1;
         if (stage + 1 < kStages) { load(stage + 1); }

@@ -1863,13 +1863,13 @@ __device__ __forceinline__ int decode_pairs(const std::int32_t* ids, int slots, 
 // 32 down rows rather than per pass. A call of one live slot (the shared expert's) takes one pass a
 // block: its grid would otherwise hold a few dozen long blocks, which wait for room beside the
 // routed launches and then run on a fraction of the multiprocessors.
-inline constexpr int kDecodeRowPasses = 4;
+inline constexpr int kDecodeRowPasses = 1;
 
-// The up kernel's blocks: four warps over 8 consecutive rows, two rows each, so a lane's unrolled
-// loads fit its registers with four blocks on a multiprocessor: a call's blocks stream through the
-// multiprocessors instead of running in whole waves of one block each. Four blocks make a
-// quantization group of the middle (32 rows).
-inline constexpr int kUpWarps       = 4;
+// The up kernel's blocks: eight warps over 16 consecutive rows, two rows each. The first-round
+// Volta search measured w8p2mb2 better than the inherited w4p2mb4 geometry. The second round's
+// w4p1mb6 won its real-weight operator screen, but lost the n=6 interleaved end-to-end ABBA at
+// both 8K (88.7 vs 88.15 tok/s median) and 32K (73.5 vs 73.2), so the end-to-end winner stays.
+inline constexpr int kUpWarps       = 8;
 inline constexpr int kUpPasses      = 2;
 inline constexpr int kUpRows        = kUpWarps * kUpPasses;
 inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
@@ -1885,8 +1885,9 @@ inline constexpr bool kMoeDecodeScaled = type == GGML_TYPE_NVFP4;
 // order, so every row's sums are moe_kernel's. The block stores the middles; with quantized
 // middles the last of a group's four blocks to finish then quantizes the group's 32 values of
 // every pair (one warp per pair, quantize_vector_kernel's arithmetic).
-template <ggml_type type, int T, bool Cooperative, int K>
-__launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
+template <ggml_type type, int T, bool Cooperative, int K, int UpWarps = kUpWarps,
+          int UpPasses = kUpPasses, int UpMinBlocks = 2>
+__launch_bounds__(UpWarps * 32, UpMinBlocks) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
     ninfer::pdl::arch_enter();
     using D                   = Decoder<type>;
     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -1952,7 +1953,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
 #pragma unroll
-        for (int i = threadIdx.x; i < D::kTableWords; i += kUpWarps * 32) { table[i] = src[i]; }
+        for (int i = threadIdx.x; i < D::kTableWords; i += UpWarps * 32) { table[i] = src[i]; }
     }
     // Prepared inputs are read where moe_decode_prep left them, by token; else this block
     // quantizes its pairs' tokens into shared memory, by pair.
@@ -1966,7 +1967,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     const std::uint8_t* second = p.up[expert];
     const int warp             = threadIdx.x >> 5;
     const int lane             = threadIdx.x & 31;
-    const int row_begin        = blockIdx.x * kUpRows;
+    const int row_begin        = blockIdx.x * (UpWarps * UpPasses);
     const bool scaled          = kMoeDecodeScaled<type> && p.scales != nullptr;
     const float gate_scale     = scaled ? p.scales[3 * expert] : 1.0f;
     const float up_scale       = scaled ? p.scales[3 * expert + 1] : 1.0f;
@@ -1975,9 +1976,9 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     // Each column's sums are the same whatever the unrolling.
     const auto up_columns = [&]<int C>(int c0) {
         const int m_cols = min(C, n - c0);
-        float acc[kUpPasses][2][C];
+        float acc[UpPasses][2][C];
 #pragma unroll
-        for (int pass = 0; pass < kUpPasses; ++pass) {
+        for (int pass = 0; pass < UpPasses; ++pass) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
@@ -2006,8 +2007,8 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
                 a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
             }
 #pragma unroll
-            for (int pass = 0; pass < kUpPasses; ++pass) {
-                const int row = min(row_begin + kUpWarps * pass + warp, p.rows - 1);
+            for (int pass = 0; pass < UpPasses; ++pass) {
+                const int row = min(row_begin + UpWarps * pass + warp, p.rows - 1);
                 // Slice s of the row (a dead lane reads the last one).
                 const std::int64_t at = std::int64_t(row) * p.row_bytes +
                                         std::int64_t(s / kPerBlock) * D::kBlockBytes;
@@ -2026,8 +2027,8 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
             }
         }
 #pragma unroll
-        for (int pass = 0; pass < kUpPasses; ++pass) {
-            const int local = kUpWarps * pass + warp;
+        for (int pass = 0; pass < UpPasses; ++pass) {
+            const int local = UpWarps * pass + warp;
             const int row   = row_begin + local;
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
@@ -2064,11 +2065,13 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     if (p.middle_qs == nullptr) { return; }
     // The group's last block to finish quantizes it. Every thread's middles are made visible
     // before its block counts itself done; the count returns to zero for the next call.
-    const int g = blockIdx.x / kUpGroupBlocks; // the group: 32 rows
+    const int g = blockIdx.x / (QK8_1 / (UpWarps * UpPasses)); // the group: 32 rows
     unsigned int* done = p.group_done + std::int64_t(blockIdx.y) * (p.rows / QK8_1) + g;
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) { last = atomicAdd(done, 1u) == kUpGroupBlocks - 1; }
+    if (threadIdx.x == 0) {
+        last = atomicAdd(done, 1u) == QK8_1 / (UpWarps * UpPasses) - 1;
+    }
     __syncthreads();
     if (!last) { return; }
     __threadfence();
@@ -2076,7 +2079,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     // Warp w quantizes pair w's 32 values, lane l value l: the warp butterfly of
     // quantize_vector_kernel (offsets 16 .. 1) for the maximum and the sum. Through L2: other
     // blocks wrote the group.
-    for (int j = warp; j < n; j += kUpWarps) {
+    for (int j = warp; j < n; j += UpWarps) {
         const float v = __bfloat162float(__ushort_as_bfloat16(__ldcg(
             reinterpret_cast<const unsigned short*>(p.middle) + std::int64_t(pairs[j]) * p.rows +
             QK8_1 * g + lane)));
@@ -2116,8 +2119,8 @@ inline constexpr int kDownHalves = Slices <= 16 ? 2 : 1;
 // Block (x, y) takes Passes passes of kVecWarps row pairs (row quadruples with half warps) of
 // slot y's down rows; every pass and slice is unrolled with unconditional loads as in
 // moe_decode_up, and a lane's two rows share each input load.
-template <ggml_type type, int T, int W, int Passes>
-__launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
+template <ggml_type type, int T, int W, int Passes, int VecWarps = kVecWarps>
+__launch_bounds__(VecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -2167,7 +2170,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
         if constexpr (D::kTableWords > 0) {
             const std::uint32_t* src = D::table();
 #pragma unroll
-            for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
+            for (int i = threadIdx.x; i < D::kTableWords; i += VecWarps * 32) { table[i] = src[i]; }
         }
         // Prepared middles are read by pair where the up launches left them; else
         // this block quantizes its pairs' middles into shared memory.
@@ -2184,8 +2187,8 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
         const int warp                 = threadIdx.x >> 5;
         const int lane                 = threadIdx.x & 31;
         const int part                 = lane % kLanes; // the lane within its row's lanes
-        const int stride               = gridDim.x * kVecWarps * kRows * kHalves;
-        const int row_base             = (blockIdx.x * kVecWarps + warp) * kRows * kHalves +
+        const int stride               = gridDim.x * VecWarps * kRows * kHalves;
+        const int row_base             = (blockIdx.x * VecWarps + warp) * kRows * kHalves +
                                          lane / kLanes * kRows;
         // slices < 32: one pass over them. As in moe_decode_up, every load is unconditional (a
         // lane past the last slice reads the last one) and only the sums are predicated.
@@ -2429,19 +2432,22 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
     }
 }
 
-template <ggml_type type, int T, bool Cooperative, int K>
+template <ggml_type type, int T, bool Cooperative, int K, int UpWarps = kUpWarps,
+          int UpPasses = kUpPasses, int UpMinBlocks = 2>
 void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
     if (args.middle_qs != nullptr && (args.rows % QK8_1 != 0 || args.group_done == nullptr)) {
         throw std::invalid_argument("gguf moe decode: quantized middles need whole groups and counts");
     }
-    const int groups    = (args.rows + kUpRows - 1) / kUpRows;
+    constexpr int group_rows = UpWarps * UpPasses;
+    const int groups    = (args.rows + group_rows - 1) / group_rows;
     const int columns   = args.slots / args.per_token;
     const std::size_t shared_bytes =
         args.qs != nullptr ? 0
                            : std::size_t(columns) * K +
                                  std::size_t(columns) * (K / QK8_1) * (sizeof(half2) + sizeof(int));
-    ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kUpWarps * 32, shared_bytes, stream,
-                             moe_decode_up_kernel<type, T, Cooperative, K>, args);
+    ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), UpWarps * 32, shared_bytes, stream,
+                             moe_decode_up_kernel<type, T, Cooperative, K, UpWarps, UpPasses,
+                                                  UpMinBlocks>, args);
     check(cudaGetLastError(), "moe decode up launch");
 }
 
@@ -2511,14 +2517,22 @@ void moe_decode_up_launch(const MoeDecodeUpArgs& args, int chunk, cudaStream_t s
         args.k % D::kBlockElems != 0 || args.slots <= 0 || args.slots > 65535) {
         throw std::invalid_argument("gguf moe decode: unsupported geometry");
     }
+    // Type-specific real-weight Volta searches: IQ3_S keeps w8p2mb2, IQ3_XXS takes w8p1mb4 and
+    // IQ2_XXS takes w8p2mb3. Other types keep the global default geometry.
+    constexpr int up_warps = type == GGML_TYPE_IQ3_XXS ? 8 : type == GGML_TYPE_IQ2_XXS ? 8 : vec::kUpWarps;
+    constexpr int up_passes = type == GGML_TYPE_IQ3_XXS ? 1 : type == GGML_TYPE_IQ2_XXS ? 2 : vec::kUpPasses;
+    constexpr int up_min_blocks = type == GGML_TYPE_IQ3_XXS ? 4 : type == GGML_TYPE_IQ2_XXS ? 3 : 2;
     // Eight columns at once spill the unrolled loads out of registers: wider calls take four at
     // a time.
     const auto launch = [&]<bool Cooperative>() {
         const auto with = [&]<int K>() {
             switch (chunk) {
-            case 1: return vec::moe_decode_up_chunk<type, 1, Cooperative, K>(args, stream);
-            case 2: return vec::moe_decode_up_chunk<type, 2, Cooperative, K>(args, stream);
-            default: return vec::moe_decode_up_chunk<type, 4, Cooperative, K>(args, stream);
+            case 1: return vec::moe_decode_up_chunk<type, 1, Cooperative, K, up_warps, up_passes,
+                                                    up_min_blocks>(args, stream);
+            case 2: return vec::moe_decode_up_chunk<type, 2, Cooperative, K, up_warps, up_passes,
+                                                    up_min_blocks>(args, stream);
+            default: return vec::moe_decode_up_chunk<type, 4, Cooperative, K, up_warps, up_passes,
+                                                     up_min_blocks>(args, stream);
             }
         };
         if (args.k == vec::kDecodeHidden[0]) { return with.template operator()<vec::kDecodeHidden[0]>(); }

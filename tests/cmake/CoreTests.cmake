@@ -33,6 +33,10 @@ ninfer_add_test(ninfer_host_kv_clamp_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../host/test_host_kv_clamp.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_host_expert_pinning_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../host/test_host_expert_pinning.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_device_buffer_visibility_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_buffer_visibility.cu"
   LIBRARIES ninfer_core)

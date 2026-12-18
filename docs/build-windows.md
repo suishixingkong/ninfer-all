@@ -96,8 +96,11 @@ Windows builds differ from Linux builds in three places: they decode PNG images 
 prebuilt FFmpeg tree may have no PNG decoder), they pass the NVFP4 TMA descriptors through device
 memory, since MSVC cannot pass them by value, and WDDM charges pinned host memory against the
 card's memory. Host experts pin only what the GPU's shared memory segment can still lock (DXGI's
-budget, about half the RAM) less 4 GiB, and the automatic host tier of the context cache only what
-is left of it; experts past that are read from the artifact's files. `--expert-host-mib N` replaces
+budget, about half the RAM) less a reserve for later host pins; it is 4 GiB generally, and on
+Qwen4's executor 1 GiB plus a known context-cache host budget (clamped to 1..4 GiB) while Vision
+is off, so a one-shot or small-host-cache run can keep every expert pinned. The automatic host
+tier of the context cache only what is left of it; experts past that are read from the artifact's
+files. `--expert-host-mib N` replaces
 that budget: the block pins up to `N` MiB until the host refuses a part, and a later startup pin
 may then fail. Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend
 on the memory WSL2 is given, and without it they pin until the host refuses a part, then give up

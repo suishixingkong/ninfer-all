@@ -1086,7 +1086,7 @@ K/V 编解码器（`--kv-dtype`，见 `kv_cache_storage.h` 与 `paged-kv-storage
 | 格式 | 为什么不在表里 |
 |---|---|
 | `fp16` | KVMem 的准入直接拒绝：`KVMem requires ... BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8` |
-| `bf16p` | 需要 sm_75+，本机 V100 是 sm_70 |
+| `bf16p` | Qwen4 的稀疏注意力 KV 与 KVMem 在 sm_70 同样支持（独立 BF16 行编码，KVMem 仅搬字节平面）；已由本机 V100 bf16p 窗口/归档用例验证 |
 | `mxfp8` | 只给 Inkling 2 |
 
 **方法**（`tools/kvmem_storage_sweep.py` 就是这一节）：每种格式两臂，同一份 prompt、同一枚码：
