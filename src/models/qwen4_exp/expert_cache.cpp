@@ -43,6 +43,8 @@ struct ExpertCache::Layer {
     std::vector<std::int32_t> free_slots;
     std::vector<unsigned char> pending;  // its copy is in flight: the tables still read the host
     std::vector<std::uint64_t> total;
+    // Decode/verification routes since the last profile refresh (prompt routes excluded).
+    std::vector<std::uint64_t> recent;
     // Admitted by the misses since the last observe: its routes then were misses.
     std::vector<unsigned char> fresh;
     bool handed_over = false;
@@ -200,6 +202,7 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
         layer.slot_of.assign(experts, -1);
         layer.pending.assign(experts, 0);
         layer.total.assign(experts, 0);
+        layer.recent.assign(experts, 0);
         layer.fresh.assign(experts, 0);
         for (int k = 0; k < 3; ++k) { layer.current[k] = layer.device_bank(k); }
         layer.staging = staging_bytes;
@@ -305,6 +308,7 @@ void ExpertCache::observe(std::size_t index, std::span<const std::int32_t> ids, 
     for (const std::int32_t id : ids) {
         if (id < 0 || std::size_t(id) >= layer.experts()) { continue; }
         ++layer.total[std::size_t(id)];
+        if (learn) { ++layer.recent[std::size_t(id)]; }
         ++stats_.routes;
         if (layer.slot_of[std::size_t(id)] >= 0 && !layer.pending[std::size_t(id)] &&
             !layer.fresh[std::size_t(id)]) {
@@ -491,11 +495,76 @@ void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts) {
     }
 }
 
+void ExpertCache::refresh_profile(const std::vector<std::vector<std::uint64_t>>& counts) {
+    std::lock_guard lock(mutex_);
+    if (counts.size() != layers_.size()) {
+        throw std::invalid_argument("expert cache: the refreshed profile describes other layers");
+    }
+    land();
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        if (counts[index].size() != layers_[index].experts()) {
+            throw std::invalid_argument("expert cache: the refreshed profile's bank width differs");
+        }
+        // 8 pairs a decode pass gives the tier's steady sum ~640 for every layer; the profile's
+        // relative ordering and the settle ratio preserve the hot set.
+        tier_->seed(index, counts[index], 8.0F);
+    }
+    const auto swaps = tier_->settle();
+    for (const auto& swap : swaps) {
+        Layer& layer = layers_[swap.layer];
+        const std::size_t expert = std::size_t(swap.in);
+        if (layer.slot_of[expert] >= 0 || layer.pending[expert]) { continue; }
+        std::int32_t slot = -1;
+        if (swap.out >= 0) {
+            const std::size_t victim = std::size_t(swap.out);
+            slot = layer.slot_of[victim];
+            if (slot < 0 || layer.pending[victim]) { continue; }
+            layer.slot_of[victim] = -1;
+            layer.point_device(swap.out);
+            tier_->set(swap.layer, swap.out, ExpertTier::State::Out);
+        } else {
+            if (layer.free_slots.empty()) { continue; }
+            slot = layer.free_slots.back();
+            layer.free_slots.pop_back();
+            tier_->set_free(std::uint32_t(swap.layer), std::uint32_t(layer.free_slots.size()));
+        }
+        layer.expert_of[std::size_t(slot)] = swap.in;
+        layer.slot_of[expert] = slot;
+        layer.pending[expert] = 1;
+        tier_->set(swap.layer, swap.in, ExpertTier::State::Pending);
+        for (int k = 0; k < 3; ++k) {
+            const ExpertBank& bank = layer.bank(k);
+            CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot) + layer.offset(k),
+                                       bank.host[expert], std::size_t(bank.expert_bytes),
+                                       cudaMemcpyHostToDevice, layer.banks.stream));
+            stats_.copied_bytes += std::uint64_t(bank.expert_bytes);
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(layer.banks.stream));
+        layer.pending[expert] = 0;
+        layer.point_slot(swap.in, slot);
+        tier_->set(swap.layer, swap.in, ExpertTier::State::Held);
+        upload(layer, layer.banks.stream);
+        CUDA_CHECK(ninfer::wait_for_stream(layer.banks.stream));
+        ++stats_.admitted;
+    }
+}
+
 std::vector<std::vector<std::uint64_t>> ExpertCache::totals() const {
     std::lock_guard lock(mutex_);
     std::vector<std::vector<std::uint64_t>> out;
     out.reserve(layers_.size());
     for (const Layer& layer : layers_) { out.push_back(layer.total); }
+    return out;
+}
+
+std::vector<std::vector<std::uint64_t>> ExpertCache::take_recent_totals() {
+    std::lock_guard lock(mutex_);
+    std::vector<std::vector<std::uint64_t>> out;
+    out.reserve(layers_.size());
+    for (Layer& layer : layers_) {
+        out.push_back(std::move(layer.recent));
+        layer.recent.assign(layer.experts(), 0);
+    }
     return out;
 }
 

@@ -497,6 +497,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    mutable std::uint32_t expert_profile_refresh_tick_ = 0;
 };
 
 } // namespace ninfer::models::qwen4_exp

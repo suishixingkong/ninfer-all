@@ -11920,6 +11920,18 @@ void Executor::save_expert_profile() const {
         write_expert_profile(path, impl_->model.info().artifact_id, impl_->hybrid->route_counts());
     } else if (impl_->cache) {
         write_expert_profile(path, impl_->model.info().artifact_id, impl_->cache->totals());
+        // Opt-in hot reload: record every request's cumulative profile, but recompute the hot set
+        // only every 4 finished requests from the decode/verification route window (prompt routes
+        // would otherwise swamp the decode distribution).
+        if (++expert_profile_refresh_tick_ >= 4) {
+            expert_profile_refresh_tick_ = 0;
+            auto recent = impl_->cache->take_recent_totals();
+            bool any = false;
+            for (const auto& layer : recent) {
+                for (const auto count : layer) { any = any || count != 0; }
+            }
+            if (any) { impl_->cache->refresh_profile(recent); }
+        }
     }
 }
 void Executor::bind_cancellation(const std::atomic<bool>* cancelled) noexcept {

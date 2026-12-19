@@ -92,6 +92,12 @@ public:
     // Fills every layer's slots with its most routed experts of `counts` (a recorded profile of
     // the same layers), before the first pass.
     void seed(const std::vector<std::vector<std::uint64_t>>& counts);
+    // Between requests: moves each layer's slots toward the hottest experts of `counts`, using
+    // the tier's own victim rule and synchronous copies on the layer stream. Intended for an idle
+    // Executor after a request has updated its cumulative profile.
+    void refresh_profile(const std::vector<std::vector<std::uint64_t>>& counts);
+    // Decode-only route counts since the last call; clears the window.
+    [[nodiscard]] std::vector<std::vector<std::uint64_t>> take_recent_totals();
     // Every route each layer's experts took since startup.
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // The device memory of `layer`'s slots: its own block, grow's and its share of up to four
