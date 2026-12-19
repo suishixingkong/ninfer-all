@@ -2560,7 +2560,7 @@ void moe_decode_down_launch(const MoeDecodeDownArgs& args, int chunk, cudaStream
             case 1: return vec::moe_decode_down_chunk<type, 1, W>(args, stream);
             case 2: return vec::moe_decode_down_chunk<type, 2, W>(args, stream);
             case 4: return vec::moe_decode_down_chunk<type, 4, W>(args, stream);
-            default: return vec::moe_decode_down_chunk<type, 8, W>(args, stream);
+            default: return vec::moe_decode_down_chunk<type, 4, W>(args, stream);
             }
         }
     };

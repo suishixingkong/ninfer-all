@@ -1874,8 +1874,9 @@ struct Executor::Impl {
         if (native_host && options.sequences != 1) {
             throw std::invalid_argument("native host experts require concurrency 1");
         }
-        if (!native_host && options.hybrid_experts.adaptive_cache) {
-            throw std::invalid_argument("--expert-cache-adaptive requires native host experts");
+        if (!native_host && options.hybrid_experts.adaptive_cache &&
+            model.options().experts != ExpertResidency::Host) {
+            throw std::invalid_argument("--expert-cache-adaptive requires host experts");
         }
         if (!native_host && model.options().experts != ExpertResidency::Host &&
             (!options.hybrid_experts.routing_profile.empty() ||
