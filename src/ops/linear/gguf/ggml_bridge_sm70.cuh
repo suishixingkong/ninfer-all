@@ -24,7 +24,7 @@
 namespace ninfer::ops::gguf::detail {
 namespace sm70 {
 
-inline constexpr int kWarps = 4;
+inline constexpr int kWarps = 8;
 inline constexpr int kRows  = 32 * kWarps; // a CTA's rows, 32 per warp
 inline constexpr int kStep  = 128;         // activation values of K staged at a time
 // Halves per staged column: 272 bytes keep 16-byte stores aligned and put the four columns a
