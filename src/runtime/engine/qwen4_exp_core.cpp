@@ -1032,6 +1032,7 @@ struct Qwen4ExpCore::Impl {
     bool track_located = false;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
+    const bool dflash2;
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     const std::uint32_t lookup_drafts; // the most drafts a context lookup proposes a round
     const std::uint32_t verify_drafts; // the most drafts a round verifies: the wider of the two
@@ -1130,6 +1131,7 @@ struct Qwen4ExpCore::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(options.context_cache.enabled),
           track_text(options.kvmem.track_text), drafts(i.executor->draft_tokens()),
+          dflash2(options.speculative.backend == SpeculativeBackend::DFlash2),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
@@ -1983,10 +1985,10 @@ struct Qwen4ExpCore::Impl {
             r.speculative.enabled      = true;
             r.speculative.draft_window = verify_drafts;
             r.speculative.accepted_per_position.assign(verify_drafts, 0);
+            r.mtp_signal.reset();
             if (mtp_controller) {
                 r.speculative.adaptive = true;
                 r.speculative.rounds_per_window.assign(verify_drafts, 0);
-                r.mtp_signal.reset();
             }
         }
         r.prefill_start        = Clock::now();
@@ -3807,12 +3809,16 @@ struct Qwen4ExpCore::Impl {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
-            } else if (mtp_controller) {
+            } else if (mtp_controller || dflash2) {
                 r.mtp_signal.observe(std::min<std::uint32_t>(draft_extents[j], steps),
                                      std::uint32_t(drafts_n));
-                ++r.speculative.rounds_per_window[steps - 1];
-                if (adapts && mtp_controller->transitioned()) {
-                    ++r.speculative.window_transitions;
+                if (mtp_controller) {
+                    ++r.speculative.rounds_per_window[steps - 1];
+                    if (adapts && mtp_controller->transitioned()) {
+                        ++r.speculative.window_transitions;
+                    }
+                } else if (r.mtp_signal.should_abandon(drafts)) {
+                    instance.executor->stop_drafting(r.slot);
                 }
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {

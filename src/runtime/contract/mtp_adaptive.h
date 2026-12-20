@@ -74,6 +74,12 @@ public:
                success_streak_[window - 1U] >= kWideningSuccessStreak;
     }
 
+    // Fast abandon rule for block drafters: after a short probe, first-position survival below
+    // the threshold means plain target decode is expected to beat another speculative round.
+    [[nodiscard]] bool should_abandon(std::uint32_t maximum) const noexcept {
+        return maximum > 1 && observations_[0] >= 8 && fast_[0] < 0.20F;
+    }
+
     [[nodiscard]] bool strong_wide_prefix() const noexcept {
         constexpr std::array<float, 3> thresholds{0.75F, 0.60F, 0.45F};
         for (std::size_t position = 0; position < thresholds.size(); ++position) {
