@@ -1693,7 +1693,11 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
     // A page no query scored keeps a zero key, which the keep kernel reads as no candidate.
     Tensor page_score = workspace.alloc(DType::I32, {pages});
     CUDA_CHECK(cudaMemsetAsync(page_score.data, 0, std::size_t(pages) * 4, stream));
-    const dim3 grid(static_cast<unsigned>((pages + kScoreBlocks - 1) / kScoreBlocks),
+    // The archive ring fills from slot 0 until it wraps. Before `boundary` passes capacity every
+    // slot at or past `boundary` is unheld; do not launch CTAs that immediately exit.
+    const std::int32_t active_pages =
+        std::min(pages, std::max<std::int32_t>(1, boundary));
+    const dim3 grid(static_cast<unsigned>((active_pages + kScoreBlocks - 1) / kScoreBlocks),
                     static_cast<unsigned>(tokens));
     qsa_page_score_kernel<<<grid, kThreads, 0, stream>>>(
         static_cast<const float*>(queries.data), static_cast<const float*>(page_keys.data), pages,
@@ -1778,7 +1782,13 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
     }
     Tensor page_score = workspace.alloc(DType::I32, {pages});
     CUDA_CHECK(cudaMemsetAsync(page_score.data, 0, std::size_t(pages) * 4, stream));
-    const dim3 grid(static_cast<unsigned>((pages + kScoreBlocks - 1) / kScoreBlocks),
+    // Slots past the archive's written prefix hold no page until the ring wraps; keep the
+    // window's ring pages and only the populated archive slots in the scoring grid.
+    const std::int32_t active_archive =
+        std::min(archive.capacity_pages, std::max(0, boundary));
+    const std::int32_t active_pages =
+        std::min(pages, ring_pages + active_archive);
+    const dim3 grid(static_cast<unsigned>((active_pages + kScoreBlocks - 1) / kScoreBlocks),
                     static_cast<unsigned>(tokens));
     qsa_pool_page_score_kernel<<<grid, kThreads, 0, stream>>>(
         static_cast<const float*>(queries.data), static_cast<const float*>(page_keys.data), pages,
