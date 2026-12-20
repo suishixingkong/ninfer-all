@@ -14,6 +14,7 @@
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_profile.h"
+#include <nvtx3/nvToolsExt.h>
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -3478,6 +3479,14 @@ struct Qwen4ExpCore::Impl {
         for (const auto& request : batch) {
             sequences.push_back(request->slot);
             anchors.push_back(request->feed.front());
+        }
+        // Diagnostic capture range for decode-only nsys profiling.
+        if (std::getenv("NINFER_PROFILE_DECODE") != nullptr) {
+            static std::once_flag decode_profile_once;
+            std::call_once(decode_profile_once, [] {
+                nvtxRangePushA("decode");
+                std::atexit([] { nvtxRangePop(); });
+            });
         }
         const auto round_start = Clock::now();
         // With --adaptive-mtp the controller picks a lone request's steps from its draft survival
