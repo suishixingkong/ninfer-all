@@ -2306,3 +2306,63 @@ draft 2，`perf-run/nxt2_*` / `tbl_*`）按层拆开：一层 ~300 µs 基本就
 剩下的 verify 大头只有两类：routed MoE（IQ1_S/IQ2_XXS 96 µs/层，25% 占用、小 T GEMV）与 dense/hc 链
 （~150 µs/层，kernel 数多）；再要显著降只能改写 MoE 解码 kernel 或把层内 kernel 融合，属独立工程。
 另：`--draft-tokens 3`（4 列 verify）每轮多摊薄一次权重读，仍是最大的“免 kernel”杠杆（§12.36 +4%）。
+
+### 12.42 只对 active pages 打分与 compact（2026-12-22，V100 16GB）
+
+**归档 pass 1**：`archive.first_held(boundary)` 之前没有任何已写入的归档页，因此 `held == 0` 时
+整个 pass 1 被门控跳过（图捕获也随 `pass1_gated` 重新捕获）；`held > 0` 时
+`qsa_indexer_page_select` 只对 active 归档槽做基数选择（非活跃槽的掩码先清零），并用 exact
+掩码把 `select_rows` 变成 `keep_pages * 16` 行的 compact 域。8K prompt（窗口 32K，archive 尚
+未发生淘汰）下 pass 1 的成本从整块 `6144 pages` 行打分归零。
+
+**能力池 pass 2**：prompt chunk 是 eager 的，宿主能准确知道本 call 可读的页：
+`active_ring = min(ring_pages, used)` 加上 `held` 且在 recall pool 中的归档槽。默认 `auto`
+在 budget/recall 32768、archive 393216 时 shortlist 保留 1672 页，而 active 页最多约 1056 页，
+所以短名单实际上不需要丢页。新增 `qsa_indexer_pool_active_mask` 直接把这些 active 页标进掩码，
+`select_rows` 以它们为 compact 域：即使 `--kvmem-page-shortlist off` 也不再写满
+`(ring + archive capacity) * tokens` 的 keys 矩阵（无损压缩，行顺序与完整域一致）。
+`qsa_pool_page_score_kernel` 同时改成每个 CTA 批量 8 个 query、每 warp 4 个 page key 常驻寄存器、
+每页每批只做一次 `atomicMax`（保留旧的 1/8 原子数、1/8 page-key 读次数），供固定 N 短名单仍
+需要排序时使用。
+
+**实测**（Qwen4-35B-A3B IQ3_S，rk4v4，8K prompt，budget/recall 32768，archive 393216，
+DFlash2 3 drafts，max-new 32，输出 SHA 与优化前一致 152B8A74BB41E837，MTP 40.5%）：
+
+| 配置 | 预填 (tok/s) | 解码 (tok/s) | expert slots |
+|---|---:|---:|---:|
+| full，shortlist auto（优化前） | 1.99k | 89.7 | 7080 |
+| slim，shortlist auto（优化前） | 1.99k | 79.5 | 6600 |
+| **full，auto（优化后，2 轮 ABBA）** | **2.37k** | **99.1** | 7080 |
+| **slim，auto（优化后，2 轮 ABBA）** | **2.37–2.38k** | **97.7–98.1** | 7080 |
+| full，off（优化后，单次） | 2.37k | 98.5 | 7120 |
+| slim，off（优化后，单次） | 2.37k | 97.3 | 7080 |
+
+65K prompt（max-new 8）下 full/slim、auto/off 全部输出同 SHA `6DEF158B5BF894FB`，预填约
+2.26–2.27k（优化前 off 为 1.70k）；32K/128K needle（rk4v4，full/slim auto）均返回 `739155`，
+且 full 与 slim 输出逐字节一致（MTP 接受率 55.6% / 57.1%）。
+
+### 12.43 slim 主机专家缓存的安全 lend/admit 与异步交换（2026-12-22）
+
+- **slim auto 启动份额**：首轮 slots 从可用预算的 1/2 提到 19/20（95%）。rk4v4 的首轮 pinned
+  host_pages 峰值 8589.7→5009.4 MiB（−41.7%），最终 slots 6600 与最终 host_pages 4675.2 MiB
+  不变；bf16p 峰值 8876.2→5582.2 MiB、最终 6080 slots 不变；97% 在 bf16p 丢 40 slots，故用 95%。
+- **每层一个 pinned spare cell**：首轮 `HostPages` 为每层多留一个 cell，grow 后保留
+  `new_cells + 1`。durable victim 先 D2H 到 spare（成为 victim 新 home），incoming 再 H2D 到
+  slot，incoming 原 cell 成为下一个 spare；去掉 D2D exchange buffer 拷贝。已有 host cell 的
+  victim（lent/backed）直接切表，不复制。
+- **恢复 slim lend/admit**：prefill slot pools 借给缓存作 decode 的额外 slots（6600→7080，
+  与 full 相同）；lent 槽专家始终保留 host cell，reclaim 只切回 host 指针（无同步写回）。
+  `admit`/`admit_free` 对 slim 开放，但 incoming 必须有 host cell、victim 必须已有 host cell
+  （否则退回 staging，不在 miss 服务线程里做 D2H）；`hand_over` 对 slim 生效。
+- **异步交换与 drift 门控**：free-slot/backed swap 的 H2D 在 side stream 上与下一轮 forward
+  重叠，表在下次 adapt land 后按 compute stream 顺序上传（host adapt 2.3→0.18 ms/次）；swap
+  只对连续 ≥2 个 decode pass 被路由为 miss、且 tier 预测 gain ≥ min_gain（1.5×victim+2）的
+  候选入队。无 host cell 的 durable victim 也先只把 D2H 发到 side stream（victim 当轮仍在 slot
+  服务、不切表），下一 adapt 查询 event 后完成 victim→spare、incoming H2D→slot 的第二步；
+  incoming 的旧 cell 在其 H2D 落地时释放为下一个 spare。这样 D2H 真正与下一轮 forward 重叠，
+  且不依赖在 CUDA Graph 中插入逐层 wait。slim decode 8K 从 79.5→97.7–98.5 tok/s（full
+  99.1–99.6 的 ABBA 区间内，差距约 0.6%），与 full 的输出 SHA、MTP 接受率、slots 完全一致；
+  128-token 输出 SHA `570519A127A4285B` 与 full 一致；65K/128K ablation 见上。固定小 N
+  短名单回退路径现在也把 active ring 前缀与 held 归档槽两段传给 `qsa_page_keep_kernel`
+  （只对这些 active 页做 radix select；固定 64 页输出 `137C84A3A02C0DDE` 与改动前一致）。
+  按层非均匀 slots 经有界熵权重实测无收益（slots 还因字节对齐少了 3/21），保持均匀分配。

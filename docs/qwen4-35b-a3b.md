@@ -1151,3 +1151,21 @@ each). SIMT time over tensor-core time, above 1 where tensor cores are faster:
 Ampere and Blackwell cards take tensor cores for `bf16`, `fp16` and `bf16p`; Turing cards for every
 storage that the kernel decodes to FP16 tiles (all but `bf16` and `bf16p`, whose BF16 MMAs Turing
 emulates). Volta emulates every MMA and keeps the SIMT kernel. The RTX 5080's `bf16p` margin is 3%.
+
+## Host-expert slim placement (2026-12-22)
+
+With `--expert-host-placement slim` and the automatic cache, the first seed starts at 95% of the
+available cache budget (instead of half) so most of the final slots exist before the first seed;
+the intermediate pinned host pool peak drops by 3.3–3.6 GiB on the 16 GB V100 (rk4v4 8589.7 →
+5009.4 MiB) while `grow` completes to the same final slot count. Each layer keeps one additional
+pinned spare cell (about 1.2 MiB) for two-step swaps (victim D2H to the spare, incoming H2D to the
+slot) with no D2D exchange. Slim now also lends the prefill slot pools as decode slots and enables
+host-cell-safe `admit`/`admit_free` (incoming and victim both need a pinned cell; lent experts keep
+their cell so reclaim only switches the table). Free-slot/backed swaps copy on the side stream and
+a durable no-host victim starts its D2H there while it still serves from its slot, finalizing the
+swap on the next adapt; a
+swap is queued only after a candidate was routed missing in at least two decode passes and clears
+the tier's predicted gain threshold. On the 8K / budget 32768 / recall 32768 / archive 393216
+benchmark (rk4v4) slim decode rose from 79.5 to 97.7–98.1 tok/s against full's 99.1, with the same
+7080 slots, output bytes and MTP acceptance. Details and measurements: `docs/maintainer/qwen4-kvmem.md`
+§12.42–§12.43.
