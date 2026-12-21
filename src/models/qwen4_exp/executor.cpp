@@ -3516,13 +3516,19 @@ struct Executor::Impl {
         // The pool's own page shortlist: a byte a page of the capability pool (docs §12.26), which
         // is what pass 2 needs when the ring and the recall pool together hold more pages than a
         // shortlist should keep.
-        if (page_shortlist_keep > 0) {
-            const std::uint64_t pool_pages = std::uint64_t(pooled_slots + archive_slots) / 16;
-            if (pool_pages > std::uint64_t(page_shortlist_keep)) {
-                state.pool_page_keep = DeviceBuffer(pool_pages);
-                state.pool_page_keys =
-                    DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pool_pages * 4);
-                bytes += state.pool_page_keep.bytes + state.pool_page_keys.bytes;
+        if (page_shortlist_keep > 0 || (kv_window.enabled() && pool_pages != 0)) {
+            const std::uint64_t pool_page_count =
+                std::uint64_t(pooled_slots + archive_slots) / 16;
+            if (pool_page_count > 0 &&
+                (page_shortlist_keep == 0 ||
+                 pool_page_count > std::uint64_t(page_shortlist_keep))) {
+                state.pool_page_keep = DeviceBuffer(pool_page_count);
+                bytes += state.pool_page_keep.bytes;
+                if (page_shortlist_keep > 0) {
+                    state.pool_page_keys =
+                        DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pool_page_count * 4);
+                    bytes += state.pool_page_keys.bytes;
+                }
             }
         }
         memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
@@ -7011,6 +7017,11 @@ struct Executor::Impl {
         const std::int32_t used =
             (static_cast<std::int32_t>(in.first) + n + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::int32_t boundary = kv_window.first_recent_page(used);
+        // The archive's ring starts at the window's kept prefix and fills only as the window
+        // evicts pages. Until then every archive row is unreadable: a pass 1 over it would launch
+        // the archive-sized score grid and write an all-unreadable key matrix for no names at all.
+        const std::int32_t archive_held =
+            kv_archive.enabled() ? boundary - kv_archive.first_held(boundary) : 0;
         {
             auto scope = ws.scope();
             // The first pass scores only the archive's rows, so the pages worth recalling are
@@ -7026,12 +7037,18 @@ struct Executor::Impl {
             // the pool holds them across calls -- naming each one costs a read-back a layer
             // (eleven a chunk) for names the previous chunk already made (docs §12.19).
             // kNameEvery == 1 restores naming every chunk.
-            const bool name_pages = pool_pages != 0 && !(n == 1 && part.sequence->recall.full()) &&
+            const bool name_pages = pool_pages != 0 && archive_held > 0 &&
+                                    !(n == 1 && part.sequence->recall.full()) &&
                                     (graph_body || n <= kPromptChunkTokens ||
                                      kNameEvery <= 1 ||
                                      (std::uint32_t(in.first) / std::uint32_t(n)) %
                                              std::uint32_t(kNameEvery) ==
                                          0);
+            if (defer_names && !name_pages) {
+                // A deferred body reads counts_named in the epilogue: a part with nothing to name
+                // names zero pages, not whatever its previous pass left there.
+                CUDA_CHECK(cudaMemsetAsync(named_counts.data, 0, std::size_t(n) * sizeof(int), s));
+            }
             if (name_pages) {
                 const Tensor archived(
                     static_cast<std::byte*>(state.pooled.p) +
@@ -7044,20 +7061,25 @@ struct Executor::Impl {
                 const std::int32_t pages = kv_archive.capacity_pages;
                 const std::int32_t held  = boundary - kv_archive.first_held(boundary);
                 const std::int32_t shortlist = coarse_keep_pages(held);
+                const std::int32_t keep_pages = std::min(shortlist, held);
+                const std::int32_t page_rows =
+                    kPagedKVPageSize / config.indexer_compress_ratio;
                 const std::uint8_t* keep     = nullptr;
-                if (state.page_keys.p != nullptr && held > shortlist) {
+                const bool archive_compact =
+                    state.page_keys.p != nullptr && keep_pages * page_rows > 512 && !track;
+                if (state.page_keys.p != nullptr && keep_pages > 0) {
                     ops::qsa_indexer_page_select(
                         index, first, iw, config.rms_norm_eps, yarn,
                         Tensor(state.page_keys.p, DType::FP32, {di, pages}), ws,
-                        static_cast<std::uint8_t*>(state.page_keep.p), shortlist, s, kv_archive,
-                        boundary);
+                        static_cast<std::uint8_t*>(state.page_keep.p), keep_pages, s, kv_archive,
+                        boundary, archive_compact);
                     keep = static_cast<const std::uint8_t*>(state.page_keep.p);
                 }
                 ops::qsa_indexer_select_rows(
                     index, first, iw, config.rms_norm_eps, yarn, archived, ws, named, named_counts,
                     s, select_key_bytes, kv_window, kv_archive, nullptr, 0,
                     track ? static_cast<unsigned*>(rank.rank_scores.p) : nullptr,
-                    /*best_first=*/true, keep);
+                    /*best_first=*/true, keep, archive_compact ? keep_pages * page_rows : 0);
             }
             if (name_pages && !defer_names) {
                 recall_named(state, *part.sequence, rank, first, named, named_counts, n, boundary,
@@ -7075,8 +7097,42 @@ struct Executor::Impl {
             // coarse filter (above) carried past the pool's own pages, so it pays off only where
             // the pool holds more pages than a shortlist should keep.
             const std::uint8_t* pool_keep = nullptr;
-            if (page_shortlist_keep > 0 && n >= kPageShortlistMinTokens &&
-                state.pool_page_keep.p != nullptr && domain / 16 > page_shortlist_keep) {
+            std::int32_t pool_compact_rows = 0;
+            // Prompt chunks are eager and know exactly which pool pages this call can read: the
+            // written prefix of the ring and the recalled archive slots. When the shortlist keeps
+            // every active page (always at the default quarter for a 32K window and recall pool),
+            // ranking the allocated pool would filter nothing: mark the active pages directly and
+            // make the compact row domain their rows alone. With the shortlist off the same mask
+            // is a lossless compaction of the selection (no page dropped), so the keys matrix no
+            // longer spans the allocated archive capacity either.
+            const std::int32_t page_rows =
+                kPagedKVPageSize / config.indexer_compress_ratio;
+            const std::int32_t pool_page_total = static_cast<std::int32_t>(domain / page_rows);
+            const std::int32_t ring_pages = static_cast<std::int32_t>(pooled_slots / page_rows);
+            const bool pool_active_ok =
+                kv_window.enabled() && pool_pages != 0 && n >= kPageShortlistMinTokens &&
+                !graph_body && rank.rank_scores.p == nullptr &&
+                state.pool_page_keep.p != nullptr && pool_page_total > 0;
+            const std::int32_t active_ring_pages = std::min(ring_pages, std::max(0, used));
+            std::int32_t recalled_held = 0;
+            for (const std::int32_t page : part.sequence->recall.page) {
+                if (page >= 0 && kv_archive.holds(page, boundary)) { ++recalled_held; }
+            }
+            const std::int32_t active_pool_pages = active_ring_pages + recalled_held;
+            if (pool_active_ok &&
+                (page_shortlist_keep == 0 || active_pool_pages <= page_shortlist_keep)) {
+                ops::qsa_indexer_pool_active_mask(
+                    pool_page_total, ring_pages, active_ring_pages, kv_window, kv_archive,
+                    boundary, static_cast<const std::int32_t*>(block_table),
+                    static_cast<std::uint8_t*>(state.pool_page_keep.p), s);
+                pool_keep         = static_cast<const std::uint8_t*>(state.pool_page_keep.p);
+                // A compact domain must hold more than kTopBlocks rows for the selection to have
+                // a choice to make; a shorter active set pads its map with -1 tails.
+                pool_compact_rows =
+                    std::max<std::int32_t>(active_pool_pages, 33) * page_rows;
+            } else if (page_shortlist_keep > 0 && n >= kPageShortlistMinTokens &&
+                       state.pool_page_keep.p != nullptr &&
+                       domain / 16 > page_shortlist_keep) {
                 // Once a process, so a cell's log carries the geometry the shortlist ran at (the
                 // probe's line filter drops a KVMEM line).
                 static std::atomic<bool> reported{false};
@@ -7093,8 +7149,11 @@ struct Executor::Impl {
                     index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
                     static_cast<std::uint8_t*>(state.pool_page_keep.p), page_shortlist_keep, s,
                     kv_window, kv_archive, static_cast<const std::int32_t*>(block_table),
-                    std::int32_t(pooled_slots), boundary, &pool_keys);
+                    std::int32_t(pooled_slots), boundary, &pool_keys, active_ring_pages);
                 pool_keep = static_cast<const std::uint8_t*>(state.pool_page_keep.p);
+                pool_compact_rows = rank.rank_scores.p == nullptr
+                                        ? page_shortlist_keep * page_rows
+                                        : 0;
             }
             // Best-first serves a recall's names (the recall fills its slots in that order); the
             // attention's row-to-block step re-sorts the blocks it reads, so the second selection
@@ -7114,9 +7173,7 @@ struct Executor::Impl {
                 // rows only, so the keys matrix the selection scans is the shortlist's size rather
                 // than the whole pool's. A rank diagnostic reads that matrix at the pool's stride,
                 // so it keeps the whole domain.
-                pool_keep != nullptr && rank.rank_scores.p == nullptr
-                    ? page_shortlist_keep * (kPagedKVPageSize / config.indexer_compress_ratio)
-                    : 0);
+                pool_compact_rows);
         }
         if (track) {
             report_ranks(rank, 2, in.first, n, static_cast<std::int32_t>(domain), boundary, used);
@@ -8704,7 +8761,24 @@ struct Executor::Impl {
         // and a full pool's next name could at best displace a resident (LRFU refuses weaker
         // demands). The gate is per sequence, checked live on the eager path and baked into the
         // graph at capture (bind_segments re-captures when it flips).
-        const bool pass1_gated = pool_pages != 0 && first.recall.full();
+        // An archive that has not received its first evicted page has nothing to name: gate pass 1
+        // out exactly as a full recall pool is gated. The graph re-captures when either flips.
+        const auto archive_held = [&](std::uint32_t position, std::uint32_t count) {
+            if (!kv_archive.enabled()) { return 0; }
+            const std::int32_t used =
+                static_cast<std::int32_t>((position + count + kPagedKVPageSize - 1) / kPagedKVPageSize);
+            const std::int32_t boundary = kv_window.first_recent_page(used);
+            return boundary - kv_archive.first_held(boundary);
+        };
+        bool pass1_nothing_to_name = true;
+        for (const Part& part : parts) {
+            if (!part.sequence->recall.full() &&
+                archive_held(part.sequence->position + part.offset, part.count) > 0) {
+                pass1_nothing_to_name = false;
+                break;
+            }
+        }
+        const bool pass1_gated = pool_pages != 0 && pass1_nothing_to_name;
         graph_body = shape != nullptr;
         mtp_evicted.clear();
         // A captured body takes its evictions here, before the body: the copy set follows from the

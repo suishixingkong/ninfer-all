@@ -130,11 +130,14 @@ void qsa_indexer_page_key(const Tensor& archive_keys, Tensor& page_keys, std::in
 // which a selection then scores through (`select_rows`' page_keep). Ties at the keep-th score are
 // all kept: the mask only has to hold the best. `keep` must be below the number of pages the
 // archive still holds (`KvArchive::first_held`).
+// With `exact`, exactly `keep` pages are marked (ties at the keep-th score truncated by slot
+// index), which lets a caller size a compact row domain off `keep * kPageBlocks` rows.
 void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_position,
                              const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                              const Tensor& page_keys, WorkspaceArena& workspace,
                              std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
-                             KvArchive archive = {}, std::int32_t boundary = 0);
+                             KvArchive archive = {}, std::int32_t boundary = 0,
+                             bool exact = false);
 // The pool's own page shortlist (docs §12.26), the same coarse form over the rows a windowed
 // selection scores: a mean key a page of the capability pool -- the window's ring pages, then the
 // recalled archive pages at their slots -- in one index space where a row's page is
@@ -154,7 +157,19 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
                                   std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
                                   KvWindow window, KvArchive archive,
                                   const std::int32_t* block_table, std::int32_t ring_rows,
-                                  std::int32_t boundary, Tensor* pool_page_keys = nullptr);
+                                  std::int32_t boundary, Tensor* pool_page_keys = nullptr,
+                                  std::int32_t active_ring_pages = -1);
+
+// The pages of the capability pool a call can actually read: the written part of the window's
+// ring (`active_ring_pages` of its first `ring_pages` pages) and the archive slots whose page is
+// still held by the archive and resident in the recall pool (`block_table[page]` names a pool
+// slot). Marks exactly those pages 1 in `page_keep` (I8 [pages]) and every other page 0. A call
+// whose shortlist would keep every one of them uses this mask as its compact domain's page set:
+// it scores the active pages only, without ranking or dropping any.
+void qsa_indexer_pool_active_mask(std::int32_t pages, std::int32_t ring_pages,
+                                  std::int32_t active_ring_pages, KvWindow window, KvArchive archive,
+                                  std::int32_t boundary, const std::int32_t* block_table,
+                                  std::uint8_t* page_keep, cudaStream_t stream);
 
 // One pool page's coarse key, for a caller that keeps the pool's keys across calls: the mean of the
 // page's `kPageBlocks` rows of `pooled`. Run it where the page's rows are written -- the eviction

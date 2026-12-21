@@ -46,6 +46,9 @@ constexpr int kTopBlocks   = 512;
 constexpr int kProjection  = kHeads * kHeadDim + kHeadDim;
 constexpr int kThreads     = 512;
 constexpr int kScoreBlocks = 64; // blocks one scoring CTA covers
+// Pool page scoring batches this many queries per CTA: the page keys stay in registers across
+// them and one atomicMax a page replaces one an query (docs §12.26 shortlist path).
+constexpr int kScoreTokenTile = 8;
 // Prompt tiles: queries prepared once per token, then scored in tiles of tokens x blocks.
 constexpr int kTileThreads  = 256;
 constexpr int kTileBlocks   = 64;
@@ -801,40 +804,75 @@ __global__ void qsa_pool_page_key_kernel(const float* __restrict__ pooled,
 // same rule the row gate applies.
 __global__ void __launch_bounds__(kThreads)
     qsa_pool_page_score_kernel(const float* __restrict__ queries,
-                               const float* __restrict__ page_keys, int pages, int ring_pages,
+                               const float* __restrict__ page_keys, int pages, int tokens,
+                               int ring_pages, int active_ring_pages,
                                KvWindow window, KvArchive archive, int boundary,
                                const int* __restrict__ block_table,
                                unsigned* __restrict__ page_score) {
+    constexpr int kPagesPerWarp = kScoreBlocks / (kThreads / 32);
     const int p0 = blockIdx.x * kScoreBlocks;
     if (p0 >= pages) { return; }
-    const float* q = queries + std::int64_t(blockIdx.y) * kHeads * kHeadDim;
     const int warp = threadIdx.x >> 5, warp_lane = threadIdx.x & 31;
-    float4 qh[kHeads];
+    float4 key[kPagesPerWarp];
+    unsigned best[kPagesPerWarp];
+    bool valid[kPagesPerWarp];
 #pragma unroll
-    for (int h = 0; h < kHeads; ++h) {
-        qh[h] = reinterpret_cast<const float4*>(q + h * kHeadDim)[warp_lane];
-    }
-    for (int p = p0 + warp; p < min(p0 + kScoreBlocks, pages); p += kThreads / 32) {
-        if (p >= ring_pages) {
+    for (int i = 0; i < kPagesPerWarp; ++i) {
+        const int p   = p0 + warp + i * (kThreads / 32);
+        best[i]       = 0;
+        valid[i]      = p < min(p0 + kScoreBlocks, pages);
+        if (valid[i] && p < ring_pages && p >= active_ring_pages) {
+            valid[i] = false;
+        } else if (valid[i] && p >= ring_pages) {
             const int page = archive.absolute_page(p - ring_pages, boundary);
             if (page < 0 ||
                 (block_table != nullptr && block_table[page] < window.capacity_pages)) {
-                continue;
+                valid[i] = false;
             }
         }
-        const float4 key =
-            reinterpret_cast<const float4*>(page_keys + std::int64_t(p) * kHeadDim)[warp_lane];
-        float score = 0.0f;
+        if (valid[i]) {
+            key[i] = reinterpret_cast<const float4*>(page_keys + std::int64_t(p) * kHeadDim)[warp_lane];
+        }
+    }
+    const int t0 = blockIdx.y * kScoreTokenTile;
+#pragma unroll
+    for (int j = 0; j < kScoreTokenTile; ++j) {
+        const int t = t0 + j;
+        if (t >= tokens) { break; }
+        const float* q = queries + std::int64_t(t) * kHeads * kHeadDim;
+        float4 qh[kHeads];
 #pragma unroll
         for (int h = 0; h < kHeads; ++h) {
-            float dot = qh[h].x * key.x + qh[h].y * key.y + qh[h].z * key.z + qh[h].w * key.w;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
-            }
-            score += fmaxf(dot, 0.0f);
+            qh[h] = reinterpret_cast<const float4*>(q + h * kHeadDim)[warp_lane];
         }
-        if (warp_lane == 0) { atomicMax(page_score + p, order_key(score)); }
+#pragma unroll
+        for (int i = 0; i < kPagesPerWarp; ++i) {
+            if (!valid[i]) { continue; }
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < kHeads; ++h) {
+                float dot = qh[h].x * key[i].x + qh[h].y * key[i].y + qh[h].z * key[i].z +
+                            qh[h].w * key[i].w;
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+                }
+                score += fmaxf(dot, 0.0f);
+            }
+            if (warp_lane == 0) {
+                const unsigned ordered = order_key(score);
+                if (ordered > best[i]) { best[i] = ordered; }
+            }
+        }
+    }
+    if (warp_lane == 0) {
+#pragma unroll
+        for (int i = 0; i < kPagesPerWarp; ++i) {
+            if (valid[i]) {
+                const int p = p0 + warp + i * (kThreads / 32);
+                atomicMax(page_score + p, best[i]);
+            }
+        }
     }
 }
 
@@ -844,18 +882,24 @@ __global__ void __launch_bounds__(kThreads)
 // mask holds exactly `keep` pages instead (the ties truncated by index), which is what lets a
 // caller size a compact row domain off `keep * kPageBlocks` rows.
 __global__ void __launch_bounds__(kThreads)
-    qsa_page_keep_kernel(const unsigned* __restrict__ page_score, int pages, int keep,
-                         std::uint8_t* __restrict__ page_keep, bool exact) {
+    qsa_page_keep_kernel(const unsigned* __restrict__ page_score, int first_page, int count,
+                         int keep, std::uint8_t* __restrict__ page_keep, bool exact,
+                         int second_page, int second_count) {
     __shared__ RadixSelectStorage storage;
     __shared__ unsigned threshold;
     __shared__ int keep_equal;
     // A page no query scored keeps a zero key, below every real one: the caller holds more pages
     // than it keeps, which is what gives the threshold something to select.
-    const auto key_at = [page_score](int i, bool& valid) {
-        valid = page_score[i] >= 0x80000000u;
-        return page_score[i];
+    const int total = count + second_count;
+    const auto page_of = [first_page, count, second_page](int i) {
+        return i < count ? first_page + i : second_page + (i - count);
     };
-    radix_select_threshold<kThreads>(key_at, pages, keep, storage, threshold, keep_equal);
+    const auto key_at = [page_score, page_of](int i, bool& valid) {
+        const unsigned key = page_score[page_of(i)];
+        valid = key >= 0x80000000u;
+        return key;
+    };
+    radix_select_threshold<kThreads>(key_at, total, keep, storage, threshold, keep_equal);
     if (exact) {
         // Exactly `keep` pages, so a caller can size a compact row domain off the count: every page
         // above the threshold and the first `keep_equal` ties by index -- radix_select_threshold's
@@ -863,8 +907,9 @@ __global__ void __launch_bounds__(kThreads)
         // the tie quota is sequential; deterministic, which a mask used as an index must be.
         if (threadIdx.x != 0) { return; }
         int ties = keep_equal;
-        for (int i = 0; i < pages; ++i) {
-            const unsigned key = page_score[i];
+        for (int i = 0; i < total; ++i) {
+            const int page     = page_of(i);
+            const unsigned key = page_score[page];
             std::uint8_t mark  = 0;
             if (key >= 0x80000000u) {
                 if (key > threshold) {
@@ -874,12 +919,13 @@ __global__ void __launch_bounds__(kThreads)
                     --ties;
                 }
             }
-            page_keep[i] = mark;
+            page_keep[page] = mark;
         }
         return;
     }
-    for (int i = threadIdx.x; i < pages; i += kThreads) {
-        page_keep[i] = page_score[i] >= threshold ? std::uint8_t(1) : std::uint8_t(0);
+    for (int i = threadIdx.x; i < total; i += kThreads) {
+        const int page = page_of(i);
+        page_keep[page] = page_score[page] >= threshold ? std::uint8_t(1) : std::uint8_t(0);
     }
 }
 
@@ -1667,7 +1713,7 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
                              const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                              const Tensor& page_keys, WorkspaceArena& workspace,
                              std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
-                             KvArchive archive, std::int32_t boundary) {
+                             KvArchive archive, std::int32_t boundary, bool exact) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1695,17 +1741,32 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
     CUDA_CHECK(cudaMemsetAsync(page_score.data, 0, std::size_t(pages) * 4, stream));
     // The archive ring fills from slot 0 until it wraps. Before `boundary` passes capacity every
     // slot at or past `boundary` is unheld; do not launch CTAs that immediately exit.
-    const std::int32_t active_pages =
-        std::min(pages, std::max<std::int32_t>(1, boundary));
+    const std::int32_t held =
+        archive.enabled() ? std::max(0, boundary - archive.first_held(boundary)) : pages;
+    std::int32_t first_page = 0, count = pages;
+    if (archive.enabled() && held < pages) {
+        count      = held;
+        first_page = archive.slot(archive.first_held(boundary));
+        if (first_page < 0 || first_page + count > pages) {
+            first_page = 0;
+            count      = pages;
+        }
+    }
+    const std::int32_t active_pages = std::min(pages, first_page + count);
     const dim3 grid(static_cast<unsigned>((active_pages + kScoreBlocks - 1) / kScoreBlocks),
                     static_cast<unsigned>(tokens));
     qsa_page_score_kernel<<<grid, kThreads, 0, stream>>>(
         static_cast<const float*>(queries.data), static_cast<const float*>(page_keys.data), pages,
         archive, boundary, static_cast<unsigned*>(page_score.data));
     CUDA_CHECK(cudaGetLastError());
+    if (first_page != 0 || count != pages) {
+        // Inactive slots outside the active range are zeroed before the active radix select
+        // writes its portion of the mask.
+        CUDA_CHECK(cudaMemsetAsync(page_keep, 0, std::size_t(pages), stream));
+    }
     qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(static_cast<const unsigned*>(page_score.data),
-                                                     pages, keep, page_keep,
-                                                     /*exact=*/false);
+                                                     first_page, count, keep, page_keep, exact, 0,
+                                                     0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1727,7 +1788,8 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
                                   std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
                                   KvWindow window, KvArchive archive,
                                   const std::int32_t* block_table, std::int32_t ring_rows,
-                                  std::int32_t boundary, Tensor* pool_page_keys) {
+                                  std::int32_t boundary, Tensor* pool_page_keys,
+                                  std::int32_t active_ring_pages) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1740,6 +1802,9 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
     require(capacity % kPageBlocks == 0, "the pool's rows must be whole pages");
     const std::int32_t pages      = capacity / kPageBlocks;
     const std::int32_t ring_pages = (ring_rows > 0 ? ring_rows : capacity) / kPageBlocks;
+    const std::int32_t ring_active =
+        active_ring_pages < 0 ? ring_pages
+                              : std::min(ring_pages, std::max(0, active_ring_pages));
     require(keep < pages, "a shortlist of every page saves nothing and selects no page");
     const QsaRope rope = make_rope(yarn);
     auto scope         = workspace.scope();
@@ -1782,22 +1847,38 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
     }
     Tensor page_score = workspace.alloc(DType::I32, {pages});
     CUDA_CHECK(cudaMemsetAsync(page_score.data, 0, std::size_t(pages) * 4, stream));
-    // Slots past the archive's written prefix hold no page until the ring wraps; keep the
-    // window's ring pages and only the populated archive slots in the scoring grid.
-    const std::int32_t active_archive =
-        std::min(archive.capacity_pages, std::max(0, boundary));
-    const std::int32_t active_pages =
-        std::min(pages, ring_pages + active_archive);
-    const dim3 grid(static_cast<unsigned>((active_pages + kScoreBlocks - 1) / kScoreBlocks),
-                    static_cast<unsigned>(tokens));
+    // Slots past the archive's written prefix hold no page until the ring wraps. The pool pages
+    // this call can read are the written ring prefix plus the held archive slots whose page the
+    // recall pool holds; score and keep only those ranges, not the allocated capacity.
+    const std::int32_t held =
+        archive.enabled() ? std::max(0, boundary - archive.first_held(boundary)) : 0;
+    std::int32_t archive_first = 0, archive_count = 0;
+    if (held > 0) {
+        if (held >= archive.capacity_pages) {
+            archive_first = ring_pages;
+            archive_count = std::min(pages - ring_pages, archive.capacity_pages);
+        } else {
+            const int slot = archive.slot(archive.first_held(boundary));
+            if (slot >= 0 && ring_pages + slot + held <= pages) {
+                archive_first = ring_pages + slot;
+                archive_count = held;
+            }
+        }
+    }
+    const std::int32_t scan_pages = std::max(
+        1, std::min(pages, std::max(ring_active, archive_count > 0 ? archive_first + archive_count
+                                                                  : ring_active)));
+    const dim3 grid(static_cast<unsigned>((scan_pages + kScoreBlocks - 1) / kScoreBlocks),
+                    static_cast<unsigned>((tokens + kScoreTokenTile - 1) / kScoreTokenTile));
     qsa_pool_page_score_kernel<<<grid, kThreads, 0, stream>>>(
         static_cast<const float*>(queries.data), static_cast<const float*>(page_keys.data), pages,
-        ring_pages, window, archive, boundary, block_table,
+        tokens, ring_pages, ring_active, window, archive, boundary, block_table,
         static_cast<unsigned*>(page_score.data));
     CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemsetAsync(page_keep, 0, std::size_t(pages), stream));
     qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(static_cast<const unsigned*>(page_score.data),
-                                                     pages, keep, page_keep,
-                                                     /*exact=*/true);
+                                                     0, ring_active, keep, page_keep,
+                                                     /*exact=*/true, archive_first, archive_count);
     CUDA_CHECK(cudaGetLastError());
     if (std::getenv("NINFER_PAGE_SHORTLIST_TALLY") != nullptr) {
         static std::atomic<bool> reported{false};
@@ -1815,6 +1896,40 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
                          int(pages), int(ring_pages), int(keep) * kPageBlocks);
         }
     }
+}
+
+// The active pages' mask: ring pages already written plus the archive slots whose page the recall
+// pool holds. One thread a pool page, so the whole mask is one small launch beside the selection
+// it compacts, instead of a coarse score over the allocated pool.
+__global__ void qsa_pool_active_mask_kernel(int pages, int ring_pages, int active_ring_pages,
+                                            KvWindow window, KvArchive archive, int boundary,
+                                            const int* __restrict__ block_table,
+                                            std::uint8_t* __restrict__ page_keep) {
+    for (int p = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+         p < pages; p += static_cast<int>(blockDim.x * gridDim.x)) {
+        std::uint8_t mark = 0;
+        if (p < active_ring_pages) {
+            mark = 1;
+        } else if (p >= ring_pages) {
+            const int page = archive.absolute_page(p - ring_pages, boundary);
+            if (page >= 0 && (block_table == nullptr || block_table[page] >= window.capacity_pages)) {
+                mark = 1;
+            }
+        }
+        page_keep[p] = mark;
+    }
+}
+
+void qsa_indexer_pool_active_mask(std::int32_t pages, std::int32_t ring_pages,
+                                  std::int32_t active_ring_pages, KvWindow window, KvArchive archive,
+                                  std::int32_t boundary, const std::int32_t* block_table,
+                                  std::uint8_t* page_keep, cudaStream_t stream) {
+    require(pages > 0 && ring_pages >= 0 && ring_pages <= pages && page_keep != nullptr,
+            "a pool active mask needs a mask over the pool's pages");
+    const int blocks = std::min(1024, (pages + kThreads - 1) / kThreads);
+    qsa_pool_active_mask_kernel<<<blocks, kThreads, 0, stream>>>(
+        pages, ring_pages, active_ring_pages, window, archive, boundary, block_table, page_keep);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // One pool page's coarse key, for a caller that keeps the keys across calls: the rows a page is
