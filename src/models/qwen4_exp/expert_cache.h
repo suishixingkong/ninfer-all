@@ -181,10 +181,11 @@ public:
 private:
     struct Layer;
     void upload(Layer& layer, cudaStream_t stream);
-    // Slim host placement: moves one queued round's share of swaps with batched copies:
-    // victim slot -> device exchange buffer, incoming host cell -> slot, exchange buffer -> the
-    // incoming expert's host cell (which becomes the victim's pinned home).
+    // Slim host placement: moves one queued round's share of swaps through each layer's pinned
+    // spare cell and side-stream H2D copies; durable no-host victims start their D2H in the
+    // background and finalize on the next adapt.
     void adapt_slim();
+    void finalize_slim_d2h();
     void perform_slim_swaps(std::vector<ExpertTier::Swap> swaps);
     // Moves the candidates of landed round copies into their slots' table entries.
     void land();
@@ -208,11 +209,24 @@ private:
         std::int32_t expert = -1;
         std::int32_t slot   = -1;
         cudaEvent_t done    = nullptr;
+        std::int32_t release_cell = -1; // a spare cell the landed copy hands back
     };
     std::vector<Copy> copies_;          // a round's copies in flight
+    struct SlimD2H {
+        std::size_t layer   = 0;
+        std::int32_t incoming = -1;
+        std::int32_t victim   = -1;
+        std::int32_t slot     = -1;
+        std::int32_t spare_cell = -1;
+        cudaEvent_t done      = nullptr;
+    };
+    std::vector<SlimD2H> slim_d2h_; // durable victims being copied to their spare in the background
     // The last round's swaps that no pass has started yet, best gain first.
     std::vector<ExpertTier::Swap> queued_;
     std::size_t mtp_ = ~std::size_t{0}; // the MTP block's layer, which the draft reads
+    // Slim: consecutive decode passes in which an expert was routed missing (cleared by a hit or
+    // admission). A tier round only queues swaps for experts with repeated misses.
+    std::uint32_t slim_pass_ = 0;
     std::vector<std::vector<std::uint64_t>> profile_; // construction's, which grow continues
     // By rank: events of landed copies, reused on that rank's side stream (CUDA records an event
     // only on a stream of the device it was made on).
@@ -224,9 +238,6 @@ private:
     std::vector<Loan> loans_;
     ExpertCacheStats stats_;
     bool slim_ = false; // slim host placement: host pool per layer, hot experts without host copy
-    // By rank: the device exchange buffer holding a victim's slot bytes while the incoming expert
-    // takes its slot; one slot's size, made on the first swap.
-    std::vector<DeviceBuffer> slim_swaps_;
     // Guards the bookkeeping, which the misses' service thread changes through admit.
     mutable std::mutex mutex_;
 };

@@ -137,6 +137,8 @@ struct ExpertCache::Layer {
     std::vector<std::uint64_t> recent;
     // Admitted by the misses since the last observe: its routes then were misses.
     std::vector<unsigned char> fresh;
+    std::vector<std::uint32_t> miss_streak;
+    std::vector<std::uint32_t> miss_pass;
     bool handed_over = false;
     bool dirty       = false;
     std::vector<const void*> current[3];
@@ -270,7 +272,6 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
                          const std::vector<std::vector<std::uint64_t>>* profile, bool last_is_mtp,
                          ExpertTierOptions tier, bool slim_host)
     : device_(device), slim_(slim_host) {
-    slim_swaps_.resize(device_.size());
     const auto slot_bytes_of = [](const ExpertCacheLayer& banks) {
         return aligned(banks.gate.expert_bytes) + aligned(banks.up.expert_bytes) +
                aligned(banks.down.expert_bytes + kTail);
@@ -302,6 +303,8 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
         layer.total.assign(experts, 0);
         layer.recent.assign(experts, 0);
         layer.fresh.assign(experts, 0);
+        layer.miss_streak.assign(experts, 0);
+        layer.miss_pass.assign(experts, ~std::uint32_t(0));
         layer.host_cell.assign(experts, -1);
         for (int k = 0; k < 3; ++k) { layer.current[k] = layer.device_bank(k); }
         layer.staging = staging_bytes;
@@ -388,6 +391,9 @@ ExpertCache::~ExpertCache() {
             spare.push_back(copy.done);
         }
     }
+    for (const auto& entry : slim_d2h_) {
+        spare_[layers_[entry.layer].banks.rank].push_back(entry.done);
+    }
     for (std::size_t r = 0; r < spare_.size(); ++r) {
         if (spare_[r].empty()) { continue; }
         RankBinding bind(device_, r);
@@ -416,9 +422,18 @@ void ExpertCache::observe(std::size_t index, std::span<const std::int32_t> ids, 
         ++layer.total[std::size_t(id)];
         if (learn) { ++layer.recent[std::size_t(id)]; }
         ++stats_.routes;
-        if (layer.slot_of[std::size_t(id)] >= 0 && !layer.pending[std::size_t(id)] &&
-            !layer.fresh[std::size_t(id)]) {
+        const bool hit = layer.slot_of[std::size_t(id)] >= 0 &&
+                         !layer.pending[std::size_t(id)] && !layer.fresh[std::size_t(id)];
+        if (hit) {
             ++stats_.hits;
+            layer.miss_streak[std::size_t(id)] = 0;
+        } else if (learn) {
+            if (layer.miss_pass[std::size_t(id)] != slim_pass_) {
+                if (layer.miss_streak[std::size_t(id)] < 16) {
+                    ++layer.miss_streak[std::size_t(id)];
+                }
+                layer.miss_pass[std::size_t(id)] = slim_pass_;
+            }
         }
     }
     if (learn) { tier_->route(index, ids); }
@@ -449,6 +464,15 @@ void ExpertCache::land() {
         layer.pending[std::size_t(it->expert)] = 0;
         layer.point_slot(it->expert, it->slot);
         tier_->set(it->layer, it->expert, ExpertTier::State::Held);
+        if (it->release_cell >= 0) {
+            const std::size_t e = std::size_t(it->expert);
+            for (ExpertBank* bank : {&layer.banks.gate, &layer.banks.up, &layer.banks.down}) {
+                bank->host[e]   = nullptr;
+                bank->device[e] = nullptr;
+            }
+            layer.host_cell[e] = -1;
+            layer.slim_free_cells.push_back(it->release_cell);
+        }
         const std::pair<cudaEvent_t, std::size_t> event{it->done, layer.banks.rank};
         if (std::find(landed.begin(), landed.end(), event) == landed.end()) { landed.push_back(event); }
         it = copies_.erase(it);
@@ -463,42 +487,121 @@ void ExpertCache::land() {
 void ExpertCache::adapt_slim() {
     // Copies a give_back started into the lent slots land first.
     land();
+    finalize_slim_d2h();
     // The mutex is held by adapt(). A round's swaps are carried out an even share per decode
     // pass.
     auto round = tier_->end_pass();
-    if (!round.empty()) { queued_ = std::move(round); }
+    if (!round.empty()) {
+        // Route drift / repeated misses only: a candidate enters a slim swap round only when it
+        // was routed missing in at least two distinct decode passes, and the tier's predicted
+        // gain already clears its ratio + min_gain threshold. Stable routes do not swap.
+        std::vector<ExpertTier::Swap> kept;
+        kept.reserve(round.size());
+        const float min_gain = tier_->options().min_gain;
+        for (const auto& swap : round) {
+            if (swap.in < 0 || swap.gain < min_gain) { continue; }
+            const Layer& layer = layers_.at(swap.layer);
+            if (std::size_t(swap.in) >= layer.miss_streak.size() ||
+                layer.miss_streak[std::size_t(swap.in)] < 2) {
+                continue;
+            }
+            kept.push_back(swap);
+        }
+        if (!kept.empty()) { queued_ = std::move(kept); }
+    }
     const std::uint32_t every = std::max<std::uint32_t>(tier_->options().every, 1);
     const std::size_t share   = (std::size_t(tier_->options().swaps) + every - 1) / every;
     const std::size_t take    = std::min(share, queued_.size());
     std::vector<ExpertTier::Swap> swaps(queued_.begin(), queued_.begin() + std::ptrdiff_t(take));
     queued_.erase(queued_.begin(), queued_.begin() + std::ptrdiff_t(take));
-    if (swaps.empty()) { return; }
+    // Even with no new swaps, land()'s newly landed candidates may have dirtied tables to upload.
     perform_slim_swaps(std::move(swaps));
+    ++slim_pass_;
+}
+
+void ExpertCache::finalize_slim_d2h() {
+    for (auto it = slim_d2h_.begin(); it != slim_d2h_.end();) {
+        const cudaError_t status = cudaEventQuery(it->done);
+        if (status == cudaErrorNotReady) {
+            ++it;
+            continue;
+        }
+        CUDA_CHECK(status);
+        const std::size_t layer_index = it->layer;
+        Layer& layer                  = layers_.at(layer_index);
+        const std::size_t rank        = layer.banks.rank;
+        RankBinding bind(device_, rank);
+        const std::int32_t incoming = it->incoming, victim = it->victim;
+        const std::int32_t slot = it->slot, spare_cell = it->spare_cell;
+        const std::size_t e_in = std::size_t(incoming), e_v = std::size_t(victim);
+        if (layer.slot_of[e_v] != slot || layer.expert_of[std::size_t(slot)] != victim ||
+            layer.slot_of[e_in] >= 0 || layer.host_cell[e_in] < 0) {
+            // The victim or incoming changed while the background D2H was in flight: return the
+            // untouched spare to the layer and drop this plan.
+            layer.slim_free_cells.push_back(spare_cell);
+            spare_[rank].push_back(it->done);
+            it = slim_d2h_.erase(it);
+            continue;
+        }
+        ExpertBank* const banks[3] = {&layer.banks.gate, &layer.banks.up, &layer.banks.down};
+        const std::uint64_t offsets[3] = {layer.offset(0), layer.offset(1), layer.offset(2)};
+        const std::size_t cell = std::size_t(layer.host_cell[e_in]);
+        std::byte* const cell_base = layer.host_pages->data() + cell * layer.host_stride;
+        std::byte* const spare_base =
+            layer.host_pages->data() + std::size_t(spare_cell) * layer.host_stride;
+        const std::byte* const alias = layer.host_pages->device_alias(
+            std::size_t(spare_cell) * layer.host_stride, layer.host_stride);
+        // The victim's bytes are already in the spare: it leaves the slot now and its table
+        // entry points at the spare for the next pass.
+        for (int k = 0; k < 3; ++k) {
+            banks[k]->host[e_v]   = spare_base + offsets[k];
+            banks[k]->device[e_v] = alias + offsets[k];
+        }
+        layer.host_cell[e_v]             = spare_cell;
+        layer.slot_of[e_v]               = -1;
+        layer.point_device(victim);
+        tier_->set(layer_index, victim, ExpertTier::State::Out);
+        // The incoming expert takes the slot asynchronously; it keeps its own host cell until
+        // the H2D copy lands, and releases that cell back to the spare pool on landing.
+        layer.expert_of[std::size_t(slot)] = incoming;
+        layer.slot_of[e_in]                = slot;
+        layer.pending[e_in]                = 1;
+        tier_->set(layer_index, incoming, ExpertTier::State::Pending);
+        const cudaStream_t side = side_[rank];
+        CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot), cell_base,
+                                   std::size_t(layer.slot_bytes), cudaMemcpyHostToDevice, side));
+        const cudaEvent_t done = take_event(rank);
+        CUDA_CHECK(cudaEventRecord(done, side));
+        copies_.push_back({layer_index, incoming, slot, done, static_cast<std::int32_t>(cell)});
+        stats_.copied_bytes += std::uint64_t(layer.slot_bytes);
+        ++stats_.admitted;
+        spare_[rank].push_back(it->done);
+        it = slim_d2h_.erase(it);
+    }
 }
 
 void ExpertCache::perform_slim_swaps(std::vector<ExpertTier::Swap> swaps) {
-    // Each swap uses the rank's device exchange buffer and the incoming expert's pinned host
-    // cell: that cell receives the victim's bytes and becomes the victim's new home, so the
-    // pinned host pool keeps its size and the victim (now cold) is pinned in host memory.
-    // The rank's exchange buffer is sized for its widest layer before any copy is queued, so it
-    // stays put for this batch while the stream serializes its uses.
-    for (std::size_t rank = 0; rank < device_.size(); ++rank) {
-        std::size_t need = 0;
-        for (const Layer& layer : layers_) {
-            if (layer.banks.rank == rank && layer.host_pages) {
-                need = std::max(need, std::size_t(layer.slot_bytes));
-            }
-        }
-        if (need != 0 && (slim_swaps_[rank].p == nullptr || slim_swaps_[rank].bytes < need)) {
-            RankBinding bind(device_, rank);
-            slim_swaps_[rank] = DeviceBuffer(need);
-        }
-    }
+    const auto debug_start = std::chrono::steady_clock::now();
+    const std::size_t requested_swaps = swaps.size();
     std::vector<unsigned char> changed(layers_.size(), 0);
     std::size_t skip_in_cached = 0, skip_in_nocell = 0, skip_badslot = 0, done_durable = 0,
                 done_backed = 0, done_free = 0;
+    struct Started {
+        std::size_t layer  = 0;
+        std::int32_t expert = -1;
+        std::int32_t slot   = -1;
+    };
+    std::vector<Started> started;
     for (const auto& swap : swaps) {
         Layer& layer = layers_.at(swap.layer);
+        bool layer_pending = false;
+        for (const auto& entry : slim_d2h_) {
+            if (entry.layer == swap.layer) { layer_pending = true; break; }
+        }
+        if (layer_pending) {
+            ++skip_badslot;
+            continue;
+        }
         const std::int32_t incoming = swap.in;
         if (incoming < 0 || std::size_t(incoming) >= layer.experts()) { continue; }
         if (layer.slot_of[std::size_t(incoming)] >= 0 || layer.pending[std::size_t(incoming)]) {
@@ -512,8 +615,6 @@ void ExpertCache::perform_slim_swaps(std::vector<ExpertTier::Swap> swaps) {
         }
         const std::size_t rank = layer.banks.rank;
         RankBinding bind(device_, rank);
-        if (slim_swaps_.size() <= rank) { slim_swaps_.resize(rank + 1); }
-        cudaStream_t stream = layer.banks.stream;
         ExpertBank* const banks[3] = {&layer.banks.gate, &layer.banks.up, &layer.banks.down};
         const std::uint64_t offsets[3] = {layer.offset(0), layer.offset(1), layer.offset(2)};
         const std::size_t cell          = std::size_t(layer.host_cell[std::size_t(incoming)]);
@@ -528,28 +629,26 @@ void ExpertCache::perform_slim_swaps(std::vector<ExpertTier::Swap> swaps) {
                 continue;
             }
             if (layer.host_cell[std::size_t(victim)] >= 0) {
-                // The victim keeps its own pinned cell (it is a lent slot's expert, or one that
-                // already has a host home): the incoming copy overwrites its slot directly and
-                // the incoming's former cell goes to the layer's free list for a later reclaim.
-                CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot), cell_base,
-                                           std::size_t(layer.slot_bytes), cudaMemcpyHostToDevice,
-                                           stream));
-                layer.slim_free_cells.push_back(static_cast<std::int32_t>(cell));
-                for (int k = 0; k < 3; ++k) {
-                    banks[k]->host[std::size_t(incoming)]   = nullptr;
-                    banks[k]->device[std::size_t(incoming)] = nullptr;
-                }
-                layer.host_cell[std::size_t(incoming)] = -1;
-                layer.slot_of[std::size_t(victim)]     = -1;
-                layer.expert_of[std::size_t(slot)]     = incoming;
+                // The victim already has its own pinned cell (a lent slot's expert, or one that
+                // was host-backed before): it leaves the table now and the incoming copy takes
+                // its slot asynchronously on the side stream. The incoming keeps its host cell,
+                // so the table still names valid bytes until the copy lands and reclaim has no
+                // write-back to do.
+                const cudaStream_t side = side_[rank];
+                layer.slot_of[std::size_t(victim)] = -1;
                 layer.point_device(victim);
                 layer.slot_of[std::size_t(incoming)] = slot;
-                layer.point_slot(incoming, slot);
+                layer.expert_of[std::size_t(slot)]  = incoming;
+                layer.pending[std::size_t(incoming)] = 1;
                 tier_->set(swap.layer, victim, ExpertTier::State::Out);
-                tier_->set(swap.layer, incoming, ExpertTier::State::Held);
+                tier_->set(swap.layer, incoming, ExpertTier::State::Pending);
+                CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot), cell_base,
+                                           std::size_t(layer.slot_bytes), cudaMemcpyHostToDevice,
+                                           side));
+                started.push_back({swap.layer, incoming, slot});
+                changed[swap.layer] = 1;
                 stats_.copied_bytes += std::uint64_t(layer.slot_bytes);
                 ++stats_.admitted;
-                changed[swap.layer] = 1;
                 ++done_backed;
                 continue;
             }
@@ -557,112 +656,89 @@ void ExpertCache::perform_slim_swaps(std::vector<ExpertTier::Swap> swaps) {
                 ++skip_badslot;
                 continue;
             }
-            void* const exchange = slim_swaps_[rank].p;
-            // Victim -> device exchange buffer, incoming host cell -> slot, exchange buffer ->
-            // the cell. Same stream, so the H2D read finishes before the D2H overwrites the cell.
-            const cudaError_t swap_error =
-                cudaMemcpyAsync(exchange, layer.slot_base(slot), std::size_t(layer.slot_bytes),
-                                cudaMemcpyDeviceToDevice, stream);
-            if (swap_error != cudaSuccess) {
-                cudaPointerAttributes ea{}, sa{};
-                const cudaError_t eae = cudaPointerGetAttributes(&ea, exchange);
-                const cudaError_t sae = cudaPointerGetAttributes(&sa, layer.slot_base(slot));
-                std::fprintf(stderr,
-                             "slim swap D2D failed: layer=%u victim=%d incoming=%d slot=%d "
-                             "exchange=%p src=%p bytes=%llu swap_bytes=%llu stream=%p "
-                             "ea_err=%s ea_type=%d ea_dev=%d ea_devptr=%p "
-                             "sa_err=%s sa_type=%d sa_dev=%d sa_devptr=%p\n",
-                             unsigned(swap.layer), int(victim), int(incoming), int(slot), exchange,
-                             static_cast<void*>(layer.slot_base(slot)),
-                             static_cast<unsigned long long>(layer.slot_bytes),
-                             static_cast<unsigned long long>(slim_swaps_[rank].bytes),
-                             static_cast<void*>(stream), cudaGetErrorString(eae),
-                             static_cast<int>(ea.type), ea.device, ea.devicePointer,
-                             cudaGetErrorString(sae), static_cast<int>(sa.type), sa.device,
-                             sa.devicePointer);
-                std::fflush(stderr);
-                CUDA_CHECK(swap_error);
+            if (layer.slim_free_cells.empty()) {
+                ++skip_in_nocell;
+                continue;
             }
-            CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot), cell_base,
-                                       std::size_t(layer.slot_bytes), cudaMemcpyHostToDevice,
-                                       stream));
-            CUDA_CHECK(cudaMemcpyAsync(cell_base, exchange, std::size_t(layer.slot_bytes),
-                                       cudaMemcpyDeviceToHost, stream));
-            const std::byte* const alias = layer.host_pages->device_alias(
-                cell * layer.host_stride, layer.host_stride);
-            for (int k = 0; k < 3; ++k) {
-                banks[k]->host[std::size_t(victim)]   = cell_base + offsets[k];
-                banks[k]->device[std::size_t(victim)] = alias + offsets[k];
-                banks[k]->host[std::size_t(incoming)]   = nullptr;
-                banks[k]->device[std::size_t(incoming)] = nullptr;
-            }
-            layer.host_cell[std::size_t(victim)]   = static_cast<std::int32_t>(cell);
-            layer.host_cell[std::size_t(incoming)] = -1;
-            layer.slot_of[std::size_t(victim)]     = -1;
-            layer.expert_of[std::size_t(slot)]     = incoming;
-            layer.point_device(victim);
-            layer.slot_of[std::size_t(incoming)] = slot;
-            layer.point_slot(incoming, slot);
-            tier_->set(swap.layer, victim, ExpertTier::State::Out);
-            tier_->set(swap.layer, incoming, ExpertTier::State::Held);
-            stats_.copied_bytes += 2ULL * std::uint64_t(layer.slot_bytes);
-            ++stats_.admitted;
-            changed[swap.layer] = 1;
+            // A durable victim without a host cell: start its D2H into the layer's pinned spare on
+            // the side stream now, so the copy overlaps the next forward while the victim still
+            // serves from its slot. finalize_slim_d2h() completes the two-step swap on a later
+            // adapt once this copy has landed (victim -> spare home, incoming H2D -> slot;
+            // the incoming cell is released back as spare when that H2D lands).
+            const std::int32_t spare_cell = layer.slim_free_cells.back();
+            layer.slim_free_cells.pop_back();
+            const cudaStream_t side = side_[rank];
+            std::byte* const spare_base =
+                layer.host_pages->data() + std::size_t(spare_cell) * layer.host_stride;
+            CUDA_CHECK(cudaMemcpyAsync(spare_base, layer.slot_base(slot),
+                                       std::size_t(layer.slot_bytes), cudaMemcpyDeviceToHost,
+                                       side));
+            const cudaEvent_t done = take_event(rank);
+            CUDA_CHECK(cudaEventRecord(done, side));
+            slim_d2h_.push_back({swap.layer, incoming, victim, slot, spare_cell, done});
             ++done_durable;
+            (void)banks;
+            (void)offsets;
         } else {
-            // A free slot: the incoming expert moves in. A lent slot's expert keeps its pinned cell
-            // (reclaim drops it back there); a durable slot's expert has no host copy, so its cell
-            // goes to the free list for a later reclaim.
+            // A free slot: the incoming expert's host cell feeds a one-way H2D copy on the side
+            // stream. Its host entry stays valid (the cell is kept) and the table only moves to
+            // the slot when the copy lands, so the next pass never waits on this transfer.
             if (layer.free_slots.empty()) { continue; }
             const std::int32_t slot = layer.free_slots.back();
-            const bool lent_slot = layer.lent_first != 0 &&
-                                   std::size_t(slot) >= layer.lent_first;
             layer.free_slots.pop_back();
-            CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot), cell_base,
-                                       std::size_t(layer.slot_bytes), cudaMemcpyHostToDevice,
-                                       stream));
-            if (!lent_slot) {
-                layer.slim_free_cells.push_back(static_cast<std::int32_t>(cell));
-                for (int k = 0; k < 3; ++k) {
-                    banks[k]->host[std::size_t(incoming)]   = nullptr;
-                    banks[k]->device[std::size_t(incoming)] = nullptr;
-                }
-                layer.host_cell[std::size_t(incoming)] = -1;
-            }
+            const cudaStream_t side = side_[rank];
             layer.slot_of[std::size_t(incoming)] = slot;
             layer.expert_of[std::size_t(slot)]   = incoming;
-            layer.point_slot(incoming, slot);
-            tier_->set(swap.layer, incoming, ExpertTier::State::Held);
+            layer.pending[std::size_t(incoming)] = 1;
+            tier_->set(swap.layer, incoming, ExpertTier::State::Pending);
             tier_->set_free(std::uint32_t(swap.layer),
                             std::uint32_t(layer.free_slots.size()));
+            CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot), cell_base,
+                                       std::size_t(layer.slot_bytes), cudaMemcpyHostToDevice,
+                                       side));
+            started.push_back({swap.layer, incoming, slot});
             stats_.copied_bytes += std::uint64_t(layer.slot_bytes);
             ++stats_.admitted;
-            changed[swap.layer] = 1;
             ++done_free;
+            (void)banks;
+            (void)offsets;
         }
     }
-    (void)skip_in_cached;
-    (void)skip_in_nocell;
-    (void)skip_badslot;
-    (void)done_durable;
-    (void)done_backed;
-    (void)done_free;
-    std::vector<cudaStream_t> streams;
+    // Victim removals and previously landed candidates change host mirrors only; put them up on
+    // each compute stream before the next pass (the stream order is the wait). Pending H2D copies
+    // run concurrently on the side stream and land through the next adapt().
     for (std::size_t index = 0; index < layers_.size(); ++index) {
-        if (!changed[index]) { continue; }
-        const cudaStream_t stream = layers_[index].banks.stream;
-        if (std::find(streams.begin(), streams.end(), stream) == streams.end()) {
-            streams.push_back(stream);
-        }
-    }
-    for (const cudaStream_t stream : streams) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
-    for (std::size_t index = 0; index < layers_.size(); ++index) {
-        if (!changed[index]) { continue; }
         Layer& layer = layers_[index];
+        if (!layer.dirty) { continue; }
         RankBinding bind(device_, layer.banks.rank);
-        if (layer.dirty) { upload(layer, layer.banks.stream); }
+        upload(layer, layer.banks.stream);
+        layer.dirty = false;
     }
-    for (const cudaStream_t stream : streams) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+    std::map<std::size_t, cudaEvent_t> done_events;
+    for (const Started& item : started) {
+        Layer& layer           = layers_[item.layer];
+        const std::size_t rank = layer.banks.rank;
+        if (done_events.count(rank) == 0) { done_events[rank] = take_event(rank); }
+        copies_.push_back({item.layer, item.expert, item.slot, done_events[rank]});
+    }
+    for (const auto& [rank, event] : done_events) {
+        RankBinding bind(device_, rank);
+        CUDA_CHECK(cudaEventRecord(event, side_[rank]));
+    }
+    (void)changed;
+    if (std::getenv("NINFER_SLIM_DEBUG") != nullptr) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - debug_start)
+                              .count();
+        std::fprintf(stderr,
+                     "SLIM_SWAP requested=%zu durable=%zu backed=%zu free=%zu async=%zu "
+                     "skip_cached=%zu skip_nocell=%zu skip_badslot=%zu ms=%.2f "
+                     "routes=%llu hits=%llu slots=%u\n",
+                     requested_swaps, done_durable, done_backed, done_free, started.size(),
+                     skip_in_cached, skip_in_nocell, skip_badslot, ms,
+                     static_cast<unsigned long long>(stats_.routes),
+                     static_cast<unsigned long long>(stats_.hits), stats_.slots);
+    }
 }
 
 void ExpertCache::adapt() {
@@ -884,9 +960,12 @@ void ExpertCache::seed_slim(const std::vector<std::vector<std::uint64_t>>& count
             const std::size_t cells  = experts - hot;
             const std::size_t page   = host_page_bytes();
             const std::size_t stride = (std::size_t(layer.slot_bytes) + page - 1) / page * page;
-            layer.host_pages = std::make_unique<HostPages>(cells * stride);
             layer.host_stride = stride;
             layer.host_cell.assign(experts, -1);
+            // One extra pinned spare cell per layer: a two-step swap sends a durable victim here
+            // and the incoming's former cell becomes the next spare, so no D2D exchange is needed.
+            layer.slim_free_cells.assign(1, static_cast<std::int32_t>(cells));
+            layer.host_pages = std::make_unique<HostPages>((cells + 1) * stride);
             max_slot_bytes = std::max(max_slot_bytes, std::size_t(layer.slot_bytes));
             for (std::size_t cell = 0; cell < cells; ++cell) {
                 const std::int32_t expert = order[experts - 1 - cell];
@@ -907,6 +986,13 @@ void ExpertCache::seed_slim(const std::vector<std::vector<std::uint64_t>>& count
         const double cold_seconds = elapsed(started);
         std::size_t batch_max = 1;
         for (const auto& seed : seeds) { batch_max = std::max(batch_max, seed.hot); }
+        std::uint64_t host_bytes = 0, host_cells = 0;
+        for (const Layer& layer : layers_) {
+            host_bytes += layer.host_pages ? layer.host_pages->size() : 0;
+            for (const std::int32_t cell : layer.host_cell) {
+                if (cell >= 0) { ++host_cells; }
+            }
+        }
         PinnedHostBuffer staging(batch_max * max_slot_bytes);
         double pin_seconds = 0, hot_read_seconds = 0, hot_copy_seconds = 0;
         for (std::size_t index = 0; index < layers_.size(); ++index) {
@@ -974,6 +1060,14 @@ void ExpertCache::seed_slim(const std::vector<std::vector<std::uint64_t>>& count
             if (layer.dirty) { upload(layer, layer.banks.stream); }
             CUDA_CHECK(ninfer::wait_for_stream(layer.banks.stream));
             tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+        }
+        if (std::getenv("NINFER_SLIM_DEBUG") != nullptr) {
+            std::fprintf(stderr,
+                         "SLIM_SEED first slots=%u host_cells=%llu host_pages=%.1f MiB "
+                         "cold=%.2fs pin=%.2fs hot_read=%.2fs hot_copy=%.2fs\n",
+                         stats_.slots, static_cast<unsigned long long>(host_cells),
+                         double(host_bytes) / (1024.0 * 1024.0), cold_seconds, pin_seconds,
+                         hot_read_seconds, hot_copy_seconds);
         }
         return;
     }
@@ -1048,7 +1142,8 @@ void ExpertCache::seed_slim(const std::vector<std::vector<std::uint64_t>>& count
                 }
             }
             const std::size_t new_cells = old_cells - freed.size();
-            layer.host_pages->shrink_tail(new_cells * layer.host_stride);
+            layer.host_pages->shrink_tail((new_cells + 1) * layer.host_stride);
+            layer.slim_free_cells.assign(1, static_cast<std::int32_t>(new_cells));
             for (std::size_t expert = 0; expert < experts; ++expert) {
                 const std::int32_t cell = layer.host_cell[expert];
                 if (cell < 0) { continue; }
@@ -1064,6 +1159,19 @@ void ExpertCache::seed_slim(const std::vector<std::vector<std::uint64_t>>& count
             CUDA_CHECK(ninfer::wait_for_stream(layer.banks.stream));
         }
         tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+    }
+    if (std::getenv("NINFER_SLIM_DEBUG") != nullptr) {
+        std::uint64_t host_bytes = 0, host_cells = 0;
+        for (const Layer& layer : layers_) {
+            host_bytes += layer.host_pages ? layer.host_pages->size() : 0;
+            for (const std::int32_t cell : layer.host_cell) {
+                if (cell >= 0) { ++host_cells; }
+            }
+        }
+        std::fprintf(stderr,
+                     "SLIM_SEED subsequent slots=%u host_cells=%llu host_pages=%.1f MiB\n",
+                     stats_.slots, static_cast<unsigned long long>(host_cells),
+                     double(host_bytes) / (1024.0 * 1024.0));
     }
 }
 
@@ -1177,18 +1285,25 @@ ExpertCacheStats ExpertCache::stats() const noexcept {
 
 void ExpertCache::hand_over(std::size_t index) {
     std::lock_guard lock(mutex_);
-    if (slim_) { return; }
     layers_.at(index).handed_over = true;
 }
 
 bool ExpertCache::admit(std::size_t index, std::int32_t expert, int pairs,
                         std::span<const unsigned char> in_use, Admitted& out) {
     std::lock_guard lock(mutex_);
-    if (slim_) { return false; }
     Layer& layer = layers_.at(index);
     if (!layer.handed_over || layer.slots == 0 || expert < 0 ||
         std::size_t(expert) >= layer.experts() || layer.slot_of[std::size_t(expert)] >= 0 ||
         in_use.size() < layer.experts()) {
+        return false;
+    }
+    // Slim's safe admission: the incoming expert must already own its pinned host cell (it is
+    // copied from there by the misses), and a victim may only be replaced when it already has a
+    // host cell to fall back to -- no synchronous write-back in the miss service. Its cell stays
+    // its home; the incoming keeps its own cell too, so a later reclaim or swap has both sides
+    // host-backed.
+    if (slim_ && (layer.host_cell[std::size_t(expert)] < 0 ||
+                  layer.bank(0).host[std::size_t(expert)] == nullptr)) {
         return false;
     }
     std::int32_t slot = -1;
@@ -1199,9 +1314,15 @@ bool ExpertCache::admit(std::size_t index, std::int32_t expert, int pairs,
         tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
     } else {
         const auto victim = tier_->admission_victim(index, expert, float(std::max(pairs, 1)), in_use);
-        if (victim.expert < 0) { return false; }
+        if (victim.expert < 0) {
+            return false;
+        }
         slot = layer.slot_of[std::size_t(victim.expert)];
         if (slot < 0 || layer.pending[std::size_t(victim.expert)]) { return false; }
+        if (slim_ && (layer.host_cell[std::size_t(victim.expert)] < 0 ||
+                      layer.bank(0).host[std::size_t(victim.expert)] == nullptr)) {
+            return false;
+        }
         out.victim                                = victim.expert;
         layer.slot_of[std::size_t(victim.expert)] = -1;
         for (int k = 0; k < 3; ++k) { out.victim_entry[k] = layer.device_bank(k)[std::size_t(victim.expert)]; }
@@ -1214,10 +1335,13 @@ bool ExpertCache::admit(std::size_t index, std::int32_t expert, int pairs,
 
 bool ExpertCache::admit_free(std::size_t index, std::int32_t expert, Admitted& out) {
     std::lock_guard lock(mutex_);
-    if (slim_) { return false; }
     Layer& layer = layers_.at(index);
     if (!layer.handed_over || layer.free_slots.empty() || expert < 0 ||
         std::size_t(expert) >= layer.experts() || layer.slot_of[std::size_t(expert)] >= 0) {
+        return false;
+    }
+    if (slim_ && (layer.host_cell[std::size_t(expert)] < 0 ||
+                  layer.bank(0).host[std::size_t(expert)] == nullptr)) {
         return false;
     }
     out                      = Admitted{};
@@ -1238,6 +1362,7 @@ void ExpertCache::place(Layer& layer, std::size_t index, std::int32_t expert, st
     layer.slot_of[std::size_t(expert)] = slot;
     layer.expert_of[std::size_t(slot)] = expert;
     layer.fresh[std::size_t(expert)]   = 1;
+    layer.miss_streak[std::size_t(expert)] = 0;
     tier_->set(index, expert, ExpertTier::State::Held);
     ++stats_.admitted;
 }
@@ -1317,10 +1442,9 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
     std::lock_guard lock(mutex_);
     if (!loans_.empty()) { throw std::logic_error("expert cache: buffers are lent once"); }
     std::vector<std::uint64_t> added(device_.size(), 0);
-    // Slim host placement keeps the wide calls' workspace buffers theirs: measured with the cell-
-    // aware lent paths (free-slot admissions, reclaim write-back) decode was 79.6 tok/s with 7080
-    // slots vs 80.7 tok/s with the 6600 durable slots alone, so lending is not worth it in slim.
-    if (slim_) { return added; }
+    // Slim lends the wide calls' workspace buffers too: every lent-slot expert keeps its pinned
+    // host cell, so reclaim only switches the table back to the cell and give_back refills the
+    // slots with no write-back copy.
     std::map<std::size_t, std::vector<std::size_t>> on_rank;
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         on_rank[layers_[index].banks.rank].push_back(index);
@@ -1381,6 +1505,8 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
 void ExpertCache::reclaim(std::size_t rank, cudaStream_t transfer) {
     std::lock_guard lock(mutex_);
     if (rank >= holding_.size() || !holding_[rank]) { return; }
+    const auto debug_start = std::chrono::steady_clock::now();
+    std::uint64_t debug_copies = 0;
     RankBinding bind(device_, rank);
     // A round's copies may be writing lent slots: they land first.
     CUDA_CHECK(ninfer::wait_for_stream(side_[rank]));
@@ -1440,6 +1566,13 @@ void ExpertCache::reclaim(std::size_t rank, cudaStream_t transfer) {
         if (compute != nullptr) {
             CUDA_CHECK(cudaEventRecord(handover_[rank], compute));
             CUDA_CHECK(cudaStreamWaitEvent(transfer, handover_[rank], 0));
+        }
+        if (std::getenv("NINFER_SLIM_DEBUG") != nullptr) {
+            std::fprintf(stderr, "SLIM_RECLAIM rank=%zu copies=%llu ms=%.2f\n", rank,
+                         static_cast<unsigned long long>(debug_copies),
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - debug_start)
+                             .count());
         }
         holding_[rank] = 0;
         return;
@@ -1509,6 +1642,8 @@ void ExpertCache::reclaim(std::size_t rank, cudaStream_t transfer) {
 void ExpertCache::give_back(std::size_t rank, cudaStream_t transfer) {
     std::lock_guard lock(mutex_);
     if (rank >= holding_.size() || holding_[rank] || loans_.empty()) { return; }
+    const auto debug_start = std::chrono::steady_clock::now();
+    std::uint64_t debug_copies = 0, debug_bytes = 0;
     RankBinding bind(device_, rank);
     cudaStream_t compute = nullptr;
     for (const Layer& layer : layers_) {
@@ -1534,6 +1669,7 @@ void ExpertCache::give_back(std::size_t rank, cudaStream_t transfer) {
         std::vector<std::int32_t> missing;
         for (std::int32_t expert = 0; expert < std::int32_t(layer.experts()); ++expert) {
             if (layer.slot_of[std::size_t(expert)] < 0 &&
+                layer.bank(0).host[std::size_t(expert)] != nullptr &&
                 count(expert) >= tier_->options().min_count) {
                 missing.push_back(expert);
             }
@@ -1559,6 +1695,8 @@ void ExpertCache::give_back(std::size_t rank, cudaStream_t transfer) {
                 stats_.copied_bytes += std::uint64_t(bank.expert_bytes);
             }
             ++stats_.admitted;
+            ++debug_copies;
+            debug_bytes += std::uint64_t(layer.slot_bytes);
             copies_.push_back({index, expert, std::int32_t(slot), done});
         }
         if (done != nullptr) { CUDA_CHECK(cudaEventRecord(done, side_[rank])); }
@@ -1568,6 +1706,14 @@ void ExpertCache::give_back(std::size_t rank, cudaStream_t transfer) {
         tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
     }
     holding_[rank] = 1;
+    if (std::getenv("NINFER_SLIM_DEBUG") != nullptr) {
+        std::fprintf(stderr, "SLIM_GIVE_BACK rank=%zu copies=%llu bytes=%.1f MiB ms=%.2f\n", rank,
+                     static_cast<unsigned long long>(debug_copies),
+                     double(debug_bytes) / (1024.0 * 1024.0),
+                     std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - debug_start)
+                         .count());
+    }
 }
 
 } // namespace ninfer::models::qwen4_exp

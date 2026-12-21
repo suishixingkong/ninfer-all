@@ -5408,7 +5408,15 @@ struct Executor::Impl {
             return;
         }
         if (grows) {
-            for (auto& b : bytes) { b /= 2; }
+            // Slim's automatic cache starts at half like the full cache, but its pinned host pool
+            // is the complement of the initial slots: every slot not allocated at startup is an
+            // expert read into a pinned cell and pinned again, only to be promoted by grow() after
+            // warm-up. Starting slim closer to its final share keeps that intermediate host pool
+            // smaller while grow() still allocates the rest of the same final slot count.
+            // 95% measured across bf16p/fp8/rk8v4/rk4v4/nvfp4: the final slot count is preserved
+            // (or +40 on rk8v4) while the first seed's pinned host pool falls by 3.3-3.6 GiB;
+            // 97% lost one layer-share of slots on bf16p, so 95% keeps ~300 MiB of grow headroom.
+            for (auto& b : bytes) { b = slim ? b * 19 / 20 : b / 2; }
         }
         std::vector<ExpertCacheLayer> cache_layers;
         for (const auto& [plan, moe] : expert) {
@@ -10067,16 +10075,28 @@ struct Executor::Impl {
     void grow_expert_cache(std::uint64_t keep) {
         if (!cache && !stream && !hybrid) { return; }
         std::vector<std::uint64_t> bytes(device.size(), 0);
+        std::vector<std::uint64_t> free_at_grow(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_device());
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+            free_at_grow[r] = free_bytes;
             bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
         }
         const auto added = cache    ? cache->grow(bytes)
                            : stream ? stream->grow(bytes)
                                     : hybrid->grow(bytes);
+        if (std::getenv("NINFER_SLIM_DEBUG") != nullptr && cache) {
+            std::fprintf(stderr,
+                         "EXPERT_GROW free=%llu keep=%llu round_bytes=%llu added_bytes=%llu "
+                         "slots=%u\n",
+                         static_cast<unsigned long long>(free_at_grow.empty() ? 0 : free_at_grow[0]),
+                         static_cast<unsigned long long>(keep),
+                         static_cast<unsigned long long>(bytes.empty() ? 0 : bytes[0]),
+                         static_cast<unsigned long long>(added.empty() ? 0 : added[0]),
+                         cache->stats().slots);
+        }
         for (std::size_t r = 0; r < added.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += added[r];
             memory.expert_cache_bytes += added[r];
