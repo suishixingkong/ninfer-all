@@ -1017,6 +1017,13 @@ drafts at floors 0.5 and 0.6 decoded AIME at 353.9-356.1 tok/s, code at 246.4-25
 the drafter: `--lookup-draft-tokens 2` or `4`) beside the MTP block or four DFlash2 drafts was
 2-11% slower on AIME and code and within 1.6% on prose.
 
+A request whose DFlash2 probe rounds show first-position survival below 20% pauses drafting for a
+short plain-decode cool-down and then probes again; the wait doubles after each failed probe (and
+a request with at most 32 answer tokens left stops drafting for good), so a transient low-acceptance
+stretch does not disable drafting for the rest of a long answer. `--adaptive-mtp` (also on the
+`ninfer` CLI) lets the MTP width controller pick 1..`--draft-tokens` drafts a round for DFlash2 as
+well; it shares this drafting path and measures the round cost as it runs.
+
 The release of 2026-12-05 on an RTX 5090 (575 W) and an RTX 3090 (390 W, PCIe 3.0 x16), driver
 615.71.09 with the [P0 memory profile](gpus.md#geforce-memory-clocks), Q8_0 projections, BF16 KV and
 a context of 16,384, `ninfer-serve` with one request at a time, one run per cell, 2026-12-06: the

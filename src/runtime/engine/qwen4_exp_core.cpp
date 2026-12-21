@@ -979,6 +979,13 @@ struct Qwen4ExpCore::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // MTP rounds, an Engine with drafts only
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    // DFlash2 low-acceptance back-off: while non-zero the request decodes plainly (the drafter's
+    // context ring still follows its tokens), after which it re-probes. The wait doubles after each
+    // failed probe up to kDraftCooldownMax, so a genuinely low-acceptance request spends little on
+    // probes while a transient bad streak does not disable drafting for the whole answer.
+    std::uint32_t draft_cooldown      = 0;
+    std::uint32_t draft_cooldown_next = 8;
+    static constexpr std::uint32_t kDraftCooldownMax = 256;
 };
 
 struct Qwen4ExpCore::Impl {
@@ -3273,7 +3280,7 @@ struct Qwen4ExpCore::Impl {
     // switch of sampling parameters pending (a reasoning block that has not closed yet when the
     // request samples its answer differently).
     [[nodiscard]] bool speculates(const Request& r) const {
-        return drafts > 0 && r.feed.size() == 1 &&
+        return drafts > 0 && r.feed.size() == 1 && r.draft_cooldown == 0 &&
                instance.executor->can_draft(r.slot) &&
                r.position + drafts + 1 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
@@ -3432,6 +3439,7 @@ struct Qwen4ExpCore::Impl {
             const auto& request = batch[b];
             slots[request->slot].fed.push_back(request->feed.front());
             request->position += 1;
+            if (request->draft_cooldown > 0) { --request->draft_cooldown; }
             if (mask_ready(*request)) {
                 now.push_back(request);
                 columns.push_back(b);
@@ -3819,8 +3827,21 @@ struct Qwen4ExpCore::Impl {
                     if (adapts && mtp_controller->transitioned()) {
                         ++r.speculative.window_transitions;
                     }
-                } else if (r.mtp_signal.should_abandon(drafts)) {
-                    instance.executor->stop_drafting(r.slot);
+                } else if (r.draft_cooldown == 0 && r.mtp_signal.should_abandon(drafts)) {
+                    const std::uint64_t remaining =
+                        r.output.model_token_budget_remaining(r.budget->remaining());
+                    if (remaining <= 32) {
+                        // Short answer left: do not spend its last rounds on another probe.
+                        instance.executor->stop_drafting(r.slot);
+                    } else {
+                        // Pause drafting instead of stopping it for good, keeping the ring
+                        // following: a transiently low probe window can recover, and a later probe
+                        // re-measures it. The wait doubles after each failed probe.
+                        r.draft_cooldown = r.draft_cooldown_next;
+                        r.draft_cooldown_next =
+                            std::min(Request::kDraftCooldownMax, r.draft_cooldown_next * 2U);
+                        r.mtp_signal.reset();
+                    }
                 }
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
