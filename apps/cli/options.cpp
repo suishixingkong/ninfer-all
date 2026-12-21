@@ -345,6 +345,8 @@ std::string usage_text(const char* argv0) {
            "                                (default 0 with --spec, 0.5 when\n"
            "                                the engine chooses MTP or Inkling 2's DSpark,\n"
            "                                0.7 when it chooses DFlash2)\n"
+           "  --adaptive-mtp                adapt a lone request's DFlash2/MTP round width\n"
+           "                                to draft survival and measured round cost\n"
            "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
            "                                at least C, 0..1 (default 0.5; 0 keeps every draft)\n"
            "  --draft-experts N             dspark: each drafter block keeps its N most routed\n"
@@ -732,6 +734,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
         } else if (arg == "--draft-min-p") {
             options.speculative.draft_min_p = parse_float(value(arg), "draft-min-p", 0.0F, 1.0F);
+        } else if (product::switch_option(arg, "adaptive-mtp", [&](bool on) {
+                       options.speculative.mtp_policy =
+                           on ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
+                   })) {
         } else if (arg == "--ngram-draft-tokens") {
             options.speculative.ngram_draft_tokens =
                 parse_u32(value(arg), "ngram-draft-tokens", true);
