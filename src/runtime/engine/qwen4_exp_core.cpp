@@ -3293,6 +3293,26 @@ struct Qwen4ExpCore::Impl {
     // average, at least one.
     double decode_step() {
         auto& executor = *instance.executor;
+        // Diagnostic ranges for decode-only nsys profiling (speculative and plain decode steps).
+        // A profiled plain step waits for its enqueued kernels before closing the range so they
+        // belong to it; the production path never takes this branch.
+        struct DecodeProfileRange {
+            cudaStream_t stream = nullptr;
+            DecodeProfileRange() {
+                if (std::getenv("NINFER_PROFILE_DECODE") != nullptr) { nvtxRangePushA("decode_step"); }
+            }
+            explicit DecodeProfileRange(cudaStream_t s) : stream(s) {
+                if (stream != nullptr) { nvtxRangePushA("decode_step"); }
+            }
+            ~DecodeProfileRange() {
+                if (stream != nullptr) {
+                    (void)cudaStreamSynchronize(stream);
+                    nvtxRangePop();
+                }
+            }
+        } profile_range{std::getenv("NINFER_PROFILE_DECODE") != nullptr
+                            ? executor.head_stream()
+                            : nullptr};
         std::vector<std::shared_ptr<Request>> batch, alone, speculative, deferred;
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->words_wanted) { keep_words_hold(*slot.request); }
@@ -3491,14 +3511,6 @@ struct Qwen4ExpCore::Impl {
         for (const auto& request : batch) {
             sequences.push_back(request->slot);
             anchors.push_back(request->feed.front());
-        }
-        // Diagnostic capture range for decode-only nsys profiling.
-        if (std::getenv("NINFER_PROFILE_DECODE") != nullptr) {
-            static std::once_flag decode_profile_once;
-            std::call_once(decode_profile_once, [] {
-                nvtxRangePushA("decode");
-                std::atexit([] { nvtxRangePop(); });
-            });
         }
         const auto round_start = Clock::now();
         // With --adaptive-mtp the controller picks a lone request's steps from its draft survival
