@@ -4,8 +4,9 @@
 // expert matrix kernel reads past a down row's end). Its rounds must fill free slots with the
 // experts decode routes most and swap a much more routed expert for a cold one, with the victim's
 // entries back on the host at once and the candidate's moved only once its copy has landed; prompt
-// routes must not steer them. A routing profile must size each layer's share of the slots and fill
-// them. An admission takes a free slot, else the coldest expert its call does not route when the
+// routes must not steer them. A routing profile fills each layer's own slots with its hottest
+// experts, while every layer gets the same slot quota (the measured-best uniform share). An
+// admission takes a free slot, else the coldest expert its call does not route when the
 // newcomer's count beats it, and counts the newcomer's routes in that call as misses; a free
 // admission (a wide prompt call's) takes only a free slot. Lent buffers are free slots until a
 // wide pass reclaims them: their most routed experts move into colder slots of the cache's own,
@@ -478,48 +479,58 @@ void admissions(DeviceContext& device) {
 
 void profile(DeviceContext& device) {
     Model model;
-    // Layer 0 routed experts 0..7 a hundred times each, layer 1 experts 0..31 fifty times: the
-    // ranking gives layer 0 its eight slots (83,968 bytes) and layer 1 twenty of the rest.
+    // Layer 0 routed experts 0..7 a hundred times each, layer 1 experts 0..31 fifty times. Slots
+    // are shared evenly (12 + 12 for 204,800 bytes); the profile only ranks each layer's experts.
     std::vector<std::vector<std::uint64_t>> counts(2, std::vector<std::uint64_t>(kExperts, 0));
     for (int e = 0; e < 8; ++e) { counts[0][std::size_t(e)] = 100; }
     for (int e = 0; e < 32; ++e) { counts[1][std::size_t(e)] = 50; }
     ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400}, &counts);
-    require(cache.stats().slots == 8 + 20,
-            "a profile sizes each layer's share: " + std::to_string(cache.stats().slots));
+    require(cache.stats().slots == 12 + 12,
+            "slots are shared evenly between the layers: " + std::to_string(cache.stats().slots));
     cache.seed(counts);
     const auto zero = model.cached(0, "seeded 0");
     const auto one  = model.cached(1, "seeded 1");
     require(zero.size() == 8 && holds(zero, 0) && holds(zero, 7), "seeding fills layer 0 by its counts");
-    require(one.size() == 20 && holds(one, 0) && holds(one, 19) && !holds(one, 20),
+    require(one.size() == 12 && holds(one, 0) && holds(one, 11) && !holds(one, 12),
             "seeding fills layer 1 with its most routed experts");
     const auto stats = cache.stats();
-    require(stats.admitted == 28 && stats.copied_bytes == 8 * 10240 + 20 * 5632,
+    require(stats.admitted == 20 && stats.copied_bytes == 8 * 10240 + 12 * 5632,
             "seeding counts its copies");
 
-    // Growth continues the ranking where construction stopped: half of layer 0's share first,
-    // then the rest of the budget, gives each layer what the whole budget gave above.
+    // Growth keeps the even share: 41,984 bytes give each layer two slots, and the rest of the
+    // 204,800-byte budget gives each layer nine more (the leftover 15,360 bytes is under one
+    // slot for every layer).
     Model fresh;
     ExpertCache halves(device, fresh.layers(device), std::vector<std::uint64_t>{4 * 10496},
                        &counts);
-    require(halves.stats().slots == 4, "the first part takes layer 0's top experts");
+    require(halves.stats().slots == 4, "the first part gives each layer two slots");
     const auto added = halves.grow(std::vector<std::uint64_t>{2 * 102400 - 4 * 10496});
     const auto zero_block = halves.storage(0)[1];
     const auto one_block  = halves.storage(1)[1];
-    require(added.size() == 1 && added[0] == 4 * 10496 + 20 * 5888 &&
-                halves.stats().slots == 8 + 20 &&
-                zero_block.second - zero_block.first == 4 * 10496 &&
-                one_block.second - one_block.first == 20 * 5888,
-            "growth continues a profile's ranking: " + std::to_string(halves.stats().slots));
+    require(added.size() == 1 && added[0] == 9 * 10496 + 9 * 5888 &&
+                halves.stats().slots == 11 + 11 &&
+                zero_block.second - zero_block.first == 9 * 10496 &&
+                one_block.second - one_block.first == 9 * 5888,
+            "growth continues the even share: " + std::to_string(halves.stats().slots));
 }
 
 // A layer on each of two devices: a round copies only into the second rank's slots, the next only
 // into the first's (with the second rank's landed event spare), the third into both.
 void two_ranks(int devices) {
-    if (devices < 2) {
-        std::cout << "two ranks skipped: one CUDA device\n";
+    std::vector<int> usable;
+    for (int d = 0; d < devices; ++d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            major * 10 + minor >= 70) {
+            usable.push_back(d);
+        }
+    }
+    if (usable.size() < 2) {
+        std::cout << "two ranks skipped: fewer than two build-supported CUDA devices\n";
         return;
     }
-    const std::array<int, 2> ids{0, 1};
+    const std::array<int, 2> ids{usable[0], usable[1]};
     DeviceContext pair(ids);
     std::mt19937 random{9200u};
     const std::int64_t sizes[6] = {4096, 4096, 2048, 1536, 3072, 1024};
