@@ -1263,6 +1263,11 @@ int run_serve_option_tests() {
                           (24576ULL << 20) &&
                           !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.host_bytes,
                       "server did not preserve --expert-host-mib");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-cache-margin-mib", "256"})
+                              .hybrid_experts.expert_cache_margin_bytes == (256ULL << 20) &&
+                          parse({"ninfer-serve", "model.ninfer"})
+                                  .hybrid_experts.expert_cache_margin_bytes == (512ULL << 20),
+                      "server did not preserve --expert-cache-margin-mib");
     {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--expert-host-mib", "1.5"}); }

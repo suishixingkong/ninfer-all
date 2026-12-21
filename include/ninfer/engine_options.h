@@ -501,6 +501,10 @@ struct HybridExpertOptions {
     // Slim static host placement: pin only experts outside the GPU expert cache; cold experts
     // live in pinned host memory and hot experts have no duplicate host copy.
     bool slim_host_pin = false;
+    // Qwen3.8-Flash-Next only: device memory left unallocated when the expert cache is sized
+    // at startup. An automatic cache starts at half of this budget and grows after warm-up;
+    // an explicit --expert-cache-mib is also capped by it.
+    std::uint64_t expert_cache_margin_bytes = 512ULL << 20;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's

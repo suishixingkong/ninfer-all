@@ -5338,7 +5338,12 @@ struct Executor::Impl {
         }
         // What each rank lends: the request split evenly, or what is free less a margin for the
         // allocations later startup makes (sampling, CUDA context growth).
-        constexpr std::uint64_t kMargin = 1536ULL << 20;
+        // Startup reservation for the allocations later in startup (--expert-cache-margin-mib).
+        // The default 512 MiB was measured on the 16 GB V100/WDDM bf16p + archive 393216 case:
+        // it left 350 MiB free after startup, started all five KV dtypes and slim auto (with
+        // 8000 MiB the cache grew from 5640 to 6440 slots); the post-warmup growth margin below
+        // still keeps 384 MiB for requests.
+        const std::uint64_t kMargin = options.hybrid_experts.expert_cache_margin_bytes;
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);

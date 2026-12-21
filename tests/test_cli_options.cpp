@@ -498,6 +498,20 @@ int run_tests() {
                                            "--expert-host-mib", "-1"});
                           }),
                       "CLI did not parse --expert-host-mib");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--expert-cache-margin-mib", "256"})
+                              .hybrid_experts.expert_cache_margin_bytes == (256ULL << 20) &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
+                                  .hybrid_experts.expert_cache_margin_bytes == (512ULL << 20) &&
+                          rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                           "--expert-cache-margin-mib", "-1"});
+                          }) &&
+                          rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                           "--expert-cache-margin-mib", "1.5"});
+                          }),
+                      "CLI did not parse --expert-cache-margin-mib");
     for (const auto* share : {"-0.1", "1.1", "nan", "inf", "0.5x", "Auto"}) {
         failures += check(rejects([&] {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-dma-share", share});

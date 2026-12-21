@@ -55,7 +55,10 @@ inline constexpr const char* kHybridExpertHelp =
     "                                runs (default 2 with the automatic cache, which holds them\n"
     "                                as expert cache slots between prompts, else 1)\n"
     "  --expert-cache-adaptive       replace cold cached experts between calls;\n"
-    "                                changes the CPU/GPU arithmetic partition\n";
+    "                                changes the CPU/GPU arithmetic partition\n"
+    "  --expert-cache-margin-mib N   Qwen3.8-Flash-Next: leave N MiB of device memory\n"
+    "                                unallocated when sizing the expert cache at startup\n"
+    "                                (default 512)\n";
 
 template<class Value>
 bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& out, Value&& value) {
@@ -124,6 +127,14 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
             throw std::invalid_argument("--expert-host-mib takes a whole number of MiB");
         }
         out.host_bytes = mib << 20;
+    } else if (option == "--expert-cache-margin-mib") {
+        const std::string text(value());
+        std::uint64_t mib       = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+        if (error != std::errc{} || end != text.data() + text.size() || mib > (1ULL << 40)) {
+            throw std::invalid_argument("--expert-cache-margin-mib takes a whole number of MiB");
+        }
+        out.expert_cache_margin_bytes = mib << 20;
     } else if (option == "--expert-direct") {
         const std::string_view mode(value());
         if (mode == "auto") {
