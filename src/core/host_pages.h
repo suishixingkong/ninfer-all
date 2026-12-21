@@ -9,6 +9,9 @@
 
 namespace ninfer {
 
+// The operating system's virtual-memory page size: the granularity cudaHostRegister works at.
+[[nodiscard]] std::size_t host_page_bytes() noexcept;
+
 // Large page-locked host memory: ordinary anonymous pages, faulted in on several threads (by the
 // writers that fill them, or by pin() itself), then registered with every device context at once.
 // A large block pins several times faster this way than through cudaHostAlloc, which zeroes and
@@ -42,6 +45,11 @@ public:
                            std::size_t floor = 0);
 
     [[nodiscard]] std::byte* data() const noexcept { return data_; }
+
+    // Unregisters the block, returns the tail [new_bytes, size()) to the system and registers the
+    // remaining prefix again; new_bytes must be a multiple of host_page_bytes(). For a host pool
+    // whose tail cells have left (slim host placement), so their pinned memory goes back.
+    void shrink_tail(std::size_t new_bytes);
 
     [[nodiscard]] std::size_t size() const noexcept { return bytes_; }
 

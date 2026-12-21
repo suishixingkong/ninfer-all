@@ -519,7 +519,9 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
         pointers.push_back(w.qdata);
         if (pinned_experts) {
             const auto* alias = model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
-            if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
+            if (!alias && !model.options().slim_host_pin) {
+                throw std::runtime_error("host expert is outside the pinned block");
+            }
             device_pointers.push_back(alias);
         }
         out.rows = w.n;
@@ -5285,6 +5287,10 @@ struct Executor::Impl {
         route_host =
             std::make_unique<PinnedHostBuffer>(calls.size() * pairs * sizeof(std::int32_t));
         const ExpertResidency residency = model.options().experts;
+        if (options.hybrid_experts.slim_host_pin && residency != ExpertResidency::Host) {
+            throw std::invalid_argument(
+                "--expert-host-placement slim applies to --expert-residency host");
+        }
         const bool native_host = residency == ExpertResidency::Host &&
             std::any_of(expert.begin(), expert.end(), [](const auto& item) { return item.first->moe.native.has_value(); });
         if (native_host) {
@@ -5346,6 +5352,12 @@ struct Executor::Impl {
         }
         // Disk experts keep their per-layer residency until staged experts can enter its slots.
         const bool staged = residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
+        const bool slim = options.hybrid_experts.slim_host_pin && model.options().slim_host_pin;
+        if (slim && (options.hybrid_experts.routing_profile.empty() || !staged)) {
+            throw std::invalid_argument(
+                "--expert-host-placement slim requires --expert-profile and staged misses "
+                "(not --expert-misses mapped)");
+        }
         if (staged) {
             for (auto& b : bytes) { b = b > kStagingBytes ? b - kStagingBytes : 0; }
         }
@@ -5414,12 +5426,52 @@ struct Executor::Impl {
         }
         cache = std::make_unique<ExpertCache>(device, std::move(cache_layers), bytes,
                                               profile ? &*profile : nullptr,
-                                              expert.size() > text_experts());
+                                              expert.size() > text_experts(), ExpertTierOptions{},
+                                              slim);
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += bytes[r];
         }
-        if (profile) { cache->seed(*profile); }
+        if (slim) {
+            seed_slim_cache();
+        } else if (profile) {
+            cache->seed(*profile);
+        }
         if (staged) { allocate_misses(); }
+    }
+
+    // Slim host placement: the routing profile's hot experts go from the artifact into the cache
+    // slots and the rest into the cache's pinned host cells; the plan's tables and the miss
+    // service take the resulting per-expert host bytes and device aliases.
+    // Mirrors the slim cache's per-expert host bytes and device aliases into the plan's expert
+    // tables (the slot pools and prefetches copy from them) and the miss service's tables.
+    void sync_slim_tables() {
+        if (!cache || !cache->slim()) { return; }
+        const auto expert = expert_layers();
+        for (std::size_t i = 0; i < expert.size(); ++i) {
+            auto entries = cache->host_entries(i);
+            LayerPlan* plan = const_cast<LayerPlan*>(expert[i].first);
+            ExpertTable* tables[3] = {&plan->moe.gate, &plan->moe.up, &plan->moe.down};
+            for (std::size_t k = 0; k < 3; ++k) {
+                tables[k]->pointers        = entries[k].host;
+                tables[k]->device_pointers = entries[k].device;
+                tables[k]->seal();
+                if (misses) { misses->set_host_table(i, k, entries[k].host, entries[k].device); }
+            }
+        }
+    }
+
+    void seed_slim_cache() {
+        if (!cache_profile) {
+            throw std::invalid_argument("--expert-host-placement slim requires --expert-profile");
+        }
+        const auto expert = expert_layers();
+        std::vector<SlimExpertSource> sources;
+        sources.reserve(expert.size());
+        for (const auto& [plan, moe] : expert) {
+            sources.push_back({moe->located_gate, moe->located_up, moe->located_down});
+        }
+        cache->seed_slim(*cache_profile, sources, model.files());
+        sync_slim_tables();
     }
 
     // A text layer's call of more than eight tokens over GGUF host experts runs from device memory
@@ -5745,6 +5797,7 @@ struct Executor::Impl {
                 cache->give_back(r, transfer);
             }
         }
+        if (wide && cache && cache->slim()) { sync_slim_tables(); }
     }
 
     // Forgets every prefetched layer, so the next wide call copies its own.
@@ -5783,7 +5836,10 @@ struct Executor::Impl {
                                          std::size_t(config.num_experts_per_tok) * mtp_routes),
                                true);
             }
-            if (decode) { cache->adapt(); }
+            if (decode) {
+                cache->adapt();
+                if (cache->slim()) { sync_slim_tables(); }
+            }
         }
         pending_routes = 0;
         pending_decode = true;
@@ -9949,7 +10005,11 @@ struct Executor::Impl {
         if (cache) {
             // The new slots take the next most routed experts of the profile, as construction's
             // did.
-            if (cache_profile) { cache->seed(*cache_profile); }
+            if (cache->slim()) {
+                if (cache_profile) { seed_slim_cache(); }
+            } else if (cache_profile) {
+                cache->seed(*cache_profile);
+            }
             std::vector<ExpertCache::Loan> loans;
             for (std::size_t r = 0; r < slot_pools.size(); ++r) {
                 for (const auto& buffer : slot_pools[r].buffers) {
@@ -9967,16 +10027,20 @@ struct Executor::Impl {
                                  .bytes = ranks[0].workspace->capacity() - workspace_lend_from});
             }
             if (!loans.empty()) {
-                lent_ranks.assign(device.size(), 0);
-                for (const auto& loan : loans) { lent_ranks[loan.rank] = 1; }
                 const auto lent = cache->lend(loans);
+                std::uint64_t lent_total = 0;
                 for (std::size_t r = 0; r < lent.size(); ++r) {
                     memory.ranks[r].expert_cache_bytes += lent[r];
                     memory.ranks[r].workspace_bytes -= lent[r];
                     memory.expert_cache_bytes += lent[r];
                     memory.workspace_bytes -= lent[r];
+                    lent_total += lent[r];
                 }
-                pools_lent = true;
+                if (lent_total != 0) {
+                    lent_ranks.assign(device.size(), 0);
+                    for (const auto& loan : loans) { lent_ranks[loan.rank] = 1; }
+                    pools_lent = true;
+                }
             }
         }
         // The kernels that split a call's routes read the new blocks as cached.

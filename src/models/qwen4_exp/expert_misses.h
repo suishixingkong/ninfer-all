@@ -193,6 +193,9 @@ public:
     void raise_failure();
     // The layer's cached blocks changed (the cache grew); the device copy the kernels read follows.
     void set_resident(std::size_t layer, const ExpertCache::Ranges& resident);
+    // Slim host placement: the cache's per-expert host bytes and device aliases changed (grow).
+    void set_host_table(std::size_t layer, std::size_t projection, std::vector<const void*> host,
+                        std::vector<const void*> device);
     // The route bias `bias` toward layer `layer`'s experts in its cached blocks (the gate table's
     // entries in the device ranges set_resident keeps).
     [[nodiscard]] ExpertRouteBias route_bias(std::size_t layer, float bias) const;

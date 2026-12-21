@@ -23,12 +23,15 @@
 // empty (give_back), to fill as decode routes.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_tier.h"
 #include "core/pinned_memory.h"
 #include "core/weight.h"
+#include "models/qwen4_exp/expert_location.h"
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -50,6 +53,18 @@ struct ExpertCacheLayer {
     ExpertBank gate, up, down;
 };
 
+// Slim host placement: where every routed expert of a layer sits in the artifact's files, one
+// span per projection (gate, up, down), in expert order.
+struct SlimExpertSource {
+    std::span<const ExpertLocation> gate, up, down;
+};
+
+// One projection's host and device-alias pointers of a slim cache after seeding and growth; the
+// caller mirrors them into the miss service's tables.
+struct ExpertCacheHostEntries {
+    std::vector<const void*> host, device;
+};
+
 struct ExpertCacheStats {
     std::uint64_t routes       = 0; // (token, expert) pairs observed
     std::uint64_t hits         = 0; // of them, served from a slot
@@ -69,7 +84,7 @@ public:
     ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> layers,
                 std::span<const std::uint64_t> bytes_by_rank,
                 const std::vector<std::vector<std::uint64_t>>* profile = nullptr,
-                bool last_is_mtp = false, ExpertTierOptions tier = {});
+                bool last_is_mtp = false, ExpertTierOptions tier = {}, bool slim_host = false);
     ~ExpertCache();
     ExpertCache(const ExpertCache&)            = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
@@ -92,6 +107,16 @@ public:
     // Fills every layer's slots with its most routed experts of `counts` (a recorded profile of
     // the same layers), before the first pass.
     void seed(const std::vector<std::vector<std::uint64_t>>& counts);
+    // Slim host placement (slim_host=true): seeds the hot experts straight from the artifact runs
+    // into the slots, puts every remaining expert into a page-aligned pinned host pool (cells with
+    // the slot's layout) and points the tables at the cells. After grow()/seed_slim() again, the
+    // newly cached experts come from their host cells, whose tail cells then go back to the host.
+    // Requires a profile whose counts are the routing profile.
+    void seed_slim(const std::vector<std::vector<std::uint64_t>>& counts,
+                   std::span<const SlimExpertSource> sources,
+                   const std::vector<std::filesystem::path>& files);
+    [[nodiscard]] std::array<ExpertCacheHostEntries, 3> host_entries(std::size_t layer) const;
+    [[nodiscard]] bool slim() const noexcept { return slim_; }
     // Between requests: moves each layer's slots toward the hottest experts of `counts`, using
     // the tier's own victim rule and synchronous copies on the layer stream. Intended for an idle
     // Executor after a request has updated its cumulative profile.
@@ -100,6 +125,7 @@ public:
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> take_recent_totals();
     // Every route each layer's experts took since startup.
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
+    [[nodiscard]] std::vector<std::vector<std::uint32_t>> cached_experts() const;
     // The device memory of `layer`'s slots: its own block, grow's and its share of up to four
     // lent buffers (empty until then). A table entry inside any of them is a cached expert.
     using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 6>;
@@ -155,6 +181,11 @@ public:
 private:
     struct Layer;
     void upload(Layer& layer, cudaStream_t stream);
+    // Slim host placement: moves one queued round's share of swaps with batched copies:
+    // victim slot -> device exchange buffer, incoming host cell -> slot, exchange buffer -> the
+    // incoming expert's host cell (which becomes the victim's pinned home).
+    void adapt_slim();
+    void perform_slim_swaps(std::vector<ExpertTier::Swap> swaps);
     // Moves the candidates of landed round copies into their slots' table entries.
     void land();
     // admit's and admit_free's bookkeeping once `slot` of `layer` takes `expert`.
@@ -192,6 +223,10 @@ private:
     std::vector<cudaEvent_t> handover_;
     std::vector<Loan> loans_;
     ExpertCacheStats stats_;
+    bool slim_ = false; // slim host placement: host pool per layer, hot experts without host copy
+    // By rank: the device exchange buffer holding a victim's slot bytes while the incoming expert
+    // takes its slot; one slot's size, made on the first swap.
+    std::vector<DeviceBuffer> slim_swaps_;
     // Guards the bookkeeping, which the misses' service thread changes through admit.
     mutable std::mutex mutex_;
 };

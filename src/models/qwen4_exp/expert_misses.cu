@@ -1731,6 +1731,13 @@ void ExpertMisses::set_resident(std::size_t layer, const ExpertCache::Ranges& re
     RankBinding bind(impl_->device, target.rank);
     Impl::write_ranges(impl_->ranges.at(layer), resident);
 }
+void ExpertMisses::set_host_table(std::size_t layer, std::size_t projection,
+                                  std::vector<const void*> host,
+                                  std::vector<const void*> device) {
+    auto& p = impl_->layers.at(layer).projections.at(projection);
+    p.host   = std::move(host);
+    p.device = std::move(device);
+}
 ExpertRouteBias ExpertMisses::route_bias(std::size_t layer, float bias) const {
     return {.tables = impl_->layers.at(layer).gate_table,
             .ranges = static_cast<const std::uintptr_t*>(impl_->ranges.at(layer).p),

@@ -498,6 +498,9 @@ struct HybridExpertOptions {
     // fall back to one when half the free memory does not hold them.
     std::uint32_t prefill_buffers = 0;
     bool adaptive_cache = false;
+    // Slim static host placement: pin only experts outside the GPU expert cache; cold experts
+    // live in pinned host memory and hot experts have no duplicate host copy.
+    bool slim_host_pin = false;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's

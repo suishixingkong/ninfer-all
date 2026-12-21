@@ -390,6 +390,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    load.slim_host_pin     = options.hybrid_experts.slim_host_pin;
+    load.slim_profile      = options.hybrid_experts.routing_profile;
     if (load.experts == ExpertResidency::Host && !load.expert_host_bytes) {
         // When the later host-pinned budget is known (a one-shot CLI request, or a server's
         // explicit context-cache host budget) and Vision is off, cap the expert pinning so the

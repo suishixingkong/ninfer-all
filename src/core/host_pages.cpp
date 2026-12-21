@@ -28,20 +28,11 @@ namespace {
 
 std::string mib(std::size_t bytes) { return std::to_string((bytes + (1ULL << 20) - 1) >> 20); }
 
-std::size_t page_bytes() noexcept {
-#ifdef _WIN32
-    return 4096;
-#else
-    const long page = sysconf(_SC_PAGESIZE);
-    return page > 0 ? static_cast<std::size_t>(page) : 4096;
-#endif
-}
-
 // Rewrites a byte of every page in [first, last) on several threads, which faults in the pages
 // nobody wrote; a page a writer filled keeps its bytes. Registration would fault them in on its
 // one thread.
 void touch_pages(std::byte* data, std::size_t first, std::size_t last) {
-    const std::size_t page  = page_bytes();
+    const std::size_t page  = host_page_bytes();
     const std::size_t begin = first / page, pages = (last + page - 1) / page - begin;
     const std::size_t count = std::clamp<std::size_t>(
         std::min<std::size_t>(std::thread::hardware_concurrency(), (last - first) >> 26U), 1, 16);
@@ -65,6 +56,15 @@ void touch_pages(std::byte* data, std::size_t first, std::size_t last) {
 }
 
 } // namespace
+
+std::size_t host_page_bytes() noexcept {
+#ifdef _WIN32
+    return 4096;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? static_cast<std::size_t>(page) : 4096;
+#endif
+}
 
 HostPages::HostPages(std::size_t bytes) {
     if (bytes == 0) { throw std::invalid_argument("HostPages size must be nonzero"); }
@@ -110,12 +110,41 @@ void HostPages::pin(bool device_mapped) {
     }
 }
 
+void HostPages::shrink_tail(std::size_t new_bytes) {
+    if (new_bytes > bytes_ || new_bytes % host_page_bytes() != 0) {
+        throw std::invalid_argument("HostPages::shrink_tail needs a page-aligned prefix");
+    }
+    if (new_bytes == bytes_) { return; }
+    const std::size_t page = host_page_bytes();
+    registrations_.clear();
+    ranges_.clear();
+#ifdef _WIN32
+    if ((new_bytes & (page - 1)) != 0) { return; } // unreachable: checked above
+    if (!VirtualFree(data_ + new_bytes, bytes_ - new_bytes, MEM_DECOMMIT)) { throw std::bad_alloc(); }
+#else
+    if (madvise(data_ + new_bytes, bytes_ - new_bytes, MADV_DONTNEED) != 0) {
+        throw std::bad_alloc();
+    }
+#endif
+    bytes_ = new_bytes;
+    if (new_bytes > 0) {
+        ranges_.push_back({0, new_bytes});
+        try {
+            registrations_.push_back(
+                std::make_unique<HostMemoryRegistration>(data_, new_bytes, true));
+        } catch (const std::exception& error) {
+            throw std::runtime_error("failed to re-pin " + mib(new_bytes) +
+                                     " MiB of host memory (" + error.what() + ")");
+        }
+    }
+}
+
 std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t limit,
                                   bool device_mapped, std::size_t refusal_headroom,
                                   std::size_t floor) {
     if (!registrations_.empty()) { throw std::logic_error("HostPages: the block is pinned"); }
     // Two registrations may not share a page, so each part but the block's last ends on one.
-    const std::size_t page = page_bytes();
+    const std::size_t page = host_page_bytes();
     ranges_.reserve(ends.size());
     std::vector<std::size_t> pinned_before; // `pinned` before each registration
     pinned_before.reserve(ends.size());

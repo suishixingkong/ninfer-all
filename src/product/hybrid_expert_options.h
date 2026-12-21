@@ -137,6 +137,15 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         }
     } else if (switch_option(option, "expert-cache-adaptive",
                              [&](bool on) { out.adaptive_cache = on; })) {
+    } else if (option == "--expert-host-placement") {
+        const std::string_view mode(value());
+        if (mode == "full") {
+            out.slim_host_pin = false;
+        } else if (mode == "slim") {
+            out.slim_host_pin = true;
+        } else {
+            throw std::invalid_argument("--expert-host-placement takes full or slim");
+        }
     } else if (option == "--expert-profile" || option == "--expert-profile-out") {
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument(std::string(option) + " takes a file path"); }

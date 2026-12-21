@@ -19,6 +19,7 @@
 #include <tuple>
 #include <utility>
 
+
 namespace ninfer::models::qwen4_exp {
 namespace {
 
@@ -649,7 +650,8 @@ void bind_latent_experts(Bindings& b, const TextConfig& c, const std::string& p,
 // `split` divides the routed experts over the ranks (expert parallelism; device residency only),
 // a latent MoE's by whole groups (latent_group_ends).
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
-                    ExpertResidency residency, std::span<const double> split = {}) {
+                    ExpertResidency residency, std::span<const double> split = {},
+                    bool slim_host_pin = false) {
     const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
     const std::string m = p + "moe/", input = p + "ffn_input";
     MoeWeights out;
@@ -688,7 +690,11 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
     }
     for (std::uint32_t e = 0; e < c.num_experts && split.empty(); ++e) {
         const std::string x = m + "experts/" + std::to_string(e) + "/";
-        if (residency == ExpertResidency::Disk) {
+        if (residency == ExpertResidency::Disk ||
+            (slim_host_pin && residency == ExpertResidency::Host)) {
+            // Slim host placement keeps no per-layer pageable Host copy: the cold experts are read
+            // into the cache's pinned host pool and the hot ones straight into its slots, both from
+            // these artifact runs.
             const auto& reader = b.binder.reader();
             out.located_gate.push_back(locate(reader, x + "gate", w, k));
             out.located_up.push_back(locate(reader, x + "up", w, k));
@@ -1556,7 +1562,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                               ? bind_dense_share(b, config, p, shares[0], 0)
                               : bind_dense(b, config, p, config.intermediate_size);
         } else {
-            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split);
+            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split,
+                                 options.slim_host_pin);
             if (tensor_parallel) { bind_shared_run(b, config, p, shares[0], 0, layer.moe); }
         }
         if (ple_layer(i)) { layer.ple = bind_ple(b, config, p); }

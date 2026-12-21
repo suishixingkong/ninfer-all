@@ -231,6 +231,11 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // Slim host placement (--expert-host-placement slim): the GPU expert cache's hot experts have
+    // no host copy; only the remaining experts are pinned in host memory, read from the artifact
+    // runs by the cache (requires slim_profile).
+    bool slim_host_pin = false;
+    std::filesystem::path slim_profile;
     // The token embedding in pinned host memory mapped into the device (--embedding-residency
     // host): a step gathers its rows over the bus, and the table's device memory goes to the KV
     // cache and the experts. One device: tensor parallelism keeps a replica on each.
