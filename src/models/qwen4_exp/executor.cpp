@@ -1880,7 +1880,7 @@ struct Executor::Impl {
             model.options().experts != ExpertResidency::Host) {
             throw std::invalid_argument("--expert-cache-adaptive requires host experts");
         }
-        if (!native_host && model.options().experts != ExpertResidency::Host &&
+        if (!native_host && model.options().experts == ExpertResidency::Device &&
             (!options.hybrid_experts.routing_profile.empty() ||
              !options.hybrid_experts.record_profile.empty())) {
             throw std::invalid_argument("expert routing profiles require host experts");
