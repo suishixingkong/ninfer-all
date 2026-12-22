@@ -16,6 +16,7 @@
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/linear/sm70/sm70_gemm.h"
 #include "core/pdl_arch.cuh"
 #include "ops/moe_experts/moe_experts_nvfp4_tc.h"
 
@@ -23,6 +24,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -500,6 +502,95 @@ void run_shared_vector(const float* shared_weights, const void* activation, std:
         gguf::MoeOutput{.weighted = fixed, .weights = shared_weights}, chunk, stream);
 }
 
+// Dense dequant-once route for the Q8_0 shared expert on Volta wide calls. It trades a
+// numerically different FP16-GEMM accumulation order for higher prefill throughput; it is enabled
+// by default, and NINFER_SHARED_DENSE=0 restores the original MoE matrix path and its output.
+Weight shared_dense_weight(const GgufExpertTable& table, int rows, int k) {
+    Weight w{};
+    w.qdata    = table.single;
+    w.qtype    = table.format;
+    w.layout   = QuantLayout::GgufBlocks;
+    w.n        = rows;
+    w.k        = k;
+    w.shape[0] = k;
+    w.shape[1] = rows;
+    w.ndim     = 2;
+    return w;
+}
+
+bool shared_dense_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SHARED_DENSE");
+        return value == nullptr || std::string(value) == "1";
+    }();
+    return enabled;
+}
+
+bool shared_dense_ok(const GgufMoeWeights& banks, int tokens, int width, int hidden) {
+    return shared_dense_enabled() && tokens >= 65 && detail::sm70::takes(tokens) &&
+           banks.device_resident &&
+           banks.expert_scales == nullptr && width == banks.shared_width &&
+           banks.shared_gate.format == QType::GGUF_Q8_0 && banks.shared_up.format == QType::GGUF_Q8_0 &&
+           banks.shared_down.format == QType::GGUF_Q8_0 && banks.shared_gate.single != nullptr &&
+           banks.shared_up.single != nullptr && banks.shared_down.single != nullptr;
+}
+
+std::size_t shared_dense_workspace_bytes(int hidden, int width, int tokens) {
+    const detail::GgufShape gate{QType::GGUF_Q8_0, width, hidden};
+    const detail::GgufShape up{QType::GGUF_Q8_0, width, hidden};
+    const detail::GgufShape down{QType::GGUF_Q8_0, hidden, width};
+    const std::size_t swiglu = detail::gguf_swiglu_workspace_bytes(gate, &up, tokens, tokens);
+    const std::size_t projection =
+        detail::gguf_project_workspace_bytes(std::span<const detail::GgufShape>(&down, 1), tokens,
+                                             tokens);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {width, tokens});
+    {
+        auto layer = layout.scope();
+        (void)layout.alloc_bytes(swiglu);
+    }
+    (void)layout.alloc(DType::FP32, {hidden, tokens});
+    {
+        auto layer = layout.scope();
+        (void)layout.alloc_bytes(projection);
+    }
+    return layout.peak_bytes(1);
+}
+
+__global__ void accumulate_shared_dense_kernel(const float* __restrict__ down,
+                                               const float* __restrict__ weights, int rows,
+                                               std::int64_t count,
+                                               unsigned long long* __restrict__ fixed) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    const std::int64_t token = i / rows;
+    fixed[i] += static_cast<unsigned long long>(fixed_product(down[i], weights[token]));
+}
+
+void run_shared_dense(const __nv_bfloat16* m, const float* shared_weights, int tokens,
+                      const GgufMoeWeights& banks, int hidden, int width,
+                      WorkspaceArena& workspace, unsigned long long* fixed, cudaStream_t stream) {
+    auto scope             = workspace.scope();
+    const Weight gate_w    = shared_dense_weight(banks.shared_gate, width, hidden);
+    const Weight up_w      = shared_dense_weight(banks.shared_up, width, hidden);
+    const Weight down_w    = shared_dense_weight(banks.shared_down, hidden, width);
+    const Tensor input(const_cast<__nv_bfloat16*>(m), DType::BF16, {hidden, tokens});
+    Tensor middle = workspace.alloc(DType::BF16, {width, tokens});
+    detail::gguf_swiglu(input, gate_w, &up_w, middle, workspace, stream);
+    Tensor down_plane = workspace.alloc(DType::FP32, {hidden, tokens});
+    detail::GgufProduct product{};
+    product.weight   = &down_w;
+    product.f32      = static_cast<float*>(down_plane.data);
+    product.f32_rows = hidden;
+    product.epilogue = detail::GgufEpilogue::Store;
+    detail::gguf_project(middle, std::span<const detail::GgufProduct>(&product, 1), workspace,
+                         stream);
+    const std::int64_t count = std::int64_t(hidden) * tokens;
+    accumulate_shared_dense_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        static_cast<const float*>(down_plane.data), shared_weights, hidden, count, fixed);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens, bool scaled) {
@@ -544,7 +635,18 @@ std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens, bool scaled) {
         (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
                                           gguf::vector_activation_bytes(kWidth, pairs))});
     }
-    return std::max(layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(tokens));
+    std::size_t dense_shared = 0;
+    if (shared_dense_enabled() && !scaled && tokens >= 65 && detail::sm70::takes(tokens)) {
+        WorkspaceLayoutBuilder dense;
+        (void)dense.alloc(DType::U8,
+                          {static_cast<std::int32_t>(
+                              gguf::vector_activation_bytes(kHidden, tokens))});
+        (void)dense.alloc(DType::I64, {kHidden, tokens});
+        (void)dense.alloc_bytes(shared_dense_workspace_bytes(kHidden, kWidth, tokens));
+        dense_shared = dense.peak_bytes(1);
+    }
+    return std::max({layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(tokens),
+                     dense_shared});
 }
 
 namespace {
@@ -608,6 +710,11 @@ void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tens
                     shared->numel() == tokens,
                 "shared must be FP32 [tokens]");
         require_shared_width(banks);
+        if (shared_dense_ok(banks, tokens, banks.shared_width, g.hidden)) {
+            run_shared_dense(m_p, static_cast<const float*>(shared->data), tokens, banks, g.hidden,
+                             banks.shared_width, workspace, stage.fixed, stream);
+            return;
+        }
         auto scope        = workspace.scope();
         Tensor shared_ids = workspace.alloc(DType::I32, {tokens});
         CUDA_CHECK(cudaMemsetAsync(shared_ids.data, 0, shared_ids.bytes(), stream));
@@ -1015,6 +1122,12 @@ cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
     require(fixed != nullptr, "the shared expert needs a sum");
     require_shared_width(banks);
     if (tokens > kVectorTokens) {
+        if (shared_dense_ok(banks, tokens, banks.shared_width, g.hidden)) {
+            run_shared_dense(static_cast<const __nv_bfloat16*>(m.data),
+                             static_cast<const float*>(shared.data), tokens, banks, g.hidden,
+                             banks.shared_width, workspace, fixed, stream);
+            return nullptr;
+        }
         // The bank pass keeps its scope to itself, so it stays on the call's stream.
         Tensor activation = workspace.alloc(
             DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
@@ -1088,7 +1201,11 @@ std::size_t moe_experts_gguf_shared_workspace_bytes(std::int32_t tokens) {
     (void)layout.alloc(DType::FP32, {kHidden, tokens});
     (void)layout.alloc(DType::U8,
                        {static_cast<std::int32_t>(gguf::vector_activation_bytes(kWidth, tokens))});
-    return layout.peak_bytes(1);
+    std::size_t dense_shared = 0;
+    if (shared_dense_enabled() && tokens >= 65 && detail::sm70::takes(tokens)) {
+        dense_shared = shared_dense_workspace_bytes(kHidden, kWidth, tokens);
+    }
+    return std::max(layout.peak_bytes(1), dense_shared);
 }
 
 

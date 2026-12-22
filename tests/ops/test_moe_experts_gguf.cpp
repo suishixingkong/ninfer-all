@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -225,7 +226,12 @@ struct Bank {
     }
 
     [[nodiscard]] ops::GgufExpertTable view() const {
-        return {format, static_cast<const void* const*>(table.p), row_bytes};
+        return {format,
+                static_cast<const void* const*>(table.p),
+                row_bytes,
+                false,
+                false,
+                pointers.empty() ? nullptr : pointers.front()};
     }
 
     [[nodiscard]] const float* rows_of(int expert) const { return exact[expert % distinct].data(); }
@@ -566,9 +572,9 @@ int run_case(const Case& c, std::uint32_t seed) {
                     return table;
                 };
                 const auto view = [](QType format, const DeviceBuffer& table,
-                                     std::int64_t row_bytes) {
+                                     std::int64_t row_bytes, const void* single = nullptr) {
                     return ops::GgufExpertTable{format, static_cast<const void* const*>(table.p),
-                                                row_bytes};
+                                                row_bytes, false, false, single};
                 };
                 for (std::size_t p = 0; p < n; ++p) {
                     const int begin = layout.experts[p], end = layout.experts[p + 1];
@@ -612,9 +618,9 @@ int run_case(const Case& c, std::uint32_t seed) {
                         view(gate.format, buffers[base], gate.row_bytes),
                         view(up.format, buffers[base + 1], up.row_bytes),
                         view(down.format, buffers[base + 2], down.row_bytes),
-                        view(sgate.format, buffers[base + 3], sgate.row_bytes),
-                        view(sup.format, buffers[base + 4], sup.row_bytes),
-                        view(sdown.format, buffers[base + 5], down_bytes),
+                        view(sgate.format, buffers[base + 3], sgate.row_bytes, gate_run.p),
+                        view(sup.format, buffers[base + 4], sup.row_bytes, up_run.p),
+                        view(sdown.format, buffers[base + 5], down_bytes, down_run.p),
                         kExperts,
                         device_resident,
                         width,
@@ -644,7 +650,11 @@ int run_case(const Case& c, std::uint32_t seed) {
                     worst = std::max(worst, std::abs(double(combined[i]) - double(got[i])));
                     scale = std::max(scale, std::abs(double(got[i])));
                 }
-                const bool close = std::isfinite(worst) && worst <= 1e-4 * scale;
+                const char* shared_dense = std::getenv("NINFER_SHARED_DENSE");
+                const bool dense_shared =
+                    shared_dense == nullptr || std::string(shared_dense) == "1";
+                const bool close =
+                    std::isfinite(worst) && worst <= (dense_shared ? 2e-4 : 1e-4) * scale;
                 std::cout << (close ? "OK   " : "FAIL ") << c.name << " T=" << tokens
                           << ": " << n << " parts with shared runs differ from the whole call by "
                           << worst / std::max(scale, 1e-30) << " of its largest output\n";
@@ -891,7 +901,8 @@ int run_case(const Case& c, std::uint32_t seed) {
 // are wider than kGgufMoeSplitTokens tokens (every expert then takes the kernel in each that it
 // takes in the whole call).
 int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t seed,
-              int tokens = 0, int first = 0) {
+              int tokens = 0, int first = 0, QType shared_gate = QType::GGUF_Q6_K,
+              QType shared_up = QType::GGUF_Q6_K, QType shared_down = QType::GGUF_IQ4_NL) {
     const int kTokens = tokens > 0 ? tokens : 66000 / kTopK;
     const int kHalf   = first > 0 ? first : kTokens / 2;
     std::mt19937 rng(seed);
@@ -899,9 +910,9 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
     const Bank gate(gate_up, kWidth, kHidden, 4, kExperts, rng);
     const Bank up(gate_up, kWidth, kHidden, 4, kExperts, rng);
     const Bank down(down_format, kHidden, kWidth, 4, kExperts, rng);
-    const Bank sgate(Q::GGUF_Q6_K, kWidth, kHidden, 1, 1, rng);
-    const Bank sup(Q::GGUF_Q6_K, kWidth, kHidden, 1, 1, rng);
-    const Bank sdown(Q::GGUF_IQ4_NL, kHidden, kWidth, 1, 1, rng);
+    const Bank sgate(shared_gate, kWidth, kHidden, 1, 1, rng);
+    const Bank sup(shared_up, kWidth, kHidden, 1, 1, rng);
+    const Bank sdown(shared_down, kHidden, kWidth, 1, 1, rng);
     const ops::GgufMoeWeights banks{gate.view(), up.view(),    down.view(), sgate.view(),
                                     sup.view(),  sdown.view(), kExperts,    true,
                                     kWidth,      true,         nullptr,     kHidden};
@@ -1243,6 +1254,9 @@ int main() {
         for (const auto& c : a3b) { failures += run_case(c, seed++); }
         failures +=
             wide_call("a3b iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
+        failures += wide_call("a3b q8 shared dense", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL,
+                              seed++, 200, 100, QType::GGUF_Q8_0, QType::GGUF_Q8_0,
+                              QType::GGUF_Q8_0);
         // A prompt span's chunks in one call, as device experts run them: chunks of 512, 512 and
         // 200 tokens, then the least chunk that may join them (one token wider than the calls
         // whose experts the two kernels divide) or a longer one.
