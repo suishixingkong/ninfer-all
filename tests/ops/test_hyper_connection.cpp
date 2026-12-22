@@ -119,13 +119,14 @@ Oracle oracle(const std::vector<float>& stack, const std::vector<float>& norm,
 // bf16_inject: Q8_0 down and up beside a BF16 inject (a Basalt pack's prompt injection).
 int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool fused = false,
              bool fp32_y = false, bool q8 = false, bool fp32_norm = false,
-             bool bf16_inject = false) {
+             bool bf16_inject = false, int extreme = 0) {
     const std::string label = "hyper_connection H=" + std::to_string(kHidden) +
                               " T=" + std::to_string(tokens) +
                               (with_inject ? "" : " mixer") + (graph ? " graph" : "") +
                               (fused ? (fp32_y ? " write_read FP32" : " write_read BF16") : "") +
                               (q8 ? " Q8_0" : "") + (fp32_norm ? " FP32 gamma" : "") +
-                              (bf16_inject ? " BF16 inject" : "");
+                              (bf16_inject ? " BF16 inject" : "") +
+                              (extreme ? " extreme operands " + std::to_string(extreme) : "");
     std::vector<float> stack(static_cast<std::size_t>(kWidth) * tokens), norm(kWidth),
         down(static_cast<std::size_t>(kLowrank) * kWidth), up(static_cast<std::size_t>(kWidth) * kLowrank),
         inject(static_cast<std::size_t>(kStreams) * kWidth), y(static_cast<std::size_t>(kHidden) * tokens);
@@ -137,6 +138,13 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     fill_uniform(norm, seed + 1, -0.5f, 0.5f);
     fill_uniform(down, seed + 2, -0.03f, 0.03f);
     fill_uniform(up, seed + 3, -0.1f, 0.1f);
+    if (extreme != 0) {
+        // Exercise both saturation corrections: a normalized activation and a down weight beyond
+        // FP16's range, plus a flagged up row whose low-rank input is nonzero.
+        if ((extreme & 1) != 0) { norm[0] = 120000.0f; }
+        if ((extreme & 2) != 0) { down[0] = 70000.0f; }
+        if ((extreme & 4) != 0) { up[13] = -70000.0f; }
+    }
     fill_uniform(inject, seed + 4, -0.03f, 0.03f);
     fill_uniform(y, seed + 5, -4.0f, 4.0f);
     if (fp32_norm) {
@@ -491,6 +499,10 @@ int main() {
     for (const int tokens : {1, 3, 8, 9, 37, 300}) {
         failures += run_case(tokens, true, false, 6400u + tokens, false, false, true);
         failures += run_case(tokens, true, false, 6500u + tokens, false, false, true, false, true);
+    }
+    for (const int extreme : {1, 2, 4, 3, 5, 6, 7}) {
+        failures += run_case(9, true, false, 6600u, false, false, false, false,
+                             false, extreme);
     }
     failures += run_case(2, true, false, 6601u, true, false, true);
     failures += run_case(9, true, true, 6602u, true, true, true, true);

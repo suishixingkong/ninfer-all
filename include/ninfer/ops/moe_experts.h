@@ -84,6 +84,9 @@ struct GgufExpertTable {
     // NVFP4 experts' matrix products may take NVFP4 activations (gguf::moe_matrix_fp4): the
     // engine's permission, withdrawn by --nvfp4-w4a16 and --nvfp4-w4a8-int.
     bool a4                    = false;
+    // A one-expert bank (the shared expert's tables): its own data pointer, so the opt-in dense
+    // dequant-once route (NINFER_SHARED_DENSE=1) can address it without reading the device table.
+    const void* single = nullptr;
 };
 
 struct GgufMoeWeights {

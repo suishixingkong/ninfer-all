@@ -11,9 +11,11 @@
 // shared memory. Q8_0 matrices take kernels of their own: a warp copies runs of 34-byte blocks into
 // shared memory in 16-byte vectors, and each lane decodes four weights at a time into FP32 once and
 // multiplies them with the FP32 activations of every token, the lanes' activation vectors adjacent.
-// Wider calls run the down and up products as cuBLAS tensor-core GEMMs over BF16 operands (the
-// normalized stack and the low-rank activation rounded to BF16, as the checkpoint's own arithmetic
-// keeps them, Q8_0 matrices rounded to BF16 first) and keep the four inject rows on the FP32 GEMVs.
+// Wider calls run the down and up products as GEMMs over the normalized stack and low-rank
+// activation rounded to BF16 (as the checkpoint's arithmetic keeps them, Q8_0 matrices rounded to
+// BF16 first) and keep the four inject rows on the FP32 GEMVs. On sm_70, whose tensor cores have no
+// BF16 form, both operands are saturated to FP16 once, multiplied by cuBLAS's FP16 tensor-core GEMM
+// with FP32 accumulation, and the rare saturated terms are added back from the BF16 operands.
 #include "ninfer/ops/hyper_connection.h"
 #include "ops/common/direct_weight.cuh"
 
@@ -21,11 +23,14 @@
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
 #include "ops/common/math.h"
+#include "ops/linear/sm70/sm70_bf16_f16.cuh"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -35,6 +40,14 @@ namespace {
 constexpr std::int32_t kStreams = 4;
 // Tokens one CTA accumulates at once; wider calls cover column chunks with grid.y.
 constexpr int kColumnChunk = 8;
+// NINFER_HC_FP16=0 pins the legacy BF16 cuBLAS route on Volta (A/B lever).
+bool hc_fp16_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_HC_FP16");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
 // The down GEMV: one CTA per row, its warps splitting the streams * hidden input.
 constexpr int kDownWarps = 8;
 // Rows of [down; inject] one narrow down CTA takes: they share each activation load.
@@ -699,12 +712,44 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
 
 // The wide path's activation of the down product, v FP32 [tokens][lowrank]: silu(v / n) in BF16,
 // the up product's operand.
+struct GemmCorrection {
+    const __half* weights = nullptr;
+    const __half* activations = nullptr;
+    const __nv_bfloat16* weights_bf16 = nullptr;
+    const __nv_bfloat16* activations_bf16 = nullptr;
+    const std::uint32_t* weight_beyond = nullptr;
+    const std::uint32_t* activation_beyond = nullptr;
+    int k = 0;
+    int rows = 0;
+    bool active = false;
+
+    __device__ __forceinline__ float apply(float value, int row, int token) const {
+        if (!active || (weight_beyond[row] == 0u && activation_beyond[token] == 0u)) {
+            return value;
+        }
+        const __half* w = weights + static_cast<std::int64_t>(row) * k;
+        const __half* x = activations + static_cast<std::int64_t>(token) * k;
+        const __nv_bfloat16* wb = weights_bf16 + static_cast<std::int64_t>(row) * k;
+        const __nv_bfloat16* xb = activations_bf16 + static_cast<std::int64_t>(token) * k;
+        float correction = 0.0f;
+        for (int i = 0; i < k; ++i) {
+            const float wf = __half2float(w[i]);
+            const float xf = __half2float(x[i]);
+            const float orig = __bfloat162float(wb[i]) * __bfloat162float(xb[i]);
+            correction += orig - wf * xf;
+        }
+        return value + correction;
+    }
+};
+
 __global__ void __launch_bounds__(256)
     hc_low_kernel(const float* __restrict__ v, __nv_bfloat16* __restrict__ low,
-                  std::int64_t count) {
+                  std::int64_t count, GemmCorrection correction) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
-    const float x = v[i] / kStreams;
+    const int row = correction.active ? static_cast<int>(i % correction.rows) : 0;
+    const int token = correction.active ? static_cast<int>(i / correction.rows) : 0;
+    const float x = correction.apply(v[i], row, token) / kStreams;
     low[i]        = __float2bfloat16_rn(x * sigmoid_f(x));
 }
 
@@ -713,7 +758,8 @@ __global__ void __launch_bounds__(256)
 template <class G>
 __global__ void __launch_bounds__(256)
     hc_mix_kernel(const float* __restrict__ normalized, const float* __restrict__ gates,
-                  __nv_bfloat16* __restrict__ mixed, std::int64_t count) {
+                  __nv_bfloat16* __restrict__ mixed, std::int64_t count,
+                  GemmCorrection correction) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const std::int64_t t = i / G::kHidden, d = i % G::kHidden;
@@ -721,7 +767,9 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int c = 0; c < kStreams; ++c) {
         const std::int64_t at = t * G::kWidth + c * G::kHidden + d;
-        sum += sigmoid_f(gates[at]) * normalized[at];
+        const float gate =
+            correction.apply(gates[at], c * G::kHidden + static_cast<int>(d), static_cast<int>(t));
+        sum += sigmoid_f(gate) * normalized[at];
     }
     mixed[i] = __float2bfloat16_rn(sum / kStreams);
 }
@@ -910,6 +958,13 @@ template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
         // Q8_0 matrices' BF16 operands of the tensor-core products: down and up.
         (void)layout.alloc(DType::BF16, {G::kWidth, G::kLowrank});
         (void)layout.alloc(DType::BF16, {G::kLowrank, G::kWidth});
+        if (detail::sm70::enabled() && hc_fp16_enabled()) {
+            // Volta's FP16 operands of the tensor-core products and their saturation flags.
+            (void)layout.alloc_bytes(detail::sm70::activation_bytes(G::kWidth, tokens));
+            (void)layout.alloc_bytes(detail::sm70::activation_bytes(G::kLowrank, tokens));
+            (void)layout.alloc_bytes(detail::sm70::activation_bytes(G::kWidth, G::kLowrank));
+            (void)layout.alloc_bytes(detail::sm70::activation_bytes(G::kLowrank, G::kWidth));
+        }
     }
     return layout.peak_bytes(1);
 }
@@ -981,17 +1036,65 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         }
         // v [tokens][lowrank] = down . xn, then low = silu(v / n); the gate logits
         // [tokens][streams * hidden] = up . low reuse the same plane.
-        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
         const std::int64_t low_count = std::int64_t(G::kLowrank) * tokens;
-        hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
-                        stream>>>(products_p, low16, low_count);
-        CUDA_CHECK(cudaGetLastError());
-        gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
         const std::int64_t mixed_count = std::int64_t(G::kHidden) * tokens;
-        hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
-                           stream>>>(normalized_p, products_p,
-                                     static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
-        CUDA_CHECK(cudaGetLastError());
+        if (detail::sm70::enabled() && hc_fp16_enabled()) {
+            auto* xn_f16 = static_cast<__half*>(
+                workspace.alloc_bytes(detail::sm70::activation_bytes(G::kWidth, tokens)).data);
+            auto* low_f16 = static_cast<__half*>(
+                workspace.alloc_bytes(detail::sm70::activation_bytes(G::kLowrank, tokens)).data);
+            auto* down_f16 = static_cast<__half*>(
+                workspace.alloc_bytes(detail::sm70::activation_bytes(G::kWidth, G::kLowrank)).data);
+            auto* up_f16 = static_cast<__half*>(
+                workspace.alloc_bytes(detail::sm70::activation_bytes(G::kLowrank, G::kWidth)).data);
+            detail::sm70::convert_activation(xn16, G::kWidth, tokens, xn_f16, stream);
+            detail::sm70::convert_activation(down_w, G::kWidth, G::kLowrank, down_f16, stream);
+            detail::sm70::convert_activation(up_w, G::kLowrank, G::kWidth, up_f16, stream);
+            detail::sm70::gemm(down_f16, G::kLowrank, G::kWidth, xn_f16, tokens, products_p,
+                               G::kLowrank, stream);
+            const GemmCorrection down_correction{
+                down_f16,
+                xn_f16,
+                down_w,
+                xn16,
+                detail::sm70::beyond_columns(down_f16, G::kWidth, G::kLowrank),
+                detail::sm70::beyond_columns(xn_f16, G::kWidth, tokens),
+                G::kWidth,
+                G::kLowrank,
+                true};
+            hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
+                            stream>>>(products_p, low16, low_count, down_correction);
+            CUDA_CHECK(cudaGetLastError());
+            detail::sm70::convert_activation(low16, G::kLowrank, tokens, low_f16, stream);
+            detail::sm70::gemm(up_f16, G::kWidth, G::kLowrank, low_f16, tokens, products_p,
+                               G::kWidth, stream);
+            const GemmCorrection up_correction{
+                up_f16,
+                low_f16,
+                up_w,
+                low16,
+                detail::sm70::beyond_columns(up_f16, G::kLowrank, G::kWidth),
+                detail::sm70::beyond_columns(low_f16, G::kLowrank, tokens),
+                G::kLowrank,
+                G::kWidth,
+                true};
+            hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
+                               stream>>>(normalized_p, products_p,
+                                         static_cast<__nv_bfloat16*>(mixed.data), mixed_count,
+                                         up_correction);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
+            hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
+                            stream>>>(products_p, low16, low_count, GemmCorrection{});
+            CUDA_CHECK(cudaGetLastError());
+            gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
+            hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
+                               stream>>>(normalized_p, products_p,
+                                         static_cast<__nv_bfloat16*>(mixed.data), mixed_count,
+                                         GemmCorrection{});
+            CUDA_CHECK(cudaGetLastError());
+        }
         return;
     }
     // The normalisation starts under the kernel before it (core/pdl_arch.cuh) in a call of several

@@ -76,6 +76,11 @@ const bool kWindowedTiles = [] {
     const char* value = std::getenv("NINFER_WINDOWED_TILES");
     return value == nullptr || value[0] != '0';
 }();
+// NINFER_QSA_APPEND_FUSED=0 keeps separate pool and tail launches for short calls (A/B lever).
+const bool kFusedShortAppend = [] {
+    const char* value = std::getenv("NINFER_QSA_APPEND_FUSED");
+    return value == nullptr || value[0] != '0';
+}();
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -191,13 +196,19 @@ template <bool Yarn>
 __global__ void __launch_bounds__(kHeadDim)
     qsa_pool_tail_kernel(const __nv_bfloat16* __restrict__ projection,
                          const int* __restrict__ first, DirectWeight key_norm, float eps,
-                         bool unit_offset, float* __restrict__ tail, int capacity,
+                         bool unit_offset, const float* __restrict__ tail_in,
+                         float* __restrict__ tail_out, int capacity,
                          float* __restrict__ pooled, const QsaRope rope, KvWindow window) {
     __shared__ float row[kHeadDim];
     __shared__ float reduce[4];
     const int first_position = *first;
     const int block          = first_position / kBlock;
     const int d              = threadIdx.x;
+    if (tail_out != tail_in) {
+        for (int i = 0; i < kBlock; ++i) {
+            tail_out[i * kHeadDim + d] = tail_in[i * kHeadDim + d];
+        }
+    }
     if (block < (first_position + 1) / kBlock) {
         const int slot = window.enabled() ? window.block(block, kPageBlocks) : block;
         float sum      = 0.0f;
@@ -205,7 +216,7 @@ __global__ void __launch_bounds__(kHeadDim)
         for (int i = 0; i < kBlock; ++i) {
             const int position = block * kBlock + i;
             sum += position < first_position
-                       ? tail[(position % kBlock) * kHeadDim + d]
+                       ? tail_in[(position % kBlock) * kHeadDim + d]
                        : __bfloat162float(
                              projection[static_cast<std::int64_t>(position - first_position) *
                                             kProjection +
@@ -219,8 +230,59 @@ __global__ void __launch_bounds__(kHeadDim)
     __syncthreads();
     // Unless the token completes its block, it joins the incomplete block's tail (slot 0..3).
     if (first_position % kBlock != kBlock - 1) {
-        tail[(first_position % kBlock) * kHeadDim + d] =
+        tail_out[(first_position % kBlock) * kHeadDim + d] =
             __bfloat162float(projection[kHeads * kHeadDim + d]);
+    }
+}
+
+// A short multi-token verification call completes at most two blocks and leaves at most one
+// incomplete tail: one CTA does the pool blocks and the tail in one launch for 1..8 tokens, with
+// distinct tail input/output so a verify graph can read the committed tail and write scratch
+// without a D2D copy node per layer.
+template <bool Yarn>
+__global__ void __launch_bounds__(kHeadDim)
+    qsa_pool_tail_multi_kernel(const __nv_bfloat16* __restrict__ projection,
+                               const int* __restrict__ first, int tokens,
+                               DirectWeight key_norm, float eps, bool unit_offset,
+                               const float* __restrict__ tail_in, float* __restrict__ tail_out,
+                               float* __restrict__ pooled, const QsaRope rope, KvWindow window) {
+    __shared__ float row[kHeadDim];
+    __shared__ float reduce[4];
+    const int first_position = *first;
+    const int d              = threadIdx.x;
+    if (tail_out != tail_in) {
+        for (int i = 0; i < kBlock; ++i) {
+            tail_out[i * kHeadDim + d] = tail_in[i * kHeadDim + d];
+        }
+    }
+    const int blocks = (first_position + tokens) / kBlock - first_position / kBlock;
+    for (int b = 0; b < blocks; ++b) {
+        const int block = first_position / kBlock + b;
+        const int slot  = window.enabled() ? window.block(block, kPageBlocks) : block;
+        float sum       = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kBlock; ++i) {
+            const int position = block * kBlock + i;
+            sum += position < first_position
+                       ? tail_in[(position % kBlock) * kHeadDim + d]
+                       : __bfloat162float(
+                             projection[static_cast<std::int64_t>(position - first_position) *
+                                            kProjection +
+                                        kHeads * kHeadDim + d]);
+        }
+        row[d] = sum * 0.25f;
+        __syncthreads();
+        norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
+        pooled[static_cast<std::int64_t>(slot) * kHeadDim + d] = row[d];
+    }
+    __syncthreads();
+    const int last = first_position + tokens - 1;
+    const int start = (last + 1) / kBlock * kBlock;
+    for (int position = max(start, first_position); position <= last; ++position) {
+        tail_out[(position % kBlock) * kHeadDim + d] =
+            __bfloat162float(projection[static_cast<std::int64_t>(position - first_position) *
+                                            kProjection +
+                                        kHeads * kHeadDim + d]);
     }
 }
 
@@ -638,6 +700,13 @@ __global__ void __launch_bounds__(kThreads)
         window.first_recent_page((*first + gridDim.y + kPageTokens - 1) / kPageTokens);
     const int b0 = blockIdx.x * kScoreBlocks;
     if (capacity <= kTopBlocks || b0 >= capacity) { return; }
+    // A graph-safe compact domain has active rows as a prefix and -1 past them. Its split
+    // selection treats those tail rows as unreadable without reading keys, so a CTA wholly past
+    // the prefix can leave before normalising its query or touching the pool.
+    if (row_map != nullptr && gridDim.y < kTileMinTokens && capacity > kPartBlocks &&
+        __ldg(row_map + b0) < 0) {
+        return;
+    }
     const int tid = threadIdx.x;
 
     // Normalised, rotated query heads: four 128-thread groups.
@@ -781,6 +850,44 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// The same archive-page score, with the eviction boundary derived from the device first position
+// and token count: a captured verification/decode graph replays at advancing positions, so the
+// boundary used to deactivate archive slots cannot be baked into its node arguments.
+__global__ void __launch_bounds__(kThreads)
+    qsa_page_score_tokens_kernel(const float* __restrict__ queries,
+                                 const float* __restrict__ page_keys, int pages,
+                                 const int* __restrict__ first, int tokens, KvWindow window,
+                                 KvArchive archive, unsigned* __restrict__ page_score) {
+    const int p0 = blockIdx.x * kScoreBlocks;
+    if (p0 >= pages) { return; }
+    const int start     = __ldg(first);
+    const int used      = (start + tokens + kPageTokens - 1) / kPageTokens;
+    const int boundary  = window.first_recent_page(used);
+    const float* q      = queries + std::int64_t(blockIdx.y) * kHeads * kHeadDim;
+    const int warp      = threadIdx.x >> 5, warp_lane = threadIdx.x & 31;
+    float4 qh[kHeads];
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+        qh[h] = reinterpret_cast<const float4*>(q + h * kHeadDim)[warp_lane];
+    }
+    for (int p = p0 + warp; p < min(p0 + kScoreBlocks, pages); p += kThreads / 32) {
+        if (archive.absolute_page(p, boundary) < 0) { continue; }
+        const float4 key =
+            reinterpret_cast<const float4*>(page_keys + std::int64_t(p) * kHeadDim)[warp_lane];
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kHeads; ++h) {
+            float dot = qh[h].x * key.x + qh[h].y * key.y + qh[h].z * key.z + qh[h].w * key.w;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+            }
+            score += fmaxf(dot, 0.0f);
+        }
+        if (warp_lane == 0) { atomicMax(page_score + p, order_key(score)); }
+    }
+}
+
 // The coarse key of one pool page (docs §12.26): the mean of its `kPageBlocks` rows of `pooled`,
 // the form qsa_page_key_kernel takes of an archived page's rows, but read from the pool the call
 // will score rather than from the archive's copy -- so the ring's pages get a key too. Written at
@@ -884,7 +991,7 @@ __global__ void __launch_bounds__(kThreads)
 __global__ void __launch_bounds__(kThreads)
     qsa_page_keep_kernel(const unsigned* __restrict__ page_score, int first_page, int count,
                          int keep, std::uint8_t* __restrict__ page_keep, bool exact,
-                         int second_page, int second_count) {
+                         int second_page, int second_count, bool active_only, int live_min_keep) {
     __shared__ RadixSelectStorage storage;
     __shared__ unsigned threshold;
     __shared__ int keep_equal;
@@ -899,7 +1006,38 @@ __global__ void __launch_bounds__(kThreads)
         valid = key >= 0x80000000u;
         return key;
     };
-    radix_select_threshold<kThreads>(key_at, total, keep, storage, threshold, keep_equal);
+    int select_keep = keep;
+    if (active_only) {
+        __shared__ int valid_total;
+        if (threadIdx.x == 0) { valid_total = 0; }
+        __syncthreads();
+        int mine = 0;
+        for (int i = threadIdx.x; i < total; i += kThreads) {
+            bool valid = false;
+            (void)key_at(i, valid);
+            if (valid) { ++mine; }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            mine += __shfl_down_sync(0xffffffffu, mine, offset);
+        }
+        if ((threadIdx.x & 31) == 0 && mine != 0) { atomicAdd(&valid_total, mine); }
+        __syncthreads();
+        // Match the host-boundary formula at this replay: min(held, max(floor, held/4)).
+        const int quarter = valid_total / 4;
+        const int wanted = valid_total <= live_min_keep
+                               ? valid_total
+                               : (live_min_keep > quarter ? live_min_keep : quarter);
+        if (wanted >= valid_total) {
+            for (int i = threadIdx.x; i < total; i += kThreads) {
+                bool valid = false;
+                (void)key_at(i, valid);
+                page_keep[page_of(i)] = valid ? std::uint8_t(1) : std::uint8_t(0);
+            }
+            return;
+        }
+        select_keep = wanted;
+    }
+    radix_select_threshold<kThreads>(key_at, total, select_keep, storage, threshold, keep_equal);
     if (exact) {
         // Exactly `keep` pages, so a caller can size a compact row domain off the count: every page
         // above the threshold and the first `keep_equal` ties by index -- radix_select_threshold's
@@ -936,27 +1074,41 @@ __global__ void __launch_bounds__(kThreads)
 // decode path does not pay a few thousand dependent loads a layer for it.
 __global__ void qsa_shortlist_map_kernel(const std::uint8_t* __restrict__ page_keep, int pages,
                                          std::int32_t* __restrict__ row_map, int rows) {
-    __shared__ int start[kThreads];
-    const int tid    = threadIdx.x;
-    const int chunk  = (pages + kThreads - 1) / kThreads;
-    const int lo     = min(pages, tid * chunk), hi = min(pages, lo + chunk);
-    int kept         = 0;
+    __shared__ int warp_totals[kThreads / 32];
+    __shared__ int mapped_rows;
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+    const int chunk = (pages + kThreads - 1) / kThreads;
+    const int lo    = min(pages, tid * chunk), hi = min(pages, lo + chunk);
+    int kept        = 0;
     for (int p = lo; p < hi; ++p) { kept += page_keep[p] != 0 ? 1 : 0; }
-    start[tid] = kept;
+    int scan = kept;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, scan, offset);
+        if (lane >= offset) { scan += up; }
+    }
+    if (lane == 31) { warp_totals[warp] = scan; }
     __syncthreads();
-    if (tid == 0) {
-        int run = 0;
-        for (int t = 0; t < kThreads; ++t) {
-            const int mine = start[t];
-            start[t]       = run;
-            run += mine;
+    if (warp == 0) {
+        int total = lane < kThreads / 32 ? warp_totals[lane] : 0;
+#pragma unroll
+        for (int offset = 1; offset < kThreads / 32; offset <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, total, offset);
+            if (lane >= offset) { total += up; }
         }
-        // The tail past the kept pages is unreadable, and `rows` is the domain's size: with an exact
-        // mask the two agree, and this only covers a caller that asked for more.
-        for (int i = run * kPageBlocks; i < rows; ++i) { row_map[i] = -1; }
+        if (lane < kThreads / 32) { warp_totals[lane] = total; }
+        if (lane == kThreads / 32 - 1) { mapped_rows = total * kPageBlocks; }
     }
     __syncthreads();
-    int n = start[tid] * kPageBlocks;
+    // The tail past the kept pages is unreadable, and `rows` is the domain's size: with an exact
+    // mask the two agree, and this only covers a caller that asked for more (or a graph-safe
+    // active mask whose fixed capacity exceeds the pages active at this replay). Fill it with all
+    // threads; a serial fill by thread 0 cost tens of microseconds per verification layer.
+    for (int i = mapped_rows + tid; i < rows; i += kThreads) { row_map[i] = -1; }
+    const int prior = scan - kept + (warp == 0 ? 0 : warp_totals[warp - 1]);
+    int n           = prior * kPageBlocks;
     for (int p = lo; p < hi && n < rows; ++p) {
         if (page_keep[p] == 0) { continue; }
         for (int k = 0; k < kPageBlocks && n < rows; ++k) { row_map[n++] = p * kPageBlocks + k; }
@@ -1129,10 +1281,13 @@ __global__ void __launch_bounds__(kThreads)
     qsa_split_select_kernel(const int* __restrict__ first,
                             const unsigned* __restrict__ keys_workspace, int capacity,
                             int* candidates, unsigned* __restrict__ done,
-                            int* __restrict__ selected, int* __restrict__ counts, bool whole_row) {
+                            int* __restrict__ selected, int* __restrict__ counts, bool whole_row,
+                            const int* __restrict__ row_map) {
     __shared__ RadixSelectStorage storage;
     __shared__ unsigned staged[kPartBlocks];
     __shared__ bool last;
+    __shared__ int part_any;
+    __shared__ int live_rows;
     const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
     const int blocks = whole_row ? capacity : min((*first + t + 1) / kBlock, capacity);
     const int parts  = (blocks + kPartBlocks - 1) / kPartBlocks;
@@ -1158,25 +1313,68 @@ __global__ void __launch_bounds__(kThreads)
     // A part of a wide row may hold fewer than 512 readable rows -- its span may sit over pool rows
     // the gate hid -- so every slot starts at -1 and the final ranking skips those.
     for (int i = tid; i < kTopBlocks; i += kThreads) mine[i] = -1;
+    if (tid == 0) {
+        part_any = 0;
+        int rows_live = blocks;
+        if (row_map != nullptr) {
+            int lo_row = 0, hi_row = blocks;
+            while (lo_row < hi_row) {
+                const int mid = (lo_row + hi_row) >> 1;
+                if (__ldg(row_map + mid) >= 0) {
+                    lo_row = mid + 1;
+                } else {
+                    hi_row = mid;
+                }
+            }
+            rows_live = lo_row;
+        }
+        live_rows = rows_live;
+    }
     __syncthreads();
-    if (length <= kTopBlocks) {
-        for (int i = tid; i < length; i += kThreads) {
-            if (keys[lo + i] != kUnreadable) mine[i] = lo + i;
+    // A compact row map has the active rows as a prefix and -1 past them: an all-negative 4,096-row
+    // part has no readable key, so skip its key loads and radix work altogether (its candidates
+    // stay -1).
+    const int active_rows = live_rows;
+    const int live_length = row_map == nullptr ? length : max(0, min(length, active_rows - lo));
+    if (live_length > 0) {
+    if (live_length <= kTopBlocks) {
+        for (int i = tid; i < live_length; i += kThreads) {
+            if ((row_map == nullptr || __ldg(row_map + lo + i) >= 0) &&
+                keys[lo + i] != kUnreadable) {
+                mine[i] = lo + i;
+            }
         }
     } else {
-        for (int i = tid; i < length; i += kThreads) { staged[i] = keys[lo + i]; }
+        bool local_any = false;
+        for (int i = tid; i < live_length; i += kThreads) {
+            if (row_map != nullptr && __ldg(row_map + lo + i) < 0) {
+                staged[i] = kUnreadable;
+                continue;
+            }
+            const unsigned key = keys[lo + i];
+            staged[i]           = key;
+            local_any |= key != kUnreadable;
+        }
+        if (local_any) { atomicOr(&part_any, 1); }
         __syncthreads();
-        const unsigned* const stage_ptr = staged;
-        const auto key_at = [stage_ptr](int i, bool& valid) {
-            valid = stage_ptr[i] != kUnreadable;
-            return stage_ptr[i];
-        };
-        unsigned threshold = 0;
-        int keep_equal     = 0;
-        radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
-                                         keep_equal);
-        (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
-                                             [mine, lo](int i, int slot) { mine[slot] = lo + i; });
+        // A compact domain's fixed tail can leave whole 4,096-row parts unreadable. Skipping the
+        // radix passes there is exact (there are no candidates to emit) and cuts verify selection
+        // from five expensive parts to the one part that holds active rows at an 8K context.
+        if (part_any != 0) {
+            const unsigned* const stage_ptr = staged;
+            const auto key_at = [stage_ptr](int i, bool& valid) {
+                valid = stage_ptr[i] != kUnreadable;
+                return stage_ptr[i];
+            };
+            unsigned threshold = 0;
+            int keep_equal     = 0;
+            radix_select_threshold<kThreads>(key_at, live_length, kTopBlocks, storage, threshold,
+                                             keep_equal);
+            (void)radix_select_compact<kThreads>(
+                key_at, live_length, threshold, keep_equal, storage,
+                [mine, lo](int i, int slot) { mine[slot] = lo + i; });
+        }
+    }
     }
     // Every thread's candidates before thread 0's release; its acquire before every thread's reads.
     __syncthreads();
@@ -1187,8 +1385,27 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     if (!last) return;
     // Every part but the last holds 512 candidates (4,096 > 512 blocks each).
+    const int active_parts =
+        row_map != nullptr ? (active_rows + kPartBlocks - 1) / kPartBlocks : parts;
+    if (active_parts == 0) {
+        if (tid == 0) { counts[t] = 0; }
+        return;
+    }
     const int total =
-        (parts - 1) * kTopBlocks + min(blocks - (parts - 1) * kPartBlocks, kTopBlocks);
+        (active_parts - 1) * kTopBlocks +
+        min(active_rows - (active_parts - 1) * kPartBlocks, kTopBlocks);
+    if (total <= kTopBlocks) {
+        const auto key_at = [row](int i, bool& valid) {
+            const int candidate = __ldcg(row + i);
+            valid               = candidate >= 0;
+            return valid ? 1u : 0u;
+        };
+        const int taken = radix_select_compact<kThreads>(
+            key_at, total, 0u, total, storage,
+            [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
+        if (tid == 0) { counts[t] = taken; }
+        return;
+    }
     const auto key_at = [keys, row](int i, bool& valid) {
         const int candidate = __ldcg(row + i);
         valid               = candidate >= 0;
@@ -1355,7 +1572,8 @@ QsaRope make_rope(const RopeYarn& yarn) {
 
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        Tensor& pooled, Tensor& tail, cudaStream_t stream, KvWindow window) {
+                        Tensor& pooled, Tensor& tail, cudaStream_t stream, KvWindow window,
+                        Tensor* tail_out) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
@@ -1364,6 +1582,15 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
     require(tail.dtype == DType::FP32 && tail.is_contiguous() && tail.data != nullptr &&
                 tail.ne[0] == kHeadDim && tail.ne[1] == kBlock - 1,
             "tail must be contiguous FP32 [128, 3]");
+    if (tail_out != nullptr) {
+        require(tail_out->dtype == DType::FP32 && tail_out->is_contiguous() &&
+                    tail_out->data != nullptr && tail_out->ne[0] == kHeadDim &&
+                    tail_out->ne[1] == kBlock - 1,
+                "tail_out must be contiguous FP32 [128, 3]");
+    }
+    const auto* const tail_in = static_cast<const float*>(tail.data);
+    auto* const tail_out_p =
+        tail_out != nullptr ? static_cast<float*>(tail_out->data) : const_cast<float*>(tail_in);
     const QsaRope rope        = make_rope(yarn);
     const std::int32_t tokens = projection.ne[1];
     // A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
@@ -1372,20 +1599,34 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
         auto* const fused = rope.scaled ? qsa_pool_tail_kernel<true> : qsa_pool_tail_kernel<false>;
         fused<<<1, kHeadDim, 0, stream>>>(static_cast<const __nv_bfloat16*>(projection.data), first,
                                           direct_weight(*weights.key_norm), eps,
-                                          weights.unit_offset, static_cast<float*>(tail.data),
+                                          weights.unit_offset, tail_in, tail_out_p,
                                           pooled.ne[1], static_cast<float*>(pooled.data), rope,
                                           window);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (tokens <= 8 && kFusedShortAppend) {
+        auto* const fused =
+            rope.scaled ? qsa_pool_tail_multi_kernel<true> : qsa_pool_tail_multi_kernel<false>;
+        fused<<<1, kHeadDim, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+            direct_weight(*weights.key_norm), eps, weights.unit_offset, tail_in, tail_out_p,
+            static_cast<float*>(pooled.data), rope, window);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (tail_out_p != tail_in) {
+        CUDA_CHECK(cudaMemcpyAsync(tail_out_p, tail_in, tail.bytes(), cudaMemcpyDeviceToDevice,
+                                   stream));
+    }
     pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
         direct_weight(*weights.key_norm), eps, weights.unit_offset,
-        static_cast<const float*>(tail.data), pooled.ne[1], static_cast<float*>(pooled.data), rope,
+        tail_in, pooled.ne[1], static_cast<float*>(pooled.data), rope,
         window);
     CUDA_CHECK(cudaGetLastError());
     qsa_tail_kernel<<<1, kHeadDim, 0, stream>>>(static_cast<const __nv_bfloat16*>(projection.data),
-                                                first, tokens, static_cast<float*>(tail.data));
+                                                first, tokens, tail_out_p);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1404,6 +1645,8 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         // A span's first position.
         if (spans) { (void)layout.alloc(DType::I32, {1}); }
         (void)layout.alloc(DType::I32, {capacity, n});
+        // A compact selection's row map (one I32 per maximum compact row).
+        if (capacity > kTopBlocks) { (void)layout.alloc(DType::I32, {capacity}); }
         // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
         if (n >= kTileMinTokens && capacity > kTopBlocks) {
             (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
@@ -1570,7 +1813,8 @@ void qsa_indexer_select_rows(const Tensor& projection, const Tensor& first_posit
         qsa_split_select_kernel<<<grid, kThreads, 0, stream>>>(
             first, static_cast<const unsigned*>(keys.data), rows,
             static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
-            static_cast<int*>(selected.data), static_cast<int*>(counts.data), window.enabled());
+            static_cast<int*>(selected.data), static_cast<int*>(counts.data), window.enabled(),
+            compact ? static_cast<const int*>(row_map.data) : nullptr);
     } else {
         qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
             first, static_cast<const unsigned*>(keys.data), rows,
@@ -1713,7 +1957,8 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
                              const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                              const Tensor& page_keys, WorkspaceArena& workspace,
                              std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
-                             KvArchive archive, std::int32_t boundary, bool exact) {
+                             KvArchive archive, std::int32_t boundary, bool exact, KvWindow window,
+                             bool live_boundary, std::int32_t live_min_keep) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1739,6 +1984,20 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
     // A page no query scored keeps a zero key, which the keep kernel reads as no candidate.
     Tensor page_score = workspace.alloc(DType::I32, {pages});
     CUDA_CHECK(cudaMemsetAsync(page_score.data, 0, std::size_t(pages) * 4, stream));
+    if (live_boundary) {
+        require(window.enabled() && archive.enabled(), "a live page select needs a window and archive");
+        const dim3 grid(static_cast<unsigned>((pages + kScoreBlocks - 1) / kScoreBlocks),
+                        static_cast<unsigned>(tokens));
+        qsa_page_score_tokens_kernel<<<grid, kThreads, 0, stream>>>(
+            static_cast<const float*>(queries.data), static_cast<const float*>(page_keys.data),
+            pages, first, tokens, window, archive, static_cast<unsigned*>(page_score.data));
+        CUDA_CHECK(cudaGetLastError());
+        qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(
+            static_cast<const unsigned*>(page_score.data), 0, pages, keep, page_keep,
+            /*exact=*/true, 0, 0, /*active_only=*/true, live_min_keep);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     // The archive ring fills from slot 0 until it wraps. Before `boundary` passes capacity every
     // slot at or past `boundary` is unheld; do not launch CTAs that immediately exit.
     const std::int32_t held =
@@ -1766,7 +2025,7 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
     }
     qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(static_cast<const unsigned*>(page_score.data),
                                                      first_page, count, keep, page_keep, exact, 0,
-                                                     0);
+                                                     0, false, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1878,7 +2137,8 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
     CUDA_CHECK(cudaMemsetAsync(page_keep, 0, std::size_t(pages), stream));
     qsa_page_keep_kernel<<<1, kThreads, 0, stream>>>(static_cast<const unsigned*>(page_score.data),
                                                      0, ring_active, keep, page_keep,
-                                                     /*exact=*/true, archive_first, archive_count);
+                                                     /*exact=*/true, archive_first, archive_count,
+                                                     false, 0);
     CUDA_CHECK(cudaGetLastError());
     if (std::getenv("NINFER_PAGE_SHORTLIST_TALLY") != nullptr) {
         static std::atomic<bool> reported{false};
@@ -1929,6 +2189,51 @@ void qsa_indexer_pool_active_mask(std::int32_t pages, std::int32_t ring_pages,
     const int blocks = std::min(1024, (pages + kThreads - 1) / kThreads);
     qsa_pool_active_mask_kernel<<<blocks, kThreads, 0, stream>>>(
         pages, ring_pages, active_ring_pages, window, archive, boundary, block_table, page_keep);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// The same active-page mask, with the call's written position and page boundary read from the
+// device word `first_position` at execution time. This is the graph-safe form used by decode and
+// verification graphs: their positions advance across replays while the captured node list stays
+// the same. Ring pages already written plus held archive pages resident in the recall pool are
+// marked, and the caller gives the selection a fixed compact-row capacity large enough for all of
+// them; unused compact tail rows are emitted as -1 by qsa_shortlist_map_kernel.
+__global__ void qsa_pool_active_mask_tokens_kernel(int pages, int ring_pages, int tokens,
+                                                   KvWindow window, KvArchive archive,
+                                                   const int* __restrict__ first_position,
+                                                   const int* __restrict__ block_table,
+                                                   std::uint8_t* __restrict__ page_keep) {
+    const int first        = __ldg(first_position);
+    const int used         = (first + tokens + kPageTokens - 1) / kPageTokens;
+    const int active_ring  = min(ring_pages, max(0, used));
+    const int boundary     = window.first_recent_page(used);
+    for (int p = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                 static_cast<int>(threadIdx.x);
+         p < pages; p += static_cast<int>(blockDim.x * gridDim.x)) {
+        std::uint8_t mark = 0;
+        if (p < active_ring) {
+            mark = 1;
+        } else if (p >= ring_pages) {
+            const int page = archive.absolute_page(p - ring_pages, boundary);
+            if (page >= 0 && (block_table == nullptr || block_table[page] >= window.capacity_pages)) {
+                mark = 1;
+            }
+        }
+        page_keep[p] = mark;
+    }
+}
+
+void qsa_indexer_pool_active_mask(const Tensor& first_position, std::int32_t tokens,
+                                  std::int32_t pages, std::int32_t ring_pages, KvWindow window,
+                                  KvArchive archive, const std::int32_t* block_table,
+                                  std::uint8_t* page_keep, cudaStream_t stream) {
+    const int* first = require_position(first_position);
+    require(tokens > 0 && pages > 0 && ring_pages >= 0 && ring_pages <= pages &&
+                page_keep != nullptr,
+            "a pool active mask needs a mask over the pool's pages and positive tokens");
+    const int blocks = std::min(1024, (pages + kThreads - 1) / kThreads);
+    qsa_pool_active_mask_tokens_kernel<<<blocks, kThreads, 0, stream>>>(
+        pages, ring_pages, tokens, window, archive, first, block_table, page_keep);
     CUDA_CHECK(cudaGetLastError());
 }
 

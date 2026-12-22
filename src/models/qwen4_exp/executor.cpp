@@ -125,6 +125,12 @@ const bool kVerifyNamesAtEnd = [] {
     const char* value = std::getenv("NINFER_VERIFY_GRAPH");
     return value == nullptr || value[0] != '0';
 }();
+// Extend the active-page compact row domain to verify/decode widths and captured graphs.
+// NINFER_ACTIVE_COMPACT=0 pins the previous prompt-only path for A/B.
+const bool kActiveCompact = [] {
+    const char* value = std::getenv("NINFER_ACTIVE_COMPACT");
+    return value == nullptr || value[0] != '0';
+}();
 const std::int32_t kNameEvery = [] {
     const char* value = std::getenv("NINFER_NAME_EVERY");
     const int parsed  = value != nullptr ? std::atoi(value) : 0;
@@ -492,7 +498,12 @@ struct ExpertTable {
     }
 
     [[nodiscard]] ops::GgufExpertTable view() const {
-        return {format, static_cast<const void* const*>(table_p()), row_bytes, aligned16};
+        return {format,
+                static_cast<const void* const*>(table_p()),
+                row_bytes,
+                aligned16,
+                false,
+                pointers.empty() ? nullptr : pointers.front()};
     }
 };
 
@@ -6411,7 +6422,8 @@ struct Executor::Impl {
     // With a loop visit's updates `loop`, the q/k/v plane and z take theirs after the
     // projections, and the gates read a and b with theirs (ops::lowrank_gdn_gating).
     void gdn_project(const GdnPlan& g, RankState& rank, std::span<const Part> parts,
-                     std::int32_t t, const VisitPlan* loop = nullptr) {
+                     std::int32_t t, const VisitPlan* loop = nullptr,
+                     void* qkv_destination = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const GdnPlanes p    = gdn_planes(g, rank, t);
@@ -6421,7 +6433,8 @@ struct Executor::Impl {
             CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
             CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
             project_columns({{&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts, ws, rank.side.stream);
-            project_columns({{&g.qkv, p.qkv}}, rank.mixed, parts, ws, s);
+            project_columns({{&g.qkv, qkv_destination != nullptr ? qkv_destination : p.qkv}},
+                            rank.mixed, parts, ws, s);
             CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
             project_columns({{&g.z, p.z}}, rank.mixed, parts, ws, s);
             rank.side_convolution = true;
@@ -6432,11 +6445,16 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
             project_columns({{&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts, ws, rank.side.stream);
             CUDA_CHECK(cudaEventRecord(rank.side.join, rank.side.stream));
-            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}}, rank.mixed, parts, ws, s);
+            project_columns({{&g.qkv, qkv_destination != nullptr ? qkv_destination : p.qkv},
+                             {&g.z, p.z}},
+                            rank.mixed, parts, ws, s);
             CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
         } else {
-            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}, {&g.a, p.a}, {&g.b, p.b}}, rank.mixed,
-                            parts, ws, s);
+            project_columns({{&g.qkv, qkv_destination != nullptr ? qkv_destination : p.qkv},
+                             {&g.z, p.z},
+                             {&g.a, p.a},
+                             {&g.b, p.b}},
+                            rank.mixed, parts, ws, s);
         }
         const auto nv        = g.value_heads;
         const ColumnRun span = covered(parts);
@@ -6543,7 +6561,7 @@ struct Executor::Impl {
     }
 
     void gdn_part(const LayerPlan& plan, std::size_t index, LayerState& state, RankState& rank,
-                  const Part& part, std::int32_t t) {
+                  const Part& part, std::int32_t t, bool qkv_recorded = false) {
         const GdnPlan& g     = *plan.gdn;
         WorkspaceArena& ws   = *rank.workspace;
         const bool aside     = std::exchange(rank.side_convolution, false);
@@ -6571,9 +6589,11 @@ struct Executor::Impl {
                                           all.key.slice(3, row, 1).slice(2, 0, n),
                                           all.value.slice(3, row, 1).slice(2, 0, n),
                                           all.gate.slice(3, row, 1).slice(2, 0, n)};
-            CUDA_CHECK(cudaMemcpyAsync(record->conv.data, qkv.data,
-                                       std::size_t(g.qkv.rows) * std::size_t(n) * 2,
-                                       cudaMemcpyDeviceToDevice, s));
+            if (!qkv_recorded) {
+                CUDA_CHECK(cudaMemcpyAsync(record->conv.data, qkv.data,
+                                           std::size_t(g.qkv.rows) * std::size_t(n) * 2,
+                                           cudaMemcpyDeviceToDevice, s));
+            }
             qkv = Tensor(record->conv.data, DType::BF16, {g.qkv.rows, n});
         }
         // Convolution of the projections' q/k/v planes into the part's columns of its own planes.
@@ -6697,11 +6717,6 @@ struct Executor::Impl {
                            .index     = indexer_records(index, rank, part.column),
                            .tail      = state.tail.p,
                            .first     = part.sequence->position + part.offset};
-        if (verifying) {
-            CUDA_CHECK(cudaMemcpyAsync(rank.tail_scratch.p, state.tail.p, state.tail.bytes,
-                                       cudaMemcpyDeviceToDevice, rank.stream));
-            in.tail = rank.tail_scratch.p;
-        }
         return in;
     }
 
@@ -6961,6 +6976,9 @@ struct Executor::Impl {
         Tensor pooled(state.pooled.p, DType::FP32, {di, domain});
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
+        Tensor verify_tail_out(verifying ? rank.tail_scratch.p : in.tail, DType::FP32,
+                               {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
+        Tensor* const tail_out = verifying ? &verify_tail_out : nullptr;
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
                                         config.norm_unit_offset};
         // The call's first position is the part's first staged one, read on the device.
@@ -6983,7 +7001,7 @@ struct Executor::Impl {
                                      block(in.first + std::uint32_t(n) - 1) + 1, s);
             }
             ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s,
-                                    kv_window);
+                                    kv_window, tail_out);
             return;
         }
         PagedKVLayerView read = cache;
@@ -7000,7 +7018,7 @@ struct Executor::Impl {
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }
         ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s,
-                                kv_window);
+                                kv_window, tail_out);
         Tensor selected(rank.selected, DType::I32,
                         {static_cast<std::int32_t>(config.indexer_block_budget()), n});
         Tensor counts(rank.counts, DType::I32, {n});
@@ -7068,8 +7086,14 @@ struct Executor::Impl {
                 // pass that names what to recall costs an eighth of what scoring them all would.
                 const std::int32_t pages = kv_archive.capacity_pages;
                 const std::int32_t held  = boundary - kv_archive.first_held(boundary);
-                const std::int32_t shortlist = coarse_keep_pages(held);
-                const std::int32_t keep_pages = std::min(shortlist, held);
+                // A captured pass replays at advancing positions: its page-score boundary is
+                // derived on the device, and the keep count is the fixed worst-case shortlist of
+                // the whole archive. The exact page mask still marks only currently held slots,
+                // and the compact map pads the rows of unused kept slots with -1.
+                const bool live_boundary = graph_body;
+                const std::int32_t shortlist = coarse_keep_pages(live_boundary ? pages : held);
+                const std::int32_t keep_pages =
+                    live_boundary ? shortlist : std::min(shortlist, held);
                 const std::int32_t page_rows =
                     kPagedKVPageSize / config.indexer_compress_ratio;
                 const std::uint8_t* keep     = nullptr;
@@ -7080,7 +7104,7 @@ struct Executor::Impl {
                         index, first, iw, config.rms_norm_eps, yarn,
                         Tensor(state.page_keys.p, DType::FP32, {di, pages}), ws,
                         static_cast<std::uint8_t*>(state.page_keep.p), keep_pages, s, kv_archive,
-                        boundary, archive_compact);
+                        boundary, archive_compact, kv_window, live_boundary, kCoarseMinKeep);
                     keep = static_cast<const std::uint8_t*>(state.page_keep.p);
                 }
                 ops::qsa_indexer_select_rows(
@@ -7117,6 +7141,16 @@ struct Executor::Impl {
                 kPagedKVPageSize / config.indexer_compress_ratio;
             const std::int32_t pool_page_total = static_cast<std::int32_t>(domain / page_rows);
             const std::int32_t ring_pages = static_cast<std::int32_t>(pooled_slots / page_rows);
+            // A compact domain for a captured decode/verify keeps its row count fixed across
+            // replays while its mask follows the device first position. The bound covers the whole
+            // ring plus at most one recall-pool page per resident archived slot.
+            const std::int32_t stable_pool_rows =
+                std::min<std::int32_t>(domain, (ring_pages + static_cast<std::int32_t>(pool_pages)) *
+                                                   page_rows);
+            const bool pool_compact_capacity =
+                kv_window.enabled() && pool_pages != 0 && rank.rank_scores.p == nullptr &&
+                state.pool_page_keep.p != nullptr && pool_page_total > 0 &&
+                stable_pool_rows > 512 && stable_pool_rows < static_cast<std::int32_t>(domain);
             const bool pool_active_ok =
                 kv_window.enabled() && pool_pages != 0 && n >= kPageShortlistMinTokens &&
                 !graph_body && rank.rank_scores.p == nullptr &&
@@ -7127,7 +7161,14 @@ struct Executor::Impl {
                 if (page >= 0 && kv_archive.holds(page, boundary)) { ++recalled_held; }
             }
             const std::int32_t active_pool_pages = active_ring_pages + recalled_held;
-            if (pool_active_ok &&
+            const bool shortlist_ok =
+                !graph_body && page_shortlist_keep > 0 && n >= kPageShortlistMinTokens &&
+                state.pool_page_keep.p != nullptr &&
+                domain / 16 > page_shortlist_keep;
+            const bool host_active_ok =
+                pool_active_ok &&
+                (n >= kPageShortlistMinTokens || (kActiveCompact && pool_compact_capacity));
+            if (!graph_body && host_active_ok &&
                 (page_shortlist_keep == 0 || active_pool_pages <= page_shortlist_keep)) {
                 ops::qsa_indexer_pool_active_mask(
                     pool_page_total, ring_pages, active_ring_pages, kv_window, kv_archive,
@@ -7138,9 +7179,7 @@ struct Executor::Impl {
                 // a choice to make; a shorter active set pads its map with -1 tails.
                 pool_compact_rows =
                     std::max<std::int32_t>(active_pool_pages, 33) * page_rows;
-            } else if (page_shortlist_keep > 0 && n >= kPageShortlistMinTokens &&
-                       state.pool_page_keep.p != nullptr &&
-                       domain / 16 > page_shortlist_keep) {
+            } else if (shortlist_ok) {
                 // Once a process, so a cell's log carries the geometry the shortlist ran at (the
                 // probe's line filter drops a KVMEM line).
                 static std::atomic<bool> reported{false};
@@ -7162,6 +7201,17 @@ struct Executor::Impl {
                 pool_compact_rows = rank.rank_scores.p == nullptr
                                         ? page_shortlist_keep * page_rows
                                         : 0;
+            } else if (graph_body && kActiveCompact && pool_compact_capacity) {
+                // The graph replays at advancing positions, so the active ring prefix and archive
+                // boundary are derived from the device `first` word, not baked at capture. The
+                // compact domain has the fixed stable bound; qsa_shortlist_map_kernel fills unused
+                // tail rows with -1.
+                ops::qsa_indexer_pool_active_mask(
+                    first, n, pool_page_total, ring_pages, kv_window, kv_archive,
+                    static_cast<const std::int32_t*>(block_table),
+                    static_cast<std::uint8_t*>(state.pool_page_keep.p), s);
+                pool_keep         = static_cast<const std::uint8_t*>(state.pool_page_keep.p);
+                pool_compact_rows = stable_pool_rows;
             }
             // Best-first serves a recall's names (the recall fills its slots in that order); the
             // attention's row-to-block step re-sorts the blocks it reads, so the second selection
@@ -7263,8 +7313,20 @@ struct Executor::Impl {
         if (kv_only && plan.gdn) {
             throw std::logic_error("qwen4_exp: a K/V-only layer is a sparse-attention one");
         }
+        bool recorded_gdn_qkv = false;
         if (plan.gdn) {
-            gdn_project(*plan.gdn, rank, parts, t, loop);
+            void* recorded_qkv = nullptr;
+            if (verifying && parts.size() == 1 && loop == nullptr && branch_capture == nullptr) {
+                const Part& part = parts.front();
+                const auto all   = rank.records->layer(
+                    static_cast<std::int32_t>(gdn_local[i]),
+                    static_cast<std::int32_t>(verified.size()),
+                    static_cast<std::int32_t>(active_verify_width));
+                recorded_qkv =
+                    all.conv.slice(2, record_row(part), 1).slice(1, 0, part.count).data;
+                recorded_gdn_qkv = true;
+            }
+            gdn_project(*plan.gdn, rank, parts, t, loop, recorded_qkv);
         } else {
             qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop,
                         !kv_only);
@@ -7274,7 +7336,7 @@ struct Executor::Impl {
             LayerState& state = state_of(part);
             if (k > first_branch) { restore_branch_layer(state, slot, rank, kMixerRegions); }
             if (plan.gdn) {
-                gdn_part(plan, i, state, rank, part, t);
+                gdn_part(plan, i, state, rank, part, t, recorded_gdn_qkv);
             } else {
                 qsa_part(*plan.qsa, state, rank, part, t, target_inputs(i, state, rank, part),
                          kv_only);

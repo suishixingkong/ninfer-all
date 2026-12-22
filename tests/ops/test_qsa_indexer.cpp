@@ -376,6 +376,299 @@ int window_case(int tokens, int capacity_pages, int sink_pages, int first, const
     return failures;
 }
 
+// A verification-width selection with a window, an archive and a recall pool: the graph-safe
+// device mask marks the written ring prefix plus resident held archive pages, a fixed compact row
+// capacity covers every replay, and the compact selection must equal the whole-domain selection
+// row for row while the device first position advances from replay to replay.
+int active_compact_case() {
+    constexpr int kRingPages = 24, kPoolPages = 12, kArchivePages = 32, kPageRows = 16;
+    constexpr int kPages = kRingPages + kArchivePages;
+    constexpr int kRows = kPages * kPageRows, kRingRows = kRingPages * kPageRows;
+    constexpr int kTokens = 3;
+    constexpr int kStableRows = (kRingPages + kPoolPages) * kPageRows;
+    const KvWindow window{2, kRingPages};
+    const KvArchive archive{kArchivePages, window.sink_pages};
+    std::vector<float> projection(kTokens * kProjection), qnorm(kDim);
+    std::vector<float> keys(std::size_t(kRows) * kDim);
+    fill_uniform(projection, 9650u, -2.0f, 2.0f);
+    fill_uniform(qnorm, 9651u, -0.5f, 0.5f);
+    fill_uniform(keys, 9652u, -2.0f, 2.0f);
+    round_to_bf16(projection);
+    round_to_bf16(qnorm);
+    const auto bits = encode_bf16(projection), norms = encode_bf16(qnorm);
+    // Absolute archive pages currently resident in the recall pool. Every boundary below holds at
+    // most kPoolPages of them, matching the pool's slot count.
+    const std::vector<int> resident{30, 35, 40, 42, 44, 45, 46, 48, 50, 60, 65, 70,
+                                    90, 100, 110, 115, 140, 145, 150, 155, 160, 161, 162, 163,
+                                    164, 165};
+    std::vector<int> table_pages(200, 0);
+    for (const int page : resident) { table_pages[page] = kRingPages + page % kPoolPages; }
+    GuardedDeviceBuffer d_projection(projection.size() * 2), d_qn(kDim * 2),
+        d_pooled(keys.size() * 4), d_first(4), d_table(table_pages.size() * 4),
+        d_keep(kPages), d_selected_full(std::size_t(kTokens) * kTop * 4),
+        d_counts_full(kTokens * 4), d_selected_compact(std::size_t(kTokens) * kTop * 4),
+        d_counts_compact(kTokens * 4);
+    d_projection.copy_from_host(bits.data(), d_projection.bytes());
+    d_qn.copy_from_host(norms.data(), d_qn.bytes());
+    d_pooled.copy_from_host(keys.data(), d_pooled.bytes());
+    d_table.copy_from_host(table_pages.data(), d_table.bytes());
+    Tensor t_projection(d_projection.data(), DType::BF16, {kProjection, kTokens});
+    Tensor t_qn(d_qn.data(), DType::BF16, {kDim});
+    Tensor t_pool(d_pooled.data(), DType::FP32, {kDim, kRows});
+    Tensor t_first(d_first.data(), DType::I32, {1});
+    Tensor t_selected_full(d_selected_full.data(), DType::I32, {kTop, kTokens});
+    Tensor t_counts_full(d_counts_full.data(), DType::I32, {kTokens});
+    Tensor t_selected_compact(d_selected_compact.data(), DType::I32, {kTop, kTokens});
+    Tensor t_counts_compact(d_counts_compact.data(), DType::I32, {kTokens});
+    const ops::QsaIndexerWeights weights{&t_qn, nullptr};
+    WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(kTokens, kRows));
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const auto* table = static_cast<const std::int32_t*>(d_table.data());
+    auto* keep        = static_cast<std::uint8_t*>(d_keep.data());
+    const auto full = [&] {
+        ops::qsa_indexer_select_rows(t_projection, t_first, weights, kEps, {}, t_pool, workspace,
+                                     t_selected_full, t_counts_full, stream, 0, window, archive,
+                                     table, kRingRows);
+    };
+    const auto compact = [&] {
+        ops::qsa_indexer_pool_active_mask(t_first, kTokens, kPages, kRingPages, window, archive,
+                                          table, keep, stream);
+        ops::qsa_indexer_select_rows(t_projection, t_first, weights, kEps, {}, t_pool, workspace,
+                                     t_selected_compact, t_counts_compact, stream, 0, window,
+                                     archive, table, kRingRows, nullptr, false, keep, kStableRows);
+    };
+    int first = 0;
+    d_first.copy_from_host(&first, 4);
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    compact();
+    cudaGraph_t captured = nullptr;
+    CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
+    cudaGraphExec_t graph = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&graph, captured, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphDestroy(captured));
+    int failures = 0;
+    for (const int position : {0, 100, 1500, 4000, 5000, 6000, 9000, 12000}) {
+        d_first.copy_from_host(&position, 4);
+        full();
+        CUDA_CHECK(cudaGraphLaunch(graph, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int used          = (position + kTokens + 63) / 64;
+        const int boundary      = window.first_recent_page(used);
+        const int active_ring   = std::min(kRingPages, std::max(0, used));
+        const auto got_keep     = from_device<std::uint8_t>(d_keep.data(), kPages);
+        for (int p = 0; p < kPages; ++p) {
+            bool want = p < active_ring;
+            if (!want && p >= kRingPages) {
+                const int page = archive.absolute_page(p - kRingPages, boundary);
+                want = page >= 0 && page < static_cast<int>(table_pages.size()) &&
+                       table_pages[page] >= window.capacity_pages;
+            }
+            if ((got_keep[p] != 0) != want) {
+                std::cerr << "qsa active compact: mask p=" << p << " position=" << position
+                          << " got=" << int(got_keep[p]) << " expected=" << int(want) << '\n';
+                ++failures;
+                break;
+            }
+        }
+        const auto full_sel = from_device<int>(d_selected_full.data(), std::size_t(kTokens) * kTop);
+        const auto full_cnt = from_device<int>(d_counts_full.data(), kTokens);
+        const auto cmp_sel  = from_device<int>(d_selected_compact.data(), std::size_t(kTokens) * kTop);
+        const auto cmp_cnt  = from_device<int>(d_counts_compact.data(), kTokens);
+        if (full_cnt != cmp_cnt) {
+            std::cerr << "qsa active compact: counts differ at position " << position << '\n';
+            ++failures;
+        }
+        for (int t = 0; t < kTokens; ++t) {
+            const std::size_t base = std::size_t(t) * kTop;
+            if (full_cnt[t] != cmp_cnt[t] || full_cnt[t] < 0 || full_cnt[t] > kTop ||
+                !std::equal(full_sel.begin() + base, full_sel.begin() + base + full_cnt[t],
+                            cmp_sel.begin() + base)) {
+                std::cerr << "qsa active compact: selection differs at position " << position
+                          << " token " << t << " full=" << full_cnt[t]
+                          << " compact=" << cmp_cnt[t] << '\n';
+                ++failures;
+                break;
+            }
+        }
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(graph));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    for (auto* buffer : {&d_projection, &d_qn, &d_pooled, &d_first, &d_table, &d_keep,
+                         &d_selected_full, &d_counts_full, &d_selected_compact, &d_counts_compact}) {
+        failures += buffer->verify_guards("qsa active compact");
+    }
+    return failures;
+}
+
+// The graph-safe archive page shortlist: its boundary is derived from the device first position,
+// so a captured node keeps selecting valid pages as the archive fills and wraps. The live mask
+// equals the host-boundary selection when the active set exceeds keep, and marks every held page
+// when it is smaller than keep.
+int live_page_select_case() {
+    constexpr int kPages = 1024, kTokens = 3, kKeep = 256;
+    const KvWindow window{2, 24};
+    const KvArchive archive{kPages, window.sink_pages};
+    std::vector<float> projection(kTokens * kProjection), qnorm(kDim);
+    std::vector<float> page_keys(std::size_t(kPages) * kDim);
+    fill_uniform(projection, 9800u, -2.0f, 2.0f);
+    fill_uniform(qnorm, 9801u, -0.5f, 0.5f);
+    fill_uniform(page_keys, 9802u, -2.0f, 2.0f);
+    round_to_bf16(projection);
+    round_to_bf16(qnorm);
+    const auto bits = encode_bf16(projection), norms = encode_bf16(qnorm);
+    GuardedDeviceBuffer d_projection(projection.size() * 2), d_qn(kDim * 2),
+        d_page_keys(page_keys.size() * 4), d_first(4), d_keep_live(kPages),
+        d_keep_host(kPages);
+    d_projection.copy_from_host(bits.data(), d_projection.bytes());
+    d_qn.copy_from_host(norms.data(), d_qn.bytes());
+    d_page_keys.copy_from_host(page_keys.data(), d_page_keys.bytes());
+    Tensor t_projection(d_projection.data(), DType::BF16, {kProjection, kTokens});
+    Tensor t_qn(d_qn.data(), DType::BF16, {kDim});
+    Tensor t_page_keys(d_page_keys.data(), DType::FP32, {kDim, kPages});
+    Tensor t_first(d_first.data(), DType::I32, {1});
+    const ops::QsaIndexerWeights weights{&t_qn, nullptr};
+    WorkspaceArena workspace(1u << 20);
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    auto* const keep_live = static_cast<std::uint8_t*>(d_keep_live.data());
+    auto* const keep_host = static_cast<std::uint8_t*>(d_keep_host.data());
+    const auto live = [&] {
+        ops::qsa_indexer_page_select(t_projection, t_first, weights, kEps, {}, t_page_keys,
+                                     workspace, keep_live, kKeep, stream, archive, 0, true,
+                                     window, true);
+    };
+    int first = 10000;
+    d_first.copy_from_host(&first, 4);
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    live();
+    cudaGraph_t captured = nullptr;
+    CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
+    cudaGraphExec_t graph = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&graph, captured, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphDestroy(captured));
+    int failures = 0;
+    for (const int position : {1000, 3000, 10000, 30000, 70000, 90000}) {
+        d_first.copy_from_host(&position, 4);
+        const int used     = (position + kTokens + 63) / 64;
+        const int boundary = window.first_recent_page(used);
+        const int held     = boundary - archive.first_held(boundary);
+        const int expected_keep = std::min(held, std::max(64, held / 4));
+        CUDA_CHECK(cudaGraphLaunch(graph, stream));
+        if (expected_keep < held) {
+            ops::qsa_indexer_page_select(t_projection, t_first, weights, kEps, {}, t_page_keys,
+                                         workspace, keep_host, expected_keep, stream, archive,
+                                         boundary, true, window, false);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto live_mask = from_device<std::uint8_t>(d_keep_live.data(), kPages);
+        if (expected_keep < held) {
+            const auto host_mask = from_device<std::uint8_t>(d_keep_host.data(), kPages);
+            if (live_mask != host_mask) {
+                std::cerr << "qsa live page select: mask differs from host boundary at position "
+                          << position << '\n';
+                ++failures;
+            }
+        } else {
+            for (int p = 0; p < kPages; ++p) {
+                const bool want = archive.absolute_page(p, boundary) >= 0;
+                if ((live_mask[p] != 0) != want) {
+                    std::cerr << "qsa live page select: small held mask p=" << p
+                              << " position=" << position << '\n';
+                    ++failures;
+                    break;
+                }
+            }
+        }
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(graph));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    for (auto* buffer : {&d_projection, &d_qn, &d_page_keys, &d_first, &d_keep_live, &d_keep_host}) {
+        failures += buffer->verify_guards("qsa live page select");
+    }
+    return failures;
+}
+
+// Short multi-token appends (2..8 tokens): the fused pool+tail kernel reads the committed tail and
+// writes a separate scratch tail in one launch; both the pooled keys and the copied/updated tail
+// must match the oracle at every chunk boundary.
+int small_append_case() {
+    constexpr int kCapacity = 8;
+    const std::vector<int> chunks{3, 5, 4, 2, 8, 3, 3};
+    int length = 0;
+    for (const int count : chunks) length += count;
+    Sequence seq{length, std::vector<float>(std::size_t(length) * kProjection),
+                 std::vector<float>(kDim), std::vector<float>(kDim)};
+    fill_uniform(seq.projection, 9900u, -2.0f, 2.0f);
+    fill_uniform(seq.query_norm, 9901u, -0.5f, 0.5f);
+    fill_uniform(seq.key_norm, 9902u, -0.5f, 0.5f);
+    round_to_bf16(seq.projection);
+    round_to_bf16(seq.query_norm);
+    round_to_bf16(seq.key_norm);
+    const auto pbits = encode_bf16(seq.projection), qn = encode_bf16(seq.query_norm),
+               kn = encode_bf16(seq.key_norm);
+    GuardedDeviceBuffer d_projection(pbits.size() * 2), d_qn(qn.size() * 2), d_kn(kn.size() * 2),
+        d_pooled(std::size_t(kCapacity) * kDim * 4), d_state(kDim * 3 * 4),
+        d_scratch(kDim * 3 * 4), d_first(4);
+    d_projection.copy_from_host(pbits.data(), d_projection.bytes());
+    d_qn.copy_from_host(qn.data(), d_qn.bytes());
+    d_kn.copy_from_host(kn.data(), d_kn.bytes());
+    CUDA_CHECK(cudaMemset(d_state.data(), 0, d_state.bytes()));
+    CUDA_CHECK(cudaMemset(d_scratch.data(), 0x5a, d_scratch.bytes()));
+    Tensor t_qn(d_qn.data(), DType::BF16, {kDim}), t_kn(d_kn.data(), DType::BF16, {kDim});
+    Tensor t_pooled(d_pooled.data(), DType::FP32, {kDim, kCapacity});
+    Tensor t_state(d_state.data(), DType::FP32, {kDim, 3});
+    Tensor t_scratch(d_scratch.data(), DType::FP32, {kDim, 3});
+    const Tensor t_first(d_first.data(), DType::I32, {1});
+    const ops::QsaIndexerWeights weights{&t_qn, &t_kn, seq.unit_offset};
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::vector<float> expected_tail(kDim * 3, 0.0f);
+    int failures = 0, begin = 0;
+    for (const int count : chunks) {
+        d_first.copy_from_host(&begin, 4);
+        Tensor t_projection(static_cast<std::uint16_t*>(d_projection.data()) +
+                                std::size_t(begin) * kProjection,
+                            DType::BF16, {kProjection, count});
+        ops::qsa_indexer_append(t_projection, t_first, weights, kEps, {}, t_pooled, t_state, stream,
+                                {}, &t_scratch);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int last  = begin + count - 1;
+        const int start = (last + 1) / 4 * 4;
+        for (int position = std::max(start, begin); position <= last; ++position) {
+            const int slot = position % 4;
+            for (int d = 0; d < kDim; ++d) {
+                expected_tail[slot * kDim + d] =
+                    seq.projection[std::size_t(position) * kProjection + kHeads * kDim + d];
+            }
+        }
+        const auto got_tail = from_device<float>(d_scratch.data(), kDim * 3);
+        if (got_tail != expected_tail) {
+            std::cerr << "qsa small append: tail differs at begin=" << begin
+                      << " count=" << count << '\n';
+            ++failures;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_state.data(), d_scratch.data(), d_state.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        begin += count;
+    }
+    const int complete = begin / 4;
+    const auto got = from_device<float>(d_pooled.data(), std::size_t(complete) * kDim);
+    std::vector<double> expected;
+    for (int b = 0; b < complete; ++b) {
+        const auto one = pooled_oracle(seq, b, {});
+        expected.insert(expected.end(), one.begin(), one.end());
+    }
+    failures += verify_pointwise("qsa small append pooled keys", std::vector<double>(got.begin(), got.end()),
+                                 expected, {2e-5, 2e-5});
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    for (auto* buffer : {&d_projection, &d_qn, &d_kn, &d_pooled, &d_state, &d_scratch, &d_first}) {
+        failures += buffer->verify_guards("qsa small append");
+    }
+    return failures;
+}
+
 int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
                    int workspace_tokens = 0, std::size_t key_bytes = 0) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
@@ -527,6 +820,9 @@ int main() {
         return 77;
     }
     int failures = recall_batch_case();
+    failures += active_compact_case();
+    failures += live_page_select_case();
+    failures += small_append_case();
     failures += run(8100u);
     failures += run(8101u, {}, true);
     // Scalar below 64 tokens (80 on an A100), narrow and wide SIMT tiles or the A100's tensor tile

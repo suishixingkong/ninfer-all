@@ -65,7 +65,7 @@ struct QsaIndexerWeights {
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         Tensor& pooled, Tensor& tail, cudaStream_t stream,
-                        KvWindow window = {});
+                        KvWindow window = {}, Tensor* tail_out = nullptr);
 
 // The workspace of any qsa_indexer_select call of at most `tokens` queries over `capacity` blocks
 // with the same `key_bytes`.
@@ -137,7 +137,8 @@ void qsa_indexer_page_select(const Tensor& projection, const Tensor& first_posit
                              const Tensor& page_keys, WorkspaceArena& workspace,
                              std::uint8_t* page_keep, std::int32_t keep, cudaStream_t stream,
                              KvArchive archive = {}, std::int32_t boundary = 0,
-                             bool exact = false);
+                             bool exact = false, KvWindow window = {},
+                             bool live_boundary = false, std::int32_t live_min_keep = 64);
 // The pool's own page shortlist (docs §12.26), the same coarse form over the rows a windowed
 // selection scores: a mean key a page of the capability pool -- the window's ring pages, then the
 // recalled archive pages at their slots -- in one index space where a row's page is
@@ -169,6 +170,13 @@ void qsa_indexer_pool_page_select(const Tensor& projection, const Tensor& first_
 void qsa_indexer_pool_active_mask(std::int32_t pages, std::int32_t ring_pages,
                                   std::int32_t active_ring_pages, KvWindow window, KvArchive archive,
                                   std::int32_t boundary, const std::int32_t* block_table,
+                                  std::uint8_t* page_keep, cudaStream_t stream);
+// The graph-safe form: `first_position` is the device I32 word a captured call reads at replay, and
+// `tokens` is the call's fixed token count. It derives the written ring prefix and archive boundary
+// on the device, then marks the same active pages as the host-driven form.
+void qsa_indexer_pool_active_mask(const Tensor& first_position, std::int32_t tokens,
+                                  std::int32_t pages, std::int32_t ring_pages, KvWindow window,
+                                  KvArchive archive, const std::int32_t* block_table,
                                   std::uint8_t* page_keep, cudaStream_t stream);
 
 // One pool page's coarse key, for a caller that keeps the pool's keys across calls: the mean of the
