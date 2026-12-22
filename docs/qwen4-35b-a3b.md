@@ -1169,3 +1169,58 @@ the tier's predicted gain threshold. On the 8K / budget 32768 / recall 32768 / a
 benchmark (rk4v4) slim decode rose from 79.5 to 97.7–98.1 tok/s against full's 99.1, with the same
 7080 slots, output bytes and MTP acceptance. Details and measurements: `docs/maintainer/qwen4-kvmem.md`
 §12.42–§12.43.
+
+## Volta hyper-connection wide GEMM (2026-12-22)
+
+On Volta, wide hyper-connection reads (`tokens > 8`) no longer send BF16 operands to cuBLAS's
+SIMT fallback: the BF16 activations (with Q8_0 weights first decoded to BF16 as before) are
+converted to FP16, multiplied by the FP16 tensor-core cuBLAS route with FP32 accumulation, and
+out-of-range terms are added back from the original BF16 operands. The inject rows remain on the
+FP32 GEMV. `NINFER_HC_FP16=0` restores the old BF16 cuBLAS route. On the V100 8K
+budget/recall 32768, archive 393216, rk4v4, full-host benchmark this raised prefill from 2.37k to
+2.77k tok/s (+16.6%, 3 alternating runs per arm); the 128-token run kept decode within 1%
+(102.3 to 101.3 tok/s) while 65K prompt prefill rose 2.26k to 2.60k. Short 32-token prose changes
+its wording (MTP acceptance 40.5% to 35.6%, decode 98.8 to 92.2 tok/s on that phrase), and the
+128-token greedy output also differs in bytes although its decode kernel is unchanged. Details and
+the operator oracle evidence are in `docs/maintainer/qwen4-kvmem.md` §12.44.
+
+## Active-page compact verify/decode on V100 (2026-12-22)
+
+The QSA selection of a captured verification or decode step now derives the written ring prefix and
+archive boundary from the device first-position word and scores only active pages in a fixed
+compact row domain (about 1/6.3 of the full pool-plus-archive domain in the 8K benchmark). Unused
+compact tail rows are filled in parallel and the page prefix uses a warp scan in the shortlist map
+kernel. `NINFER_ACTIVE_COMPACT=0` restores the full-domain path. On the V100 8K rk4v4 full-host
+benchmark, compact decode rose from 91.8 to 95.43 tok/s (+3.96%, 3 alternating runs per arm) at
+32 tokens, then to 96.10 tok/s (+4.51% over 91.95, 2 runs per arm) after the warp scan; 128-token
+decode rose from 102.6 to 107.15 tok/s (+4.4%), with identical greedy output hashes in both arms; plain decode
+(`--spec none`) rose 2.6%, and the 65K prompt smoke rose 3.4% with the same output. Prefill is
+unchanged. Details and the captured-graph unit test are in `docs/maintainer/qwen4-kvmem.md` §12.45.
+Captured archive pass-1 shortlists now derive their eviction boundary from the device first-position
+word and apply the dynamic archive keep count on device, so a graph first captured after archive
+eviction begins keeps considering newly held pages as it replays. The live page-mask graph test and
+the 4K-window smoke are recorded in §12.47.
+
+Short multi-token QSA appends (2 to 8 tokens, the verification width) now run pool + tail in one
+launch with separate committed-tail input and scratch-tail output, removing the per-layer D2D
+tail copy and one kernel launch. On the V100 8K ABBA benchmark (`NINFER_QSA_APPEND_FUSED=0` as
+base), decode rose from 96.15 to 97.30 tok/s (+1.20%) with identical greedy output; details and the
+short-append oracle test are in `docs/maintainer/qwen4-kvmem.md` §12.49.
+
+In verification graphs, each GDN layer's qkv projection now writes directly into that layer's
+replay-record conv row, and convolution reads it from there, removing the intermediate plane and
+D2D copy. In the 8K node profile this (together with the short append fusion) cut graph-internal
+memcpy nodes from 880 to 120 with unchanged output; details are in
+`docs/maintainer/qwen4-kvmem.md` §12.50.
+
+Compact verify selection now skips wholly unreadable tail pages: score CTAs past the active
+`row_map` prefix exit before query preparation, and split-select parts with no readable rows skip
+key staging/radix while still counting toward completion. On the V100 8K profile this cut
+`qsa_score_kernel` 13.44→11.34ms and `qsa_split_select_kernel` 10.66→8.87ms, with decode at
+98.0 tok/s in a confirmation run and unchanged output `4DB35FCF8B44DD8A`; see §12.51.
+
+The shared expert's Q8_0 dequant-once dense route is **enabled by default** on Volta wide prompts
+after real-model PPL/needle evaluation (PPL slightly lower or equal, needle identical);
+`NINFER_SHARED_DENSE=0` restores the original MoE matrix path and its output. Dense raised 8K
+prefill 2.77k→2.83k but changes the output/MTP trajectory (`4DB35FCF…`→`50426FC5…`, with the
+128-token decode regression documented in §12.52); use `=0` when that tradeoff is unwanted.
