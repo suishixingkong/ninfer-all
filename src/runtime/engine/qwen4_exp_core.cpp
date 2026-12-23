@@ -2135,8 +2135,19 @@ struct Qwen4ExpCore::Impl {
         if (reuse_prefixes && r.reusable) {
             if (r.prefilled < r.anchor_at) { until = r.anchor_at; }
             after = until;
+            // Without prompt spans a forward cannot keep a frontier's state and cross it in one
+            // pass; the host/disk experts then copy their uncached experts once for each extra
+            // tiny pass.  The heuristic message checkpoint is the only frontier here for an
+            // ordinary chat prompt, so honoring it splits a 2048-token chunk into two wide passes
+            // (measured ~0.7 s on V100 for an 8K prompt).  Keep the turn-closure anchor snapshot
+            // (prefix reuse still works at the template's closure), and only keep mid-message
+            // frontiers when prompt spans can carry across them or the caller declared more.
+            const bool spans = executor.narrow_prompt_tokens() != 0;
             for (std::size_t i = 0; i < r.shared_at.size(); ++i) {
                 if (r.shared_at[i] > r.prefilled) {
+                    if (!spans && r.shared_at.size() == 1 && r.shared_at[i] == r.checkpoint_at) {
+                        continue;
+                    }
                     frontier = r.shared_at[i];
                     if (i + 1 < r.shared_at.size()) { after = std::min(after, r.shared_at[i + 1]); }
                     break;
