@@ -2603,8 +2603,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const char* artifact_pat
              options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value &&
              !(options.kv_cache == KvCacheStorage::Bf16Packed &&
                artifact_given && artifact_path != nullptr &&
-               runtime::is_qwen4_exp_artifact(artifact_path)))) {
-            throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 (Qwen4 also bf16p) generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+               runtime::is_qwen4_exp_artifact(artifact_path)) &&
+            !(options.kv_cache == KvCacheStorage::Float16 &&
+              artifact_given && artifact_path != nullptr &&
+              runtime::is_qwen4_exp_artifact(artifact_path)))) {
+            throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 (Qwen4 also bf16p/fp16) generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
                 "and exclusive ownership of history caching");
         }
         try {

@@ -612,10 +612,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
              options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
              options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
              options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value &&
-             !(options.kv_cache == KvCacheStorage::Bf16Packed &&
+             !((options.kv_cache == KvCacheStorage::Bf16Packed || options.kv_cache == KvCacheStorage::Float16) &&
                is_qwen4_exp_artifact(options.artifact_path)))) {
             throw std::invalid_argument("KVMem requires explicit B+R page-aligned "
-                "capacity per lane, nonzero global H, aligned prefill <= R, BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 (Qwen4 also bf16p), 1..8 text or Vision lanes (overlay on one GPU), ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+                "capacity per lane, nonzero global H, aligned prefill <= R, BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 (Qwen4 also bf16p/fp16), 1..8 text or Vision lanes (overlay on one GPU), ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
                 "and disabled prefix cache");
         }
     }
