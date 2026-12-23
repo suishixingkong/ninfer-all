@@ -2818,3 +2818,295 @@ out of memory`（WDDM 下 pinned host 映射到 GPU 地址空间，与 393216 ar
 - shortlist auto/off 对性能影响很小（多数在 1–2% 内），rk4v4 的 decode 在 off 略高。
 - 输出 SHA 未采集：请求使用 thinking 模板，`max_tokens=32` 全被 reasoning 消耗，
   `choices[0].message.content` 为空；MTP 接受率可作为轨迹差异的代理指标。
+
+### 12.59 slim bf16p 的性能归因：按需分配 host archive、warp 协作解码（2026-12-22）
+
+§12.57 的矩阵里 slim bf16p 的 prefill 只有 1.46k tok/s（fp8 2.27k、rk4v4 2.37k），
+decode 也低约 8%。本机同构建（V100-SXM2-16GB、WDDM、CUDA 12.8、HEAD
+`e51936f87` + 本轮到 paged archive / sparse attention 改动、shared dense 默认开）
+复现与归因如下。
+
+**归因（CLI，8K prompt 8090 tokens，slim auto，budget/recall 32768，archive 393216，
+DFlash2 3 drafts，max-new 32，route profile）：**
+
+- 原状 bf16p：prefill **1.65k**、decode **70.2**、MTP 23.3%、slots 6560、
+  `ngram stalls 41 (2023.24 ms)`、`generate text prefill 4.9s`。
+  同负载 rk4v4：prefill **2.83k**、decode 90.2、MTP 35.6%、slots 7080、
+  `ngram stalls 31 (13.47 ms)`、prefill 2.9s。
+- 只把 archive 容量降到 65536（budget/recall 不变）：bf16p prefill **2.81k**、
+  `ngram stalls 0.17 ms`、slots 6960、state 1668→1218 MiB、expert cache 8054→8509 MiB。
+  `full archive=65536` 2.81k；`slim budget=recall=8192, archive=65536`：
+  prefill 2.83k、decode 76.0、slots 7560、state 451 MiB。**bf16p 算子本身并不比其它
+  格式慢 38%**：prefill 的约 2.0s 停顿与 n-gram 行读取的磁盘 stall 精确对应。
+- 机制：n-gram 表是 40.96 GB 的 mmap 文件（`row cache 0`），Windows 默认为
+  `--ngram-io mmap`，行读取依赖系统 page cache。bf16p D256 行占 392 B，393216 positions
+  的 archive 在启动时为每个 sparse layer pin 下共 **5880 MiB** host 内存（rk4v4 2100 MiB、
+  fp8 3870 MiB、nvfp4 2160 MiB）；slim 模式的 cold expert pinned 池再叠加在其上，
+  把 n-gram 表挤出 page cache，prefill 每 chunk/每层读 PLE 行时反复落盘。另 archive
+  的 device 索引键（`state.pooled` 的 archive 半区、`page_keys`、shortlist 状态）随
+  archive 容量常驻，bf16p state 比 fp8 多 346 MiB、比 rk4v4 多 650 MiB，expert slots
+  少约 320（spec）或 520（no-spec）；这与 bf16p 行宽更大一致，不是单独的 kernel 缺陷。
+- `ninfer_benches ninfer_kv_cache_append_bench`（d256-kv2，eager/warm，新增 bf16p 选项）：
+  bf16p append T=1/4/32 约 23.6 µs（launch 主导），T=2048 为 37.9 µs（fp8 36.9 µs）；
+  append encode 不是 prefill/decode 的瓶颈。
+
+**改动：**
+
+1. `src/models/qwen4_exp/executor.cpp`：`LayerState::archive` 的 pinned host 平面改为
+   按需分配 `ensure_archive()`，仅在 `archive_evicted` 第一次有页面真正离开 window
+   （`gone` 非空）时分配该 layer 的 archive 平面并 pin；startup 只保留逻辑容量计入
+   `memory.kv_archive_bytes` 与日志。8K prompt（< budget 32768）全程不分配，长上下文在
+   首次 eviction 时分配并照常写入/召回。`NINFER_ARCHIVE_EAGER=1` 保留启动期全量分配，
+   作为同构建 A/B 回退开关。非 attention（GDN）`LayerState` 没有 `archive_page`，
+   `archive_evicted`/`report_archive` 以 `archive_page.empty()` 早退。
+2. `src/ops/sparse_attention/sparse_attention.cu`：bf16p scalar（Volta prompt/split）与
+   tensor-core `stage` 路径原先每线程调用 `bf16p_decode8(..., c)`，遇到 escape 行的
+   chunk c 要重新扫前面所有 nibble 并重读 side record；scalar 循环的 `c` 本来就是 lane，
+   改为整 warp 协作 `bf16p_load_chunk(..., lane)`（`bf16p_decode_regs` + `bf16p_patch`
+   的 warp scan），输出位级不变。`tests/ops/test_sparse_attention.cpp` 新增 bf16p
+   带 exponent escape 与零行的 split/whole-list、group 8/12 用例；测试 PASS。
+3. `bench/ops/kv_cache_append_bench.cu` 补齐 `--kv-dtype bf16p` 及默认 all 列表。
+
+**验证结果：**
+
+- 同构建 8K CLI slim bf16p auto，`NINFER_ARCHIVE_EAGER=1`(base) vs lazy(new) ABBA：
+  prefill 1.66k/1.66k → **2.69k/2.79k**（均值 +65%）；decode 70.7/68.5 → 71.2/73.1
+  （均值 +3.7%）；MTP 均 23.3%、slots 均 6560、输出 SHA 均 `7473EC10669C84E9`。
+  `ngram stalls` 2023 ms → 0.16 ms，engine ready 32.3 s → 约 21 s。
+- 最终构建 `--spec none`（去除 MTP 轨迹差异）8K slim auto：
+  bf16p **2.84k/70.9**（slots 7080）；fp8 2.88k/69.2（7400）；rk4v4 2.91k/66.9（7600）；
+  nvfp4 2.92k/70.4（7600）。原始 decode 已与各格式同档，prefill 差距收窄到 1.4–2.8%。
+- 65K prompt（68347 tokens，跨 window）：lazy prefill **2.35k**、decode 44.1、
+  MTP 6.7%、SHA `4D5E336C9A3CB5B4`、stalls 0.93 ms；eager 对照 prefill 2.06k、decode43.3、
+  同 SHA/同 MTP；lazy 首次 eviction 分配正确且比启动期 pin 更快（startup 21.6s vs30.3s，
+  wall54.0s vs66.9s）。
+- 最终构建 `ninfer-serve` 默认矩阵（thinking 模板，prompt 8195，max32，shared dense 默认开；
+  每个组合独立启动）：
+
+| KV | shortlist | prefill tok/s | decode tok/s | MTP 接受 | state/cache MiB |
+|---|---|---:|---:|---:|---:|
+| bf16p | auto | 2227 | 92.4 | 50.0% | 1668 / 7957 |
+| bf16p | off | 2301 | 96.0 | 50.0% | 1635 / 8044 |
+| fp8 | auto | 2349 | 119.6 | 77.8% | 1322 / 8340 |
+| rk4v4 | auto | 2417 | 110.4 | 60.6% | 1018 / 8643 |
+| nvfp4 | auto | 2406 | 93.0 | 40.5% | 1028 / 8574 |
+
+  用户原矩阵条件（`NINFER_SHARED_DENSE=0`）下的同构建复测：bf16p auto
+  **2261/84.5**（原 1460/86.5）、off **2270/89.5**（原 1470/87.7），MTP 40.5%；
+  fp8 auto 2280/94.0、rk4v4 auto 2339/111.3、nvfp4 auto 2366/95.2。
+  即 bf16p prefill 已从低 38% 恢复到与 fp8 相差 <1%、与最快的 nvfp4 相差约4.4%
+  （主要剩 bf16p 行宽→少 320~520 个 expert slots 的容量差）；同 MTP 的 serve decode
+  仍比 fp8/nvfp4 低约6–10%，而 `--spec none` 原始 decode 持平，说明差距集中在
+  MTP verify 路径（更多路由/更少 slots），不在单 token decode 内核；不通过改变输出轨迹
+  来提高接受率。长上下文首次 eviction 的分配成本为一次 5.88 GB pin，已由 65K
+  lazy/eager 对照量化，lazy 仍然更快。
+
+隔离验证 slots 的影响：把 serve 的 bf16p 配置临时缩为 budget/recall 16384、archive 65536
+（只为诊断，不改变默认参数），state 1668→706 MiB、expert cache 7957→8899 MiB，在
+`NINFER_SHARED_DENSE=0` 且 MTP 同样 17/42 (40.5%) 时 decode 由 84.5 升到 **98.0 tok/s**。
+因此剩余 speculate decode 差距主要由 bf16p 行宽带来的 device state/expert slots 容量差
+决定；在不改变固定预算或输出质量的前提下，本轮不通过缩小 KV window/recall 来换取数字。
+
+
+### 12.60 Qwen4 KV dtype PPL 质量测试与最终性能/质量汇总（2026-12-23）
+
+对 §12.57/§12.59 同一 Qwen4-35B-A3B 产物（IQ3_S + DFlash2，host experts，route profile）做 KV dtype 的 PPL 质量测试，
+使用重新链接到当前 runtime 的 `ninfer-perplexity`（HEAD `e51936f87-dirty` 加本轮到 sparse attention 改动，
+shared dense 默认开启），全部为独立启动、`--expert-residency host --device 0`。质量协议固定：
+`--context 2048 --stride 1024`（滑窗、截断上下文 causal PPL，自然对数 mean NLL，再取 exp）。
+
+| KV | arxiv/00 PPL（65,017 tok） | Δ vs bf16 | zhwiki/00 PPL（65,476 tok） | Δ vs bf16 |
+|---|---:|---:|---:|---:|
+| bf16 | 7.282548 | baseline | 11.621564 | baseline |
+| bf16p | 7.282548 | 0.000% | 11.621564 | 0.000% |
+| fp8 | 7.288254 | +0.078% | 11.618057 | −0.030% |
+| rk8v4 | 7.290955 | +0.115% | 11.635441 | +0.119% |
+| rk4v4 | 7.292736 | +0.140% | 11.645590 | +0.207% |
+| nvfp4 | 7.295584 | +0.179% | 11.676497 | +0.473% |
+
+说明：语料为 held-out `eval/corpora/perplexity-heldout-2026-09` 的 `data/arxiv/00.txt` 与 `data/wikipedia_zh/00.txt`；
+bf16p 两语料与 bf16 逐位等价（PPL 到显示精度完全相同），fp8/rk8v4/rk4v4/nvfp4 均为有损格式，arxiv 上增幅
+0.078–0.179%，中文 wiki 上 fp8 略低于 bf16（−0.030%，属单语料 PPL 噪声/分布差异），量化后最大增幅 nvfp4 +0.473%。
+PPL 仅代表语言建模似然质量，不等于生成/检索质量全矩阵（未做新的 needle/PPL 下游任务评测）。
+原始报告：`perf-run/kv-quality/primary_{bf16,bf16p,fp8,rk8v4,rk4v4,nvfp4}_0/report.json`、
+`perf-run/kv-quality/zh_{...}_0/report.json`；汇总 `perf-run/kv-quality/summary.tsv`；脚本 `run_ppl.ps1`、`summarize_all.py`。
+
+**最终性能 × 质量汇总**（同一表格 `perf-run/kv-quality/final_perf_quality_summary.tsv`，以 TSV 为准）：
+
+原矩阵（§12.57，用户原始性能矩阵，thinking 模板、8K prompt 8195 tokens、max_tokens 32、DFlash2 3；
+full bf16p/nvfp8/rk8v4 启动失败按要求忽略）：
+
+| mode | KV | shortlist | prefill tok/s | decode tok/s | MTP | 命中率 | arxiv PPL | zh PPL |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| full | rk4v4 | auto/off | 2360 / 2340 | 115.8 / 116.4 | 60.6% | 85.9 / 86.1% | 7.292736 | 11.645590 |
+| full | nvfp4 | auto/off | 2330 / 2390 | 93.8 / 98.0 | 40.5% | 85.4 / 85.7% | 7.295584 | 11.676497 |
+| slim | bf16p | auto/off | 1460 / 1470 | 86.5 / 87.7 | 40.5% | 97.7 / 97.9% | 7.282548 | 11.621564 |
+| slim | fp8 (nvfp8) | auto/off | 2268 / 2259 | 94.4 / 94.3 | 40.5% | 98.3% | 7.288254 | 11.618057 |
+| slim | rk8v4 | auto/off | 2310 / 2340 | 93.9 / 93.7 | 40.5% | 98.4% | 7.290955 | 11.635441 |
+| slim | rk4v4 | auto/off | 2370 / 2360 | 112.4 / 115.8 | 60.6% | 98.6% | 7.292736 | 11.645590 |
+| slim | nvfp4 | auto/off | 2330 / 2350 | 93.2 / 95.7 | 40.5% | 98.5% | 7.295584 | 11.676497 |
+
+同一产物优化后（§12.59，lazy archive + warp 协作解码；`ninfer-serve` 默认 shared dense 开；
+`NINFER_SHARED_DENSE=0` 复现原矩阵条件）。PPL 与性能格式一一对应，shared dense 只影响性能/生成轨迹、不改 KV 格式的 PPL 表。
+
+| 构建/条件 | KV | shortlist | prefill tok/s | decode tok/s | MTP | arxiv PPL | zh PPL |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 优化默认 | bf16p | auto / off | 2227 / 2301 | 92.4 / 96.0 | 50.0% | 7.282548 | 11.621564 |
+| 优化默认 | fp8 | auto | 2349 | 119.6 | 77.8% | 7.288254 | 11.618057 |
+| 优化默认 | nvfp4 | auto | 2406 | 93.0 | 40.5% | 7.295584 | 11.676497 |
+| 优化默认 | rk4v4 | auto | 2417 | 110.4 | 60.6% | 7.292736 | 11.645590 |
+| 优化 `SHARED_DENSE=0` | bf16p | auto / off | 2261 / 2270 | 84.5 / 89.4 | 40.5% | 7.282548 | 11.621564 |
+| 优化 `SHARED_DENSE=0` | fp8 | auto | 2280 | 94.0 | 40.5% | 7.288254 | 11.618057 |
+| 优化 `SHARED_DENSE=0` | nvfp4 | auto | 2366 | 95.2 | 40.5% | 7.295584 | 11.676497 |
+| 优化 `SHARED_DENSE=0` | rk4v4 | auto | 2339 | 111.2 | 60.6% | 7.292736 | 11.645590 |
+
+结论：
+- 质量：bf16p 与 bf16 完全等价（两份语料 PPL 逐位一致）；有损量化格式的 PPL 增幅排序
+  arxiv: fp8 < rk8v4 < rk4v4 < nvfp4；zh: fp8 < rk8v4 < rk4v4 < nvfp4（nvfp4 最大 +0.473%）。
+- 性能：原矩阵 slim bf16p prefill 为 1460/1470 tok/s（§12.59 已定位为 host archive pin 导致 ngram
+  page-cache 饥饿），优化后同格式 2227/2301 tok/s（默认 shared dense）或 2261/2270（原矩阵条件），
+  与 fp8 同档、仅低于最快 rk4v4 约 6–7%；bf16p raw decode 已与各格式持平，原生推测 decode 差异
+  来自 MTP 接受率轨迹（bf16p 40.5–50.0% vs fp8 77.8% / rk4v4 60.6%），非 KV 算子变慢。
+- 取舍建议：要无损/建模质量等同 bf16 → `bf16p`；要极致压缩（约 1/3.7 体积）且可接受 PPL +0.12~0.47%
+  → `rk4v4`（速度最好、中文 PPL +0.207%）或 `nvfp4`（体积最小、PPL +0.179/+0.473%）；`fp8` 质量最接近
+  bf16（−0.03~+0.078%）但体积压缩有限；`rk8v4` 居中。所有有损量化建议按任务做质量门。
+
+
+### 12.61 Qwen4 KVMem 支持 native FP16 KV（研究、实现与验证，2026-12-23）
+
+**研究结论**：Qwen4 executor 已具备完整的 FP16 KV 基础：
+- `paged_kv_storage_layout(Float16,D256)` 为 FP16 K/V 各 512 B/行、无 scale；
+- `kv_input_type()` 对 Float16 输出 `DType::FP32`，QSA key/value projection 以 FP32 写临时平面，`kv_cache_append` 在 append 时一次 FP32→FP16 RNE 到 cache（`kv_cache_append.h`/`launch.cu:116`）；
+- sparse attention 对 Float16 直接 stage/消费 FP16 tile（`TileElement<Float16>=__half`，不走 Hadamard，FP32 累加，输出 BF16）；`rmsnorm`/`rope` 走 FP32 分支；stage cache 走 generic `kv_planes()`；indexer pooled keys 是 FP32（与 KV 存储格式无关，仍按 QSA block budget 压缩池化键，KVMem archive/recall/pool 直接搬运字节平面）。
+因此 KVMem 的 window/archive（已按需 pin 的 pinned host planes）/recall、page shortlist、device compact、单 GPU MTP/DFlash2 graph 均与 bf16p 相同代码，无需新 kernel；此前拒绝 fp16 的唯一限制是 serve_options 与 model_instance 的 KVMem 白名单只给 Qwen4 开了 bf16p。
+
+**改动**（2 处，已保留）：
+- `src/serve/serve_options.cpp`：KVMem 校验增加 `options.kv_cache == Float16 && artifact is Qwen4Exp` 例外（与 Bf16Packed 同级，仅 Qwen4 artifact 可用）；错误提示补 `bf16p/fp16`；
+- `src/runtime/engine/model_instance.cpp`：`validate_options` 同样为 `Float16 && is_qwen4_exp_artifact` 放行 KVMem。
+其他模型仍要求原白名单（FP16 KM 非 Qwen4 产物继续拒绝）。KVMem fp16 的 `--kv-mem`/archive/budget/recall/shortlist 参数与原 bf16p 配置完全兼容。
+
+**验证**（V100-SXM2-16GB、WDDM、CUDA12.8，runtime `e51936f87-dirty` + 本目标改动）：
+- `ninfer-serve` 8K prompt 8195 tokens、slim auto、budget/recall 32768、archive 393216、DFlash2、max_tokens8：startup ready 28.3s，KVMem 日志 `window of 32768 positions`、`archive ... 7680 MiB`、`recall pool 32768`、**prefill 2.20k tok/s、decode 79.8 tok/s、MTP 4/9(44.4%)**；`capacity | KV 524,288 tokens, fp16, explicit`。8K prompt 8195 tokens、max_tokens=8 的 serve fp16+KVMem 结果：prefill 2.20k / decode 79.8 / MTP 4/9(44.4%)；与 bf16 的差异主要来自 fp16 舍入后的 MTP 概率轨迹（见下文同协议对照）。同协议 bf16 KVMem 对照（同 prompt、max-new 8、budget/recall 32768、archive 393216、slim auto）：prefill 2.81k、decode 81.4、MTP 66.7%、slots 6360、hits 97.3%、输出 SHA 同 `07544D4130EA53B6`；fp16 为 prefill 2.82k、decode 64.2、MTP 33.3%、slots 6360、hits 97.3%，输出文本一致，MTP 差异来自 fp16 KV 舍入改变草稿/target 概率与接受率（非速度内核退化）。
+- CLI 8K slim auto（max-new 8）：prefill 2.82k、decode 64.2、MTP 33.3%、slots 6360、hits 97.3%，**无错误**；与 bf16 KVMem 同协议（bf16 8K maxnew8 见 `perf-run/serve-matrix` 的 8195 prompt）对比，slots同为 6360、hits 97.3%，说明 FP16 state 尺寸/archive 逻辑一致。
+- 65K prompt（68,347 tokens）跨 window，prompt 后规划 archive 首次分配到 7680 MiB：`rc=0` elapsed 62.1s，prefill 1.97k/decode 57.2、MTP 5/15(33.3%)、expert slots 6360、hits 92.8%；输出 SHA `CF5AE049455ADC6D`（与 bf16 KVMem 输出 SHA `4D5E336C9A3CB5B4` 不同属数值精度轨迹差）。该次 fp16 出现 ngram stalls 50 (4858.09ms)，但模型运行/归档无错误（ngram page cache 受瞬时压力；可复测）。
+- **KVMem 归档/召回正确性**：`ninfer.exe --kv-dtype fp16` 65K prompt、budget/recall32768、archive393216、slim、dflash2，设 `--kvmem-verify-transfers`，`rc=0` elapsed 65.9s：`held_slots=5250 layers=10 pages_copied=5250 kv_bytes=688128000 key_bytes=43008000 lost_pages=0 keyring_copy=5250 keyring_use=516 keyring_sweep=5250 keyring_checked=11016 keyring_bad=0 kv_copy=10500 kv_use=10320`；说明 fp16 KV 的 ring→host archive D2H、host archive→pool recall D2H/H2D、可读性与 key-ring 对拍全部正常，无 KV 失配。输出 SHA 同时与 bf16 no-spec/`4D5E336C9A3CB5B4` 一致。
+- **Needle**：`tools/kvmem_needle_probe.py`（本仓库 `p4`，用 `perf-run/goal2/kvmem_needle_probe_dense.py`）fp16、context 61440×depth0.10、window32768、archive65536/recall32768、shortlist auto、`--verify`：**HIT**（53161 token prompt、53,229 behind；prefill 2.11k/decode 48.4），`keyring read-back: 7974 checked (copy 3810/use 354/sweep 3810), 0 bad`；证明跨 window FP16 archive 的深召回与 transfer 正确。
+
+**备注/边界**：`NINFER_ARCHIVE_EAGER` 仍默认为 lazy（首次 eviction 才 pin 65536 等 archive）；fp16 不会自动代替 bf16p（bf16p 无损、fp16 有少量溢出/轨迹差异）；KVMem FP16 的 384K archive 在 WDDM host pinned 预算下可与 slim/full 配置按常规 memory guard 选择。后续若需对 fp16 KVMem 加端到端矩阵按默认 5 格式性能矩阵口径另记。
+
+
+### 12.62 Volta 优化续（2026-12-23 round 2）：GDN 调度与 TF32 模拟微调的负结果、权限边界
+
+- **权限与基线**：本会话按非管理员身份运行。`nsys profile` 的 2024.6.2 注入在新构建 b16prof 仅留下 39,481 B report，sqlite 无 `DIAGNOSTIC_EVENT`/`CUPTI_ACTIVITY_KIND_KERNEL`；`ncu` 在 `ninfer_tests.exe` 上报 `ERR_NVGPUCTRPERM`。因此不能据此归因 GDN/sparse 的硬件 stall；管理员权限下的全量 kernel profile 待补。此前 `r10sel2_prof_sum.txt` 历史采集（旧构建）仍可参考：sparse_attention_kernel<8,false,Storage6> 47次/495.3ms，two_stage::chunk_recurrence_kernel<64> 120次/356.9ms，prepare_kernel<true> 27.7ms。
+- **GDN benchmark 基线**（V100，`ninfer_gated_delta_net_bench --chunked-only --breakdown --tokens 1024 --qk-heads 16 --value-heads 32 --warmup 3 --repeat 10`）：默认 chunked route 2.45ms；`NINFER_GDN_TWO_STAGE=1` 1.885ms（prepare 607µs、recurrence 1127µs、output 641µs）。T=2048 two-stage 3.398ms（prepare 1150µs、recurrence 2035µs、output 1257µs）vs default 4.822ms。two-stage recurrence 是 GDN prefill 最大段，适合调度微调/分块但 Volta 无原生 BF16/TF32 MMA。
+- **负实验（已回退）1：GDN recurrence 加载顺序**。`src/ops/linear_attention/gated_delta_net/two_stage/recurrence.cu` 把 k 与 k+8 的 TF32-A ldmatrix 由连续改为在 BF16-A 加载两侧分置（`qa` 提前），重编 runtime 后 8K slim rk4v4 auto（与前次同协议，默认编译）2.82k prefill/91.8 decode、MTP35.6%、SHA50426FC5，和未改前同协议另一测量 2.82k/94.9 的差异在 MTP 单次波动；无稳定收益。第二次重复启动遇 WDDM `cudaMalloc failed ... out of memory`，不作为实验效果。已回退，不改数值或编译结果。
+- **负实验（已回退）2：TF32 模拟层循环展开**。`src/ops/common/pre_sm80.cuh::mma_m16n8k8_tf32` 将 j=0..3 的 `#pragma unroll 1` 改 `#pragma unroll 2`（同 FMA 顺序、只是寄存器/指令重排），`ninfer_benches` 重编后 `NINFER_GDN_TWO_STAGE=1` T=1024：1.667ms vs baseline 1.885ms；其中 state_passing 1113µs vs baseline 1128µs、output 682µs vs 641µs、prepare 762µs vs 607µs（不同 stage 计时不可作直接总和归因，整运行只快/慢内），主要变化在非目标的 stage，无法确认 recurrence 本身净收益；未接入默认，已恢复 `unroll 1`。后续按用户目标，无管理员 profile 时优先评估算法分块/寄存器 accumulator，需独立微基准和 ABBA，不保留未验证数值改动。
+- **Sparse attention 分层**：本轮源码检查确认 Volta `tensor_cores_faster` 对 Group8 全部返回 false；Group8 scalar kernel 每个 `(token,kvhead)` 8 warps、shared query 8×256×4=8192B、keys/values 各 32×258×2=16512B（K/V 共 33024B，总 13632B shared/共49,152 B），而地址步长 258 避免 bank conflict。两段式 query/probability FP16 path尚不适合 Group8（先前独立 WMMA 原型§12.55 慢 1.61–1.79×，因半行、两次 PV 和 shared 76KB OCC1）。本轮未保留 sparse kernel 改动；下一候选：真正的寄存器 accumulator online rescale（不将每组 PV 写回/读 shared）或经微基准验证的跨 query 打包，必须保持 softmax/FMA 语义。
+- **KVMem fp16 支持（已完成，§12.61）**：原生 FP16 KV（512B/行，无 scale）走现有 FP32→FP16 append、FP32 QSA norms/RoPE 和 native FP16 sparse attention；KVMem 长窗/归档/召回/needle 正确性已验证（8K/65K verify transfers/needle61440 HIT，keyring 0 bad）。保留改动 `src/serve/serve_options.cpp`、`src/runtime/engine/model_instance.cpp`；其余仅为早前保留的 lazy archive、bf16p warp 协作解码及测试/文档。
+
+
+### 12.63 问答复核：BF16/FP16 同参数 prefill、KVMem 上下文与专家槽位、非 Qwen4 的 FP16 边界（2026-12-23）
+
+**BF16 是否比其它 KV type（含 FP16）prefill 快很多？** 同构建复核：不是。CLI 8K（prompt_8k 8090 tokens，slim auto，budget/recall 32768、archive 393216、shortlist auto、DFlash2 3 drafts、max-new 8，单变量 `--kv-dtype`）prefill：bf16 **2.81k**、fp16 **2.84k**、bf16p 2.82k、fp8 2.84k、rk4v4 2.83k、nvfp4 2.83k tok/s（各 ±0.02k 波动，decode 的差异是 MTP 接受轨迹不同，与 prefill 无关）。serve 同参数（cfg_slim_*_kvmem，8195 prompt，max_tokens32，shared dense 默认）bf16 **2257.8** vs fp16 **2257.5** tok/s prefill；decode 84.8 vs106.2、MTP 46.2% vs77.8% 属接受轨迹差异。65K prompt（68347 tokens）ABBA：先跑的 fp16 冷启动 1.96k（ngram stalls 51 次/5009.60 ms），随后 bf16 2.32k（3.53ms）、bf16 2.29k（5.17ms），最后已热的 fp16 2.31k（1.09ms）。即 65K 首跑 FP16 的约 15% prefill 差是 host page cache/ngram 读盘 stall，不是 FP16 KV 算子慢；热态 bf16/fp16 约 2.29–2.32k 持平。源码上 FP16 的 QSA K/V projection 实际写 FP32、norm/rope 分开做（kv_input_type() 对 Float16 返回 FP32，executor.cpp:6769、6840-6885），理论上比 BF16 略多工作；实测大负载差异在噪声内。后来观测到很大差异时先看两次运行是否在同一冷/热 host page cache、同一 prompt tokens/输出长度和 MTP 接受率下。
+
+**KVMem 下最大上下文与显存专家（V100-16GB + 32GiB/WDDM，bf16/fp16）**：artifact `max_position_embeddings=1048576`；`--max-context 1048576` 在 kvmem budget32768/recall32768/archive393216、slim auto 下 bf16/fp16 均启动并完成 8K 推理（rc=0，prefill 2.81k 两者一致）。显存数据相同：state 1977 MiB、workspace 1355 MiB、expert cache 7787 MiB（GPU expert cache 7.60 GiB）、**expert slots 6360**、expert hits 97.3%，window storage 1320 MiB、host archive 7680 MiB。6360 是跨 40 层的总 expert slot 数（模型每层 256 routed experts、top-8；约 159 槽/层，总专家身份 10240），不是 6360 个不同专家。`--max-context` 受活跃历史控制，而 KVMem 开启窗口后 device KV pages/pooled slots 只随 budget/recall/archive 变（executor.cpp:1741-1775）；512K→1M 只增加 block table 约32KiB/序列/rank，故专家槽位不减少。注意当前 archive=393216 只保留384K被淘汰历史，1M 中更早的 token 不在可召回范围；完整1M归档按393216→7680MiB线性约需20,480MiB pinned host，本机32GiB/WDDM放不下，不宜把 max-context=1M 说成“1M全量KV常驻/可召回”。默认配置 max-context=524288 只是保守默认。
+
+**非 Qwen4 的 FP16 KVMem 为什么不能用、能不能开？**
+- `with_family_attention`（engine.cpp:144-153）规定 `--kv-dtype fp16` 仅适用于 Qwen4ExpForCausalLM、dense Qwen4ForCausalLM、Gemma4、Flint、Inkling2 等 own-family；Qwen3.5 Program（generic ModelInstance，即多数非Qwen4模型）attention 固定读 BF16，连 FP16 KV 本身都不接受，不只是 KVMem 白名单问题。
+- 非 Qwen4 中真正有 KVMem 的常用路径是 Qwen3.5 Program（其 KVMem storage 支持 BFloat16/INT8/FP8/NVFP4/K8V4/RK 系列，`kvmem_window.cpp:180-198` 不包含 Float16；attention 固定 BF16）。要给这类模型启用 FP16 KVMem，需要在 Program 的 KVMem 页格式/写入/attention/索引器/归档快照与图捕获整链新增原生 Float16 支持并做 oracle+性能（或只把 FP16 append 时转 BF16 存，但那是 BF16 存储，没有 FP16 KV 带宽/容量收益）。
+- Gemma4 支持正常 FP16 KV cache 但 engine.cpp:702 明确 `KVMem is not supported for gemma4`；Flint/Inkling2/Hy4-Flash/DeepSeek-V4.1 是独立 core，没有 KVMem 的窗口/归档/召回实现（DeepSeek-V4.1 core 另外拒绝 FP16）。因此不能只放宽 `serve_options.cpp`/`model_instance.cpp` 的 KVMem 白名单：那只会让参数被接受但模型没有对应执行路径。当前只有 Qwen4Exp/Qwen4 dense 的 Qwen4 executor 同时具备 FP16 KV 原生路径和完整 KVMem（本次已放行并验证）。
+
+
+### 12.64 管理员权限 NCU 归因与 GDN two-stage 正向优化（2026-12-23 round 3）
+
+**权限**：用户本轮授权管理员权限；以 `Start-Process -Verb RunAs` 启动的独立辅助进程成功运行 Nsight Compute 2025.1.1，报告在 `perf-run/v100-kernels/gdn_two_stage_r3.ncu-rep`。非提权本会话仍 `admin=False`（后续一次 RunAs 请求被取消，不将取消当作工具/代码结论）。
+
+**GDN baseline NCU（two_stage::chunk_recurrence_kernel<64>，V100，T=1024,H=32,qk=16）**：
+- Grid 64 blocks、block 256 threads、80 SMs（0.8 waves）；Registers/thread 128；Dynamic shared/block 61.95 KB；Shared Memory Configuration 65.54 KB → **Block Limit Shared Mem=1**；Theoretical/Achieved occupancy 12.5%（8 warps/SM，2 warps/scheduler，Scheduler issues 0.46/cycle，No Eligible 53.94%）。NCU 明示：估算 20% 来自 grid<SM 数，12.74% 来自 shared 未合并/冲突；Memory 警告 local loads/stores（spilling）。
+- 根因：DV=64 的每 CTA shared 为 61.95 KiB（2 个 prefill stage 的 QK/Control/Value + FP32 snapshot delta），Volta 默认 shared carveout 64 KiB 只能放 1 个 CTA，同时 32 value heads × (128/64)=64 blocks < 80 SM，16 个 SM 完全空闲。
+
+**改动（src/ops/linear_attention/gated_delta_net/two_stage/recurrence.cu）**：
+1. 在 V100 80-SM、value_heads=32 的 two-stage 路由选 **DV=32**（每 CTA 负责 32 个 value dims，blocks=value_heads×(kStateDim/DV)=32×4=128；sizeof(RecurrenceShared<32>)=41,472 B），并对 DV=32 kernel 在每 device 首次 launch 前设置 `cudaFuncAttributePreferredSharedMemoryCarveout=100`（96 KiB carveout），使 2 个 CTA/SM 可驻留（128 blocks 在一个 wave 内覆盖全部 80 SM，理论 occupancy 25%）。仅该模板/路径设置，不改其它设备/其它 value_heads 的既有 heuristic。
+2. 增加 `NINFER_GDN_VALUE_TILE=8|16|32|64` 作为同构建 A/B lever（默认行为不变；仅 profiling/回归使用）。
+3. 保持数值/算法不变（同一 MMA、同一数据布局、同一规约顺序），因此输出 SHA 与所有 precision profiles 保持。
+
+**微基准（`ninfer_gated_delta_net_bench --chunked-only --qk-heads16 --value-heads32`，`NINFER_GDN_TWO_STAGE=1`，CUDA Graph cold-L2）ABBA 同构建**：
+
+| tokens | DV64 baseline（两测） | DV32+96KiB carveout（两测） | 改善 |
+|---:|---:|---:|---:|
+| 1024 | 1885.184 / 1885.184 µs | 1521.664 / 1520.640 µs | **−19.3% (1.24×)** |
+| 2048 | 3742.720 / 3742.720 µs | 3011.584 / 3009.536 µs | **−19.6% (1.24×)** |
+
+DV16/DV8 试测（同一构建未改变其 carveout）：T=1024 median 2459.6/3263.5 µs，明显慢于 DV32，因此不采用。
+
+**端到端 ABBA（CLI 8K prompt8090、slim auto、budget/recall32768、archive393216、shortlist auto、rk4v4、DFlash2 3、max-new32，同构建 env `NINFER_GDN_VALUE_TILE=64/32`）**：A64 2.83k/96.9、B32 2.86k/96.7、B32b 2.90k/95.9、A64b 2.85k/95.5 → prefill 均值 **2.84k→2.88k（+1.4%）**；MTP 均35.6%、slots7080、hits98.3%、输出 SHA 均 `50426FC5E0FA3E72`（四次一致）；decode 在噪声内（two-stage 主要用于 prefill，decode 不走此 kernel）。
+
+**正确性**：重编 `ninfer_runtime`/`ninfer_tests` 后 `ninfer_gated_delta_net_two_stage_test` rc=0（最大 rel_l2 与改动前逐项相同：chunked-normalized out 0.004445343/limit0.006、state0.003556638/0.0045、chunked-raw out0.0034597923/0.0045、state0.002350088714/0.003）、`ninfer_gated_delta_net_test` rc=0、`ninfer_gdn_state_fp16_test` rc=0。原始 NCU details 在 `perf-run/v100-kernels/gdn_two_stage_r3_details.txt`；benchmark 结果在 `perf-run/v100-kernels/q4_gdn_ab_*.log`。
+
+**Sparse attention**：本轮未得到有代表性的 full-prefill NCU（一次 Nsight Compute skip=15 捕获到 warmup token=16 的短 kernel：grid32、shared41.22KB、regs71、理论 occupancy25%、实际12.3%；不能代表 prefill）；后续需以 skip=30 捕获真实 prompt chunk（warmup 三次 forward ×10 QSA 层=30 calls）再针对 shared/半行做修改。保留原有源码改动不动。
+
+
+### 12.65 问答复核：ninfer-serve 与 CLI 的 prefill 差距来自默认 prefix/context cache（2026-12-23）
+
+同构建、同 dtype=bf16、同 8K prompt（CLI raw 8090 tokens；serve chat template 8195）、slim auto、budget/recall32768、archive393216、shortlist auto、DFlash2 3、max-new8：CLI prefill 2.81–2.84k（text prefill 2.8–2.9s），serve 默认（配置含 `host-cache-mib=512`、`prefix_reuse=true`、`context_cache.enabled=true`）prefill **2.26–2.28k**。请求 JSON 日志 `timings_seconds` 显示真实 engine prefill=3.595s、ttft=3.613s（非日志分母差异）。同一 serve 配置只加 **`--no-prefix-reuse`**：prompt 8195 不变，但 `context_cache.enabled=false`、`prefix_reuse=false`，ttft=2.884s、engine prefill=2.872s、prefill **2.85k**，与 CLI 2.81k 仅差模板多105 tokens/噪声级。根因是 Qwen4Exp 的 native context cache：`Qwen4ExpCore::begin` 设 `anchor_at`（chat 模板最后一条用户消息结束/助手续写前缀之前），`prompt_step` 把 prompt 在 anchor 处切开并保存私有前缀；`end_prefill` 到 anchor 时调用 `executor.snapshot`（复制全层循环/DFlash2 ring 等设备状态），首次请求虽 cache hit=0 也付出约0.72s；关闭 prefix reuse 后此 snapshot/anchor 成本消失。`--host-cache-mib 0` 只能到约2.33k（仅省 host image 写入/驱逐，设备 snapshot 仍在）；`prefill-chunk=2304` 到约2.17k（更大 chunk 变慢）；请求 `enable_thinking:false` prompt 8196/prefill约2.29k也不是原因。因此单次吞吐/基准若要与 CLI 对齐，应给 serve 加 `--no-prefix-reuse`（或同等关闭 context cache），代价是多轮/重复前缀不再复用；要保留多轮前缀缓存，默认的2.26k包含创建可复用前缀状态的合理成本。原始日志 `perf-run/v100-kernels/sv_timing_2048.jsonl`、`sv_noprefix_2048.jsonl`、`sv_hostcache0_2048.*`、`sv_think_on_2304.*`、`sv_think_off_2048.*`。
+
+
+### 12.66 prefix-reuse 性能影响归因与优化（2026-12-23）
+
+**根因（临时 `NINFER_CC_TRACE` 记录，已从源码移除）**：8K chat prompt 8195 tokens、bf16、KVMem budget/recall32768/archive393216、host experts slim、DFlash2、max-new8，serve 默认 context cache 下 `anchor=8189, checkpoint=7424, shared=[7424]`。由于 `kv_recall_positions!=0` 时 `planned_span_tokens()` 返回0（chunk-major 顺序，保证各层归档/召回正确），`narrow_prompt_tokens()==0`（无 prompt spans）。旧 `prompt_step` 遇到 frontier7424 无法用 PromptCut 与后缀合并，只能拆成 prefill steps **2048,2048,2048,1280,765,6（6 步）**；无 prefix reuse 时为 **2048,2048,2048,2048,3（5 步）**。多出的一次宽 pass 在 host experts 下重复搬运未命中 experts，约 **0.72 s**。实测 `executor.snapshot` 在 anchor8189 仅 **26.6 ms**，不是主因；`--host-cache-mib 0` 仍约2.33k（host image 非主因）；`--max-cache-markers-per-request 0` 未移除该 frontier（仍3.56s）；prompt chunk2304/thinking-off 均未解决。
+
+**改动（`src/runtime/engine/qwen4_exp_core.cpp::prompt_step`）**：当 `executor.narrow_prompt_tokens()==0`（无 prompt spans）且 `r.shared_at.size()==1 && r.shared_at[0]==r.checkpoint_at` 时，跳过把该单独启发式 message checkpoint 当作 frontier 的切分。保留 anchor_at（template turn closure）快照，因此 chat prompt 的 prefix reuse 仍在 anchor8189 生效；有 prompt spans、显式声明多个 frontier 或其它情况不变。懒/重复前缀收益保留：相同请求第二次 `cache_n=8189 (99.9%, turn closure)`, prompt_n=6, TTFT约116–122ms。代价：单个启发式 mid-message checkpoint（本 prompt 的7424）不再保存设备快照；如需从该中间位置分支复用需重新计算，完整 turn closure 不受影响。
+
+**最终实测（同配置，清理 instrument 后）**：
+- serve 默认 prefix reuse 开启，首次请求：prefill step **2048,2048,2048,2045,6**；TTFT **2.964s**（engine prefill约2.90–2.96s），报告 prefill **2.77k tok/s**；多次2.77–2.82k（此前旧默认2.26–2.28k，约+22%，TTFT3.6s→2.9s）。
+- 同请求第二次：`cache_n=8189`，`prompt_n=6`，TTFT **115.7–122 ms**，prefix reuse 正常工作。
+- `--no-prefix-reuse` 对照最终2.82k；默认 prefix reuse 与它的差距已从约0.55k缩到约0–0.05k（相当于只留下约26ms snapshot 成本）。
+- 原始干净记录：`perf-run/v100-kernels/cc_final_repeat.{err,jsonl}`、`cc_final_noprefix.err`；instrument 归因记录：`cc_default.err`（旧默认）、`cc_opt_default.err`（优化后）。回归：`ninfer_qwen4_exp_config_test`、`ninfer_context_cache_defaults_test`、`ninfer_prefix_cache_index_test` 均 rc=0。
+
+
+### 12.67 Sparse attention：非量化 KV 的查询压缩 shared 驻留（2026-12-23 round 4）
+
+**动机（结合代表 profile）**：Qwen4 prefill kernel-time 中 `sparse_attention_kernel<8,false>` 占约18.8%（495ms/2627ms，旧r12f16b profile），Volta上全部走scalar；Group8 scalar每CTA shared query 8×256×4=8KB，K/V各32×258×2=16.5KB，总41.2KB→2 CTA/SM（96KiB carveout限制）。查询原本是BF16输入，但非量化路径先转float放进shared，每pair做两次float LDS+一次K pair load+2FMA。
+
+**改动（`src/ops/sparse_attention/sparse_attention.cu`）**：对 `kQuantized==false` 的 storage（BFloat16、Float16、Bf16Packed）把 shared query 改为 packed `__nv_bfloat16[Group][256]`（4KB，较8KB减半）；写入时由 BF16 输入精确回转（不丢位）；score循环用 `__nv_bfloat162` 一次读取两个query并在同样嵌套顺序做2个FMA（先 q.y*k.y 再 q.x*k.x，保持逐位相同）。量化/旋转路径（需要FP32 Hadamard）保持原float query不变；rotated values scratch也仅量化路径使用。
+
+**正确性与性能**：
+- `ninfer_sparse_attention_test` 全量 **PASS**（rc=0，含原有bf16p escape/zero/split/wide group等）。
+- 8K CLI slim auto、bf16、budget/recall32768、archive393216、max-new8，DLL级干净ABBA（同构建仅稀疏query差异，临时交换runtime DLL）：base 2.83/2.85k、packed 2.84/2.83k，均值2.84→2.835k；输出SHA均07544D4130EA53B6，MTP/slots/hits不变。**端到端收益在噪声内，未观察到明确加速**。
+- 原因：query shared只从41.2→37.2KB，Block Limit Shared Mem仍为2（96/37=2），occupancy不变（25%理论，16warps/SM）；LDS减少被shared load延迟/同步/其他阶段稀释。保留该改动是因为位级正确、无回归且降低shared/指令数，为后续3CTA/SM路线（需≤32KB）留余地；但不把它记作已验证的端到端优化。下一步若做sparse prefill正优化，应优先减少K/V staging（或tile重组）将shared降至≤32KB、或实现真正的在线max/多query方案，再做ABBA。
+- 结果日志：`perf-run/v100-kernels/r4_sparse_{base,opt}_*_bf16.log`；测试日志 `sparse_attention_packedq_test.log`。
+
+
+### 12.68 Sparse attention：非量化 K/V 单 buffer 复用，Group8 shared 从41.2KB降到20.6KB（2026-12-23 round 5）
+
+**改动（`src/ops/sparse_attention/sparse_attention.cu`）**：非量化 storage（BFloat16/Float16/Bf16Packed）的 scalar kernel 不再同时保留 K、V 两个 16.5KB shared tile；每个 tile：
+1. 协作把 K 载入唯一 `kv_tiles` buffer（普通 BF16/FP16 用16B pieces；bf16p 用 warp 协作 `bf16p_load_chunk`）；
+2. 同步→各 warp 用 packed BF16 query 做 QK、在线 softmax、acc rescale；
+3. 同步确认所有 warp 已读完 K → 把 V 载入同一 buffer → 同步；
+4. 用 V buffer 做 PV，下一轮顶部同步后再覆盖为下一 tile 的 K。
+量化 storage（需要同时解码 K/V 的复杂格式）保持原双 buffer 路径不变；FP32 query Hadamard 路径不变。shared query仍为上一轮 packed BF16（4KB）。
+
+**编译器资源（`cuobjdump --dump-resource-usage`，最终runtime，Group=8 non-split Shift=6）**：
+- BFloat16: REG 62 / SHARED 20,608 B / STACK0 / LOCAL0
+- Float16: REG 64 / SHARED 20,608 B
+- Bf16Packed: REG 53 / SHARED 20,608 B
+（优化前 scalar BF16 为 SHARED 41,216 B、REG约71。）V100 96KiB shared与65536 registers/SM下，2 CTA/SM→**4 CTA/SM**，理论 occupancy 25%→**50%**（32 warps/SM）；量化 storage 仍41,216 B/2 CTA。
+
+**正确性**：`ninfer_sparse_attention_test` 全量 **PASS（rc=0）**；bf16p escape/zero、split/whole、wide groups等原有用例全部通过；8K bf16输出SHA仍`07544D4130EA53B6`。
+
+**端到端 ABBA（DLL级，bf16 8K slim auto budget/recall32768 archive393216 DFlash2 max-new8，同构建仅sparse路径不同）**：
+- 上一轮 packed query（双 buffer）：2.84k / 2.88k（均值2.86k）
+- 本轮单 buffer：2.88k / 2.87k（均值2.875k）→均值约**+0.5%**，范围重叠，属小幅正向但仍在噪声附近；MTP接受率轨迹不同（66.7% vs33.3%）导致decode不可比，SHA一致。
+- 解释：理论occupancy已翻倍、shared占用已解决一半以上，但新增两次`__syncthreads`/K、V分阶段加载，抵消了部分延迟隐藏收益；说明Group8 scalar主要瓶颈可能已从occupancy转为每线程LDS/FMA和同步，而不是单纯的共享内存容量。保留此改动（正确、bitwise一致、资源显著更低）；要获得明显端到端收益需进一步压掉同步/重组PV或上原生`mma.m8n8k4`。
+- 日志：`perf-run/v100-kernels/r5_sparse_sparseq_*_bf16.log`（双buffer基线）、`r5_sparse_sparse1buf_*_bf16.log`（单buffer）、`sparse_attention_onebuf_final_test.log`。
+
+
+### 12.69 Sparse PV 展开试测（中性回退）与 BF16→FP16 混合路径现状复核（2026-12-23 round 6）
+
+**PV loop `#pragma unroll 4`**：在单 buffer sparse kernel 上试加 PV loop unroll4；cuobjdump 资源不变（BF16 REG62/SHARED20608，FP16 REG64/SHARED20608，BF16P REG53/SHARED20608）。DLL级 bf16 8K ABBA共8跑（无unroll 2.79/2.86/2.88/2.90k 均值2.858k；unroll4 2.87/2.91/2.80/2.87k 均值2.863k，+0.17%在噪声内；SHA均07544D4130EA53B6、slots6360/hits97.3%）。无明确收益，已回退（恢复单buffer无pragma源码与runtime）。下一步 sparse 要取得实收益需减少同步/重组PV或原生化TC，不是循环展开。
+
+**A4 BF16→FP16 混合路径评估（基于现有实现/实测，非本轮新增代码）**：
+- HC 宽 GEMM：§12.44 已实现BF16→FP16饱和转换 + 每列/行饱和标记 + FP32 excess回加（`hyper_connection.cu`，`NINFER_HC_FP16`默认开）；8K ABBA prefill 2.37→2.77k(+16.6%)，profile magma FP32 SGEMM从734.6ms降到51.4ms；测试含>65504饱和组合。说明V100上“FP16 TC + FP32补回”的路线有效。
+- GGUF MoE prefill：`ops/linear/gguf/ggml_bridge_sm70.cuh` 的 `moe_matrix_kernel` 已用mma.m8n8k4 f16（FP32累加），并通过每列2的幂因子把激活缩到<2^15，输出再乘回逆因子以保留BF16范围；profile中该kernel占prefill kernel约27.7%（主导TC使用者）。
+- 通用GGUF/native投影：`sm70_gemm.h`、`sm70_small.cuh` 已对适合的宽度将BF16激活/权重转FP16走Volta TC；decode GGUF/host experts因CPU bitwise一致性和低算术强度仍走DP4A/向量。
+- 不宜直接转的：GDN two-stage recurrence（模拟BF16/TF32状态操作数指数范围跨FP16，需FP32 fallback，当前DV32优化走SIMT）与Qwen4 sparse attention（当前Volta scalar；TC化评估§12.55/§12.67，需要新内核设计）。故A4的结论：可安全转且已验证的热点已用FP16 TC/饱和补回；剩余大块不是无损单开关转换，需专门FP16 TC kernel+范围回退 oracle。

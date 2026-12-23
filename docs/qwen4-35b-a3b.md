@@ -1224,3 +1224,18 @@ after real-model PPL/needle evaluation (PPL slightly lower or equal, needle iden
 `NINFER_SHARED_DENSE=0` restores the original MoE matrix path and its output. Dense raised 8K
 prefill 2.77k→2.83k but changes the output/MTP trajectory (`4DB35FCF…`→`50426FC5…`, with the
 128-token decode regression documented in §12.52); use `=0` when that tradeoff is unwanted.
+
+## Slim bf16p: lazy host archive and warp-cooperative decode (2026-12-22)
+
+The earlier slim bf16p deficit was not a slow bf16p kernel. Its 393216-position lossless host
+archive pinned 5880 MiB at startup (against 2100 MiB for rk4v4), crowding the Windows page cache
+of the mapped 40.96 GB n-gram table: the 8K V100 run recorded 2023 ms of n-gram row-read stalls
+and prefill 1.65k tok/s, while the same build with a smaller archive (or less host pin pressure)
+restored 2.81k. The executor now pins each attention layer's archive planes only when its first
+page is evicted from the window; short conversations never pay the 5.88 GB pin, and a 65K prompt
+allocates on its first eviction with the same output hash as the eager control (and faster overall
+wall time). `NINFER_ARCHIVE_EAGER=1` restores startup allocation for A/B comparison. In addition,
+bf16p sparse-attention staging now uses the existing warp-cooperative `bf16p_load_chunk` decoder
+(warp scan for exponent escapes) instead of the per-thread `bf16p_decode8` rescan; the append
+benchmark confirms bf16p append is not a bottleneck. Details and the full measurements are in
+`docs/maintainer/qwen4-kvmem.md` §12.59.
