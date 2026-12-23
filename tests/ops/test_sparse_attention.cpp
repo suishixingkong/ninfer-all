@@ -189,7 +189,8 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
 // `group` query heads per KV head: 12 for Qwen3.8-Flash-Next's two KV heads, 8 for
 // Qwen4-35B-A3B's two, 6 for dense Qwen4's four. Fewer `kv_heads` than the layer's are a tensor-parallel share with their query heads.
 int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed,
-        int kv_heads = kKvHeads, int group = kQHeads / kKvHeads, bool escape_rows = false) {
+        int kv_heads = kKvHeads, int group = kQHeads / kKvHeads, bool escape_rows = false,
+        float q_scale = 1.0f) {
     const int q_heads = group * kv_heads;
     // Native half and bf16p also go through append, but neither rotates keys.
     const bool append_cache = storage != KvCacheStorage::BFloat16;
@@ -210,6 +211,9 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     fill_uniform(k, seed + 1, -1.0f, 1.0f);
     fill_uniform(v, seed + 2, -2.0f, 2.0f);
     fill_uniform(q, seed + 3, -1.0f, 1.0f);
+    if (q_scale != 1.0f) {
+        for (float& value : q) value *= q_scale;
+    }
     if (!native_half) {
         round_to_bf16(k);
         round_to_bf16(v);
@@ -483,6 +487,15 @@ int main() {
     failures += run(KvCacheStorage::Bf16Packed, 2047, 9, 9180u, 2, 8, true);
     failures += run(KvCacheStorage::Bf16Packed, 6001, 24, 9181u, 2, 8, true);
     failures += run(KvCacheStorage::Bf16Packed, 6001, 24, 9182u, 2, 12, true);
+    // Query rows scaled by powers of two must give the same attention output: the Volta native
+    // tile rescales each row before its two-part FP16 split instead of letting values beyond
+    // FP16's exponent range saturate or underflow. Zero rows keep a finite uniform softmax.
+    failures += run(KvCacheStorage::RotatedLloyd4KeyInt4Value, 2047, 9, 9183u, 2, 8, false,
+                    0x1p16f);
+    failures += run(KvCacheStorage::RotatedLloyd4KeyInt4Value, 6001, 24, 9184u, 2, 8, false,
+                    0x1p-20f);
+    failures += run(KvCacheStorage::RotatedLloyd4KeyInt4Value, 2047, 9, 9185u, 2, 8, false, 0.0f);
+    failures += run(KvCacheStorage::Float16, 2047, 9, 9186u, 2, 8, false, 0x1p16f);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " sparse_softmax_attention\n";
     return failures == 0 ? 0 : 1;
 }
