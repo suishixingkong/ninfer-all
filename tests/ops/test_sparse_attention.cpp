@@ -189,7 +189,7 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
 // `group` query heads per KV head: 12 for Qwen3.8-Flash-Next's two KV heads, 8 for
 // Qwen4-35B-A3B's two, 6 for dense Qwen4's four. Fewer `kv_heads` than the layer's are a tensor-parallel share with their query heads.
 int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed,
-        int kv_heads = kKvHeads, int group = kQHeads / kKvHeads) {
+        int kv_heads = kKvHeads, int group = kQHeads / kKvHeads, bool escape_rows = false) {
     const int q_heads = group * kv_heads;
     // Native half and bf16p also go through append, but neither rotates keys.
     const bool append_cache = storage != KvCacheStorage::BFloat16;
@@ -218,6 +218,26 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     const auto logical = [kv_heads](int position, int head) {
         return (static_cast<std::size_t>(position) * kv_heads + head) * kDim;
     };
+    if (escape_rows) {
+        // Rows outside the packed exponent window take the side-record escapes, and a zero
+        // dimension takes the exponent-zero nibble: both must stage the same BF16 bits as the
+        // row's codec decodes.
+        for (int p = 0; p < length; ++p) {
+            for (int h = 0; h < kv_heads; ++h) {
+                const std::size_t at = logical(p, h);
+                if (p % 29 == 3) {
+                    for (int d : {1, 64, 130, 254}) {
+                        k[at + d] = std::ldexp(1.0F, -70);
+                        v[at + d] = -std::ldexp(1.0F, -70);
+                    }
+                }
+                if (p % 37 == 5) {
+                    k[at] = 0.0F;
+                    v[at + 1] = 0.0F;
+                }
+            }
+        }
+    }
     const auto encode = [](const std::vector<float>& values) {
         std::vector<std::uint16_t> bits(values.size());
         for (std::size_t i = 0; i < values.size(); ++i) bits[i] = f32_to_bf16(values[i]);
@@ -459,6 +479,10 @@ int main() {
             failures += run(storage, 6001, 8, 9170u + kv_heads, kv_heads, 4);
         }
     }
+    // bf16p rows with exponent escapes and zeros, on the split and whole-list routes.
+    failures += run(KvCacheStorage::Bf16Packed, 2047, 9, 9180u, 2, 8, true);
+    failures += run(KvCacheStorage::Bf16Packed, 6001, 24, 9181u, 2, 8, true);
+    failures += run(KvCacheStorage::Bf16Packed, 6001, 24, 9182u, 2, 12, true);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " sparse_softmax_attention\n";
     return failures == 0 ? 0 : 1;
 }

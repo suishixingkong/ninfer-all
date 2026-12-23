@@ -240,10 +240,20 @@ __global__ void __launch_bounds__(Group * 32)
     // NVFP4 and K8V4 store their values rotated as well as their keys.
     constexpr bool kRotatedValues =
         Storage == KvCacheStorage::Nvfp4Group16 || Storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    // The query is BF16 already.  A quantized cache rotates it in FP32 and needs the float
+    // staging; BF16, FP16 and bf16p caches use it as stored, and keeping it packed in shared
+    // memory halves the query staging and lets one bf16x2 load feed both dot-product FMAs.
+    using QueryElement = std::conditional_t<kQuantized, float, __nv_bfloat16>;
     constexpr int kThreads = Group * 32;
-    __shared__ float query[Group][kHeadDim];
-    __shared__ Element keys[kTile * kRowStride];
-    __shared__ Element values[kTile * kRowStride];
+    // A plain BF16/FP16/bf16p key tile needs no separate value buffer while scoring: stage K,
+    // score it, then overwrite the same 16.5 KiB buffer with V for the PV pass.  With the packed
+    // query above this keeps the CTA under 24 KiB (three resident CTAs per SM on Volta instead of
+    // two).  Quantized tiles keep two buffers because their decoder writes K and V together.
+    constexpr bool kOneTile = !kQuantized;
+    __shared__ QueryElement query[Group][kHeadDim];
+    __shared__ Element kv_tiles[kTile * kRowStride * (kOneTile ? 1 : 2)];
+    Element* const keys   = kv_tiles;
+    Element* const values = kv_tiles + (kOneTile ? 0 : kTile * kRowStride);
 
     const int t        = blockIdx.x;
     const int kv_head  = blockIdx.y;
@@ -267,16 +277,83 @@ __global__ void __launch_bounds__(Group * 32)
                 q[(static_cast<std::int64_t>(t) * q_heads + q_head) * kHeadDim + lane +
                   32 * r]);
         }
-        if constexpr (kQuantized) { normalized_hadamard_d256_inplace(row, lane); }
+        if constexpr (kQuantized) {
+            normalized_hadamard_d256_inplace(row, lane);
 #pragma unroll
-        for (int r = 0; r < kHeadDim / 32; ++r) { query[warp][lane + 32 * r] = row[r]; }
+            for (int r = 0; r < kHeadDim / 32; ++r) { query[warp][lane + 32 * r] = row[r]; }
+        } else {
+            // The float round trip above is exact for the BF16 query; keep the original BF16
+            // bits so the packed shared loads reproduce the scalar values bit for bit.
+#pragma unroll
+            for (int r = 0; r < kHeadDim / 32; ++r) {
+                query[warp][lane + 32 * r] = __float2bfloat16_rn(row[r]);
+            }
+        }
     }
 
     float running_max = -INFINITY, running_sum = 0.0f;
     float acc[8]      = {};
     for (int base = begin; base < end; base += kTile) {
         __syncthreads();
-        // Stage the tile: 32 rows of K and V, 4-byte words (the padded rows are not 16B aligned).
+        // Stage the tile. A plain tile stages K now and V after the scores consume K; a
+        // quantized tile decodes both into its two buffers here. Each thread loads all its
+        // pieces before storing any, because a shared store may alias the planes.
+        auto stage_plain = [&](bool value) {
+            Element* dst = value ? values : keys;
+            if constexpr (kPacked) {
+                constexpr int kChunksPerRow = kHeadDim / 8;
+                const auto* pages = static_cast<const std::uint8_t*>(value ? planes.v : planes.k);
+                const auto* sides =
+                    static_cast<const std::uint8_t*>(value ? planes.v_scale : planes.k_scale);
+                for (int i = threadIdx.x; i < kTile * kChunksPerRow; i += kThreads) {
+                    const int row   = i / kChunksPerRow;
+                    const int index = base + row;
+                    uint4 words = make_uint4(0, 0, 0, 0);
+                    if (index < end) {
+                        const int p = position_at(blocks, count, tail_begin, index);
+                        const std::int64_t row_offset = plane_offset<kBf16pRowBytes, Shift>(
+                            block_table, planes.heads, kv_head, p, 0);
+                        const std::int64_t side_offset = plane_offset<kBf16pSideBytes, Shift>(
+                            block_table, planes.heads, kv_head, p, 0);
+                        // The loop's chunk index is the lane: a warp takes one row's 32 chunks,
+                        // so the escape prefix is a warp scan rather than a rescan of earlier ones.
+                        words = bf16p_load_chunk(pages + row_offset, sides + side_offset, lane);
+                    }
+                    auto* row_words =
+                        reinterpret_cast<unsigned*>(&dst[row * kRowStride + 8 * lane]);
+                    row_words[0] = words.x; row_words[1] = words.y;
+                    row_words[2] = words.z; row_words[3] = words.w;
+                }
+            } else {
+                constexpr int kPieces    = kHeadDim / 8;
+                constexpr int kPerThread = (kTile * kPieces + kThreads - 1) / kThreads;
+                const auto* pages        = static_cast<const Element*>(value ? planes.v : planes.k);
+                uint4 words[kPerThread];
+#pragma unroll
+                for (int n = 0; n < kPerThread; ++n) {
+                    const int i   = static_cast<int>(threadIdx.x) + n * kThreads;
+                    const int row = i / kPieces, piece = i % kPieces;
+                    words[n]      = make_uint4(0, 0, 0, 0);
+                    if (i < kTile * kPieces && base + row < end) {
+                        const int p = position_at(blocks, count, tail_begin, base + row);
+                        const std::int64_t offset = plane_offset<kHeadDim, Shift>(
+                            block_table, planes.heads, kv_head, p, 8 * piece);
+                        words[n] = *reinterpret_cast<const uint4*>(pages + offset);
+                    }
+                }
+#pragma unroll
+                for (int n = 0; n < kPerThread; ++n) {
+                    const int i = static_cast<int>(threadIdx.x) + n * kThreads;
+                    if (i < kTile * kPieces) {
+                        const int row = i / kPieces, piece = i % kPieces;
+                        auto* row_words =
+                            reinterpret_cast<unsigned*>(&dst[row * kRowStride + 8 * piece]);
+                        row_words[0] = words[n].x; row_words[1] = words[n].y;
+                        row_words[2] = words[n].z; row_words[3] = words[n].w;
+                    }
+                }
+            }
+        };
         if constexpr (kQuantized) {
             for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
                 const int row = i / kChunks, c = i % kChunks;
@@ -296,80 +373,8 @@ __global__ void __launch_bounds__(Group * 32)
                     value_words[w] = vw[w];
                 }
             }
-        } else if constexpr (kPacked) {
-            constexpr int kChunksPerRow = kHeadDim / 8;
-            for (int i = threadIdx.x; i < kTile * kChunksPerRow; i += kThreads) {
-                const int row = i / kChunksPerRow, c = i % kChunksPerRow;
-                const int index = base + row;
-                uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
-                if (index < end) {
-                    const int p = position_at(blocks, count, tail_begin, index);
-                    const std::int64_t row_offset = plane_offset<kBf16pRowBytes, Shift>(
-                        block_table, planes.heads, kv_head, p, 0);
-                    const std::int64_t side_offset = plane_offset<kBf16pSideBytes, Shift>(
-                        block_table, planes.heads, kv_head, p, 0);
-                    kw = bf16p_decode8(static_cast<const std::uint8_t*>(planes.k) + row_offset,
-                                       static_cast<const std::uint8_t*>(planes.k_scale) +
-                                           side_offset,
-                                       c);
-                    vw = bf16p_decode8(static_cast<const std::uint8_t*>(planes.v) + row_offset,
-                                       static_cast<const std::uint8_t*>(planes.v_scale) +
-                                           side_offset,
-                                       c);
-                }
-                auto* key_words   = reinterpret_cast<unsigned*>(&keys[row * kRowStride + 8 * c]);
-                auto* value_words = reinterpret_cast<unsigned*>(&values[row * kRowStride + 8 * c]);
-                key_words[0]      = kw.x;
-                key_words[1]      = kw.y;
-                key_words[2]      = kw.z;
-                key_words[3]      = kw.w;
-                value_words[0]    = vw.x;
-                value_words[1]    = vw.y;
-                value_words[2]    = vw.z;
-                value_words[3]    = vw.w;
-            }
         } else {
-            // A thread takes 16-byte pieces of the tile's rows and loads all of them before it
-            // stores one. A store to shared memory may alias the planes, so a load after it waits
-            // for it: a load and a store by turns cross the memory one latency at a time.
-            constexpr int kPieces    = kHeadDim / 8;
-            constexpr int kPerThread = (kTile * kPieces + kThreads - 1) / kThreads;
-            const auto* k_pages      = static_cast<const Element*>(planes.k);
-            const auto* v_pages      = static_cast<const Element*>(planes.v);
-            uint4 kw[kPerThread], vw[kPerThread];
-#pragma unroll
-            for (int n = 0; n < kPerThread; ++n) {
-                const int i   = static_cast<int>(threadIdx.x) + n * kThreads;
-                const int row = i / kPieces, piece = i % kPieces;
-                kw[n] = make_uint4(0, 0, 0, 0);
-                vw[n] = make_uint4(0, 0, 0, 0);
-                if (i < kTile * kPieces && base + row < end) {
-                    const int p               = position_at(blocks, count, tail_begin, base + row);
-                    const std::int64_t offset = plane_offset<kHeadDim, Shift>(
-                        block_table, planes.heads, kv_head, p, 8 * piece);
-                    kw[n] = *reinterpret_cast<const uint4*>(k_pages + offset);
-                    vw[n] = *reinterpret_cast<const uint4*>(v_pages + offset);
-                }
-            }
-#pragma unroll
-            for (int n = 0; n < kPerThread; ++n) {
-                const int i = static_cast<int>(threadIdx.x) + n * kThreads;
-                if (i < kTile * kPieces) {
-                    const int row = i / kPieces, piece = i % kPieces;
-                    auto* key_words =
-                        reinterpret_cast<unsigned*>(&keys[row * kRowStride + 8 * piece]);
-                    auto* value_words =
-                        reinterpret_cast<unsigned*>(&values[row * kRowStride + 8 * piece]);
-                    key_words[0]   = kw[n].x;
-                    key_words[1]   = kw[n].y;
-                    key_words[2]   = kw[n].z;
-                    key_words[3]   = kw[n].w;
-                    value_words[0] = vw[n].x;
-                    value_words[1] = vw[n].y;
-                    value_words[2] = vw[n].z;
-                    value_words[3] = vw[n].w;
-                }
-            }
+            stage_plain(false);
         }
         __syncthreads();
         // Lane j scores key base + j for this warp's head.
@@ -377,10 +382,22 @@ __global__ void __launch_bounds__(Group * 32)
         if (base + lane < end) {
             float dot       = 0.0f;
             const Pair* row = reinterpret_cast<const Pair*>(&keys[lane * kRowStride]);
+            if constexpr (kQuantized) {
 #pragma unroll 8
-            for (int pair = 0; pair < kHeadDim / 2; ++pair) {
-                const float2 k = to_float2(row[pair]);
-                dot = fmaf(query[warp][2 * pair], k.x, fmaf(query[warp][2 * pair + 1], k.y, dot));
+                for (int pair = 0; pair < kHeadDim / 2; ++pair) {
+                    const float2 k = to_float2(row[pair]);
+                    dot = fmaf(query[warp][2 * pair], k.x,
+                               fmaf(query[warp][2 * pair + 1], k.y, dot));
+                }
+            } else {
+                const __nv_bfloat162* qrow =
+                    reinterpret_cast<const __nv_bfloat162*>(&query[warp][0]);
+#pragma unroll 8
+                for (int pair = 0; pair < kHeadDim / 2; ++pair) {
+                    const float2 k = to_float2(row[pair]);
+                    const float2 q = to_float2(qrow[pair]);
+                    dot = fmaf(q.x, k.x, fmaf(q.y, k.y, dot));
+                }
             }
             score = dot * scale;
         }
@@ -401,6 +418,12 @@ __global__ void __launch_bounds__(Group * 32)
         running_max = new_max;
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] *= correction;
+        if constexpr (!kQuantized) {
+            // All warps have consumed K: reuse the one tile buffer for V.
+            __syncthreads();
+            stage_plain(true);
+            __syncthreads();
+        }
         const int keys_in_tile = min(kTile, end - base);
         for (int j = 0; j < keys_in_tile; ++j) {
             const float p   = __shfl_sync(0xffffffffu, weight, j);
@@ -594,7 +617,7 @@ __global__ void __launch_bounds__(kTcThreads,
                 uint4 words     = make_uint4(0, 0, 0, 0);
                 if (index < total) {
                     const int p = position_at(blocks, count, tail_begin, index);
-                    words       = bf16p_decode8(
+                    words       = bf16p_load_chunk(
                         rows + plane_offset<kBf16pRowBytes, Shift>(block_table, planes.heads,
                                                                    kv_head, p, 0),
                         sides + plane_offset<kBf16pSideBytes, Shift>(block_table, planes.heads,
