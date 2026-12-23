@@ -427,10 +427,13 @@ __global__ void __launch_bounds__(Group * 32)
         const int keys_in_tile = min(kTile, end - base);
         for (int j = 0; j < keys_in_tile; ++j) {
             const float p   = __shfl_sync(0xffffffffu, weight, j);
-            const Pair* row = reinterpret_cast<const Pair*>(&values[j * kRowStride + lane * 8]);
+            // Each lane owns dimensions 2*lane + 64*r (four adjacent pairs): the half2 word index
+            // is lane + 32*r, so every PV shared load is bank-conflict free (the old lane*8
+            // mapping hit only eight banks per word and replayed four times).
+            const Pair* row = reinterpret_cast<const Pair*>(&values[j * kRowStride]);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float2 v = to_float2(row[i]);
+                const float2 v = to_float2(row[lane + 32 * i]);
                 acc[2 * i]     = fmaf(p, v.x, acc[2 * i]);
                 acc[2 * i + 1] = fmaf(p, v.y, acc[2 * i + 1]);
             }
@@ -442,7 +445,10 @@ __global__ void __launch_bounds__(Group * 32)
         float* scratch = query[warp];
         __syncwarp();
 #pragma unroll
-        for (int i = 0; i < 8; ++i) scratch[lane * 8 + i] = acc[i];
+        for (int i = 0; i < 4; ++i) {
+            scratch[2 * lane + 64 * i]     = acc[2 * i];
+            scratch[2 * lane + 64 * i + 1] = acc[2 * i + 1];
+        }
         __syncwarp();
         float row[kHeadDim / 32];
 #pragma unroll
@@ -452,7 +458,10 @@ __global__ void __launch_bounds__(Group * 32)
         for (int r = 0; r < kHeadDim / 32; ++r) scratch[lane + 32 * r] = row[r];
         __syncwarp();
 #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] = scratch[lane * 8 + i];
+        for (int i = 0; i < 4; ++i) {
+            acc[2 * i]     = scratch[2 * lane + 64 * i];
+            acc[2 * i + 1] = scratch[2 * lane + 64 * i + 1];
+        }
     }
     if constexpr (Split) {
         // Split-major over the head's slots: the merge CTA reads a head's splits contiguously.
@@ -461,7 +470,10 @@ __global__ void __launch_bounds__(Group * 32)
             ((static_cast<std::int64_t>(t) * q_heads + q_head) * kSplits + blockIdx.z) *
                 kPartialFloats;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) slot[lane * 8 + i] = acc[i];
+        for (int i = 0; i < 4; ++i) {
+            slot[2 * lane + 64 * i]     = acc[2 * i];
+            slot[2 * lane + 64 * i + 1] = acc[2 * i + 1];
+        }
         if (lane == 0) {
             slot[kHeadDim]     = running_max;
             slot[kHeadDim + 1] = running_sum;
@@ -469,9 +481,12 @@ __global__ void __launch_bounds__(Group * 32)
     } else {
         const float inverse = running_sum > 0.0f ? 1.0f / running_sum : 0.0f;
         __nv_bfloat16* destination =
-            out + (static_cast<std::int64_t>(t) * q_heads + q_head) * kHeadDim + lane * 8;
+            out + (static_cast<std::int64_t>(t) * q_heads + q_head) * kHeadDim;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) destination[i] = __float2bfloat16_rn(acc[i] * inverse);
+        for (int i = 0; i < 4; ++i) {
+            *reinterpret_cast<__nv_bfloat162*>(destination + 2 * lane + 64 * i) =
+                __floats2bfloat162_rn(acc[2 * i] * inverse, acc[2 * i + 1] * inverse);
+        }
     }
 }
 
