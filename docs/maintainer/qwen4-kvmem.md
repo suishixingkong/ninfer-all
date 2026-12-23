@@ -3110,3 +3110,408 @@ DV16/DV8 试测（同一构建未改变其 carveout）：T=1024 median 2459.6/32
 - GGUF MoE prefill：`ops/linear/gguf/ggml_bridge_sm70.cuh` 的 `moe_matrix_kernel` 已用mma.m8n8k4 f16（FP32累加），并通过每列2的幂因子把激活缩到<2^15，输出再乘回逆因子以保留BF16范围；profile中该kernel占prefill kernel约27.7%（主导TC使用者）。
 - 通用GGUF/native投影：`sm70_gemm.h`、`sm70_small.cuh` 已对适合的宽度将BF16激活/权重转FP16走Volta TC；decode GGUF/host experts因CPU bitwise一致性和低算术强度仍走DP4A/向量。
 - 不宜直接转的：GDN two-stage recurrence（模拟BF16/TF32状态操作数指数范围跨FP16，需FP32 fallback，当前DV32优化走SIMT）与Qwen4 sparse attention（当前Volta scalar；TC化评估§12.55/§12.67，需要新内核设计）。故A4的结论：可安全转且已验证的热点已用FP16 TC/饱和补回；剩余大块不是无损单开关转换，需专门FP16 TC kernel+范围回退 oracle。
+
+### 12.70 Sparse attention Group8 scalar：PV 维度归属消除 4-way shared bank conflict（2026-12-23 round 1）
+
+**问题**：单 buffer 后 Group8 非量化 kernel 每 tile 4 次 `__syncthreads`，PV 对每个 key
+用 `values[j * kRowStride + lane * 8]` 读 8 个连续维；一个 32-bit half/bf16 pair 的
+shared bank 为 `(j*129 + lane*4 + i) mod 32`（i=0..3），每个 i 只有 8 个不同 bank，
+4 个 lane 落到同一 bank，**4-way conflict**；且每个 lane 承担 8 个连续维还使最终 8 个维
+的写回不是最规整的 half2 合并写。
+
+**改动（`src/ops/sparse_attention/sparse_attention.cu` scalar kernel）**：保留单 buffer、
+QK/softmax、同步结构不变，只重排每个 lane 的 8 个输出维为四对
+`(2*lane + 64*r, 2*lane + 64*r + 1)`（r=0..3）。PV 的 half2 下标改为 `lane + 32*r`，
+地址 bank 为 `(j + lane) mod 32`，每个 32-bit 载入命中 32 个不同 bank；结果按
+`__nv_bfloat162` 写到相同维位置（每 warp 写 64 个连续 dim）。每个输出维沿 key 的
+`fmaf(p, v, acc)` 顺序不变，BF16 probe 逐位相同。同步覆盖非量化/量化 storage、
+`kRotatedValues` 的 scratch 顺序、split partial 槽位和最终输出映射。
+
+**资源（cuobjdump，Group8 non-split Shift6，旧→新 REG / SHARED）**：BFloat16 62→60 /
+20608B；Bf16Packed 53→51 / 20608B；Float16 64→60 / 20608B；rk4v4 71→71 / 41216B（量化
+storage 仍保留双 buffer）。occupancy 不变（非量化 4 CTA/SM、量化 2 CTA/SM）。
+
+**微基准**：独立 probe（`perf-run/v100-kernels/sparse_group8_probe.cu`，BF16 paged
+K/V、tokens=1024、kv_heads=2、每 token 256 selected blocks、first_position=2048，V100）
+旧 PV 映射 vs 新映射：baseline 4.0169 / 3.7317 ms，stridedPV 3.5780 / 3.4612 ms
+（−7%～−11%，两次都更快），**bitwise_diff=0 / 4,194,304 values**；日志
+`perf-run/v100-kernels/r1_c1_sparse_probe_1024_256.log`。
+
+**正确性**：`ninfer_sparse_attention_test` 全量 **PASS**（重编后 tests，含全部 11 storage、
+split/whole、group8/6/4/12、bf16p escape/zero 等；日志 `r1_c1_sparse_test.log`）。
+
+**端到端 8K ABBA（DLL 级，仅此改动；两边统一 `NINFER_BUILD_ID=9af225910` 重链 runtime
+和 launcher 以匹配 build id）**：slim auto、budget/recall32768、archive393216、DFlash2 3、
+max-new8，prompt_8k 8090 tokens，V100：
+- bf16：base 2.88 / 2.87k，new 2.87 / 2.91k（均值 2.875→2.89k，约 +0.5%，范围重叠）；
+- rk4v4：base 2.89 / 2.90k，new 2.91 / 2.92k（均值 2.895→2.915k，约 +0.7%，两次 new 均在
+  两次 base 之上）；
+- 两协议输出 SHA 分别保持 `07544D4130EA53B6` 与 `C94313B61DAEEAE7`，slots/hits/MTP 不变。
+  增益仍小（处于/接近噪声边界），保留依据是逐位正确、资源下降、独立 kernel probe 实测
+  −7~11%；不把它宣称成显著的端到端收益。日志 `perf-run/v100-kernels/r1_c1d_*`。
+
+### 12.71 Sparse attention Volta mma.m8n8k4 Group8 独立原型（研究，产品未接入，2026-12-23 round 1）
+
+**布局验证**：`perf-run/v100-kernels/mma884_layout_test.cu` 在 V100 上验证
+`mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32`：每个 quad pair
+`q=(lane>>2)&3` 独立算一个 8×8×4；A 行/ B 列 local = `(lane&3)+4h`（h=lane>>4）；
+累加器 i 的行 `(lane&1)+(i&2)+4h`、列 `(i&4)+(lane&2)+(i&1)`；`a0/a1` 装
+`(k0,k1)/(k2,k3)`，`b0/b1` 同样 `(k0,k1)/(k2,k3)` 时 bad=0（另一交错顺序 bad=256）。
+
+**原型核**（`perf-run/v100-kernels/sparse_group8_mma884_probe.cu`，standalone，尚未接产品）：
+- CTA=(token,kv_head)，**8 warps**，每 CTA 256 threads，静态 shared 42560B，ptxas
+  **119 regs / 0 spill / 2 CTA per SM**（V100 96KiB carveout，16 warps/SM）；
+- **QK**：256 K 维按 warp 分 8 片（每 warp 32 维），每片内 8 个 k=4 step ×
+  two-part FP16 Q（`q_hi = rn_fp16(x)`, `q_lo = rn_fp16((x-q_hi)*2^12)`）各一条 mma884；
+  四个 quad pairs 共用同一组 8 行 query（A mirrored）、各负责 8 个 keys，故 1 条指令
+  天然覆盖 Group=8 × 32 keys × k=4，无 16 行半行浪费。每 warp 写 partial[8×32] FP32
+  （`hi + lo/4096`），CTA 归约后做 FP32 softmax。
+- **online softmax**：规则化后的 warp-per-row（warp w = query row w，lane = 32 个 key），
+  running_max/running_sum 留 FP32 寄存器；P 写为 two-part FP16（p_hi + p_lo*2^-12）。
+- **PV**：256 输出维按 warp 分 8 片（每 warp 32 维，四 quad pairs 各 8 dims）；A=P
+  8×4，B=V 4×8，每 tile 8 个 k=4 step，高/低 part 分别累加在 FP32 `acc_hi[8]` /
+  `acc_lo[8]`（每 lane 16 个 float），每 tile 按在线 correction 重缩放，最后
+  `acc_hi + acc_lo/4096` 再除以 FP32 running_sum。K/V 仍按原分页 block_table gather 到
+  两个 shared tile（32×258 halfs），未解决范围回退/产品 split 路径。
+
+**精度/微基准**：相同输入（FP32 pre-rotated Q、分页 FP16 K/V，tokens=1024、kv_heads=2、
+每 token 256 selected blocks、first_position=2048）对比产品同语义 scalar 参考（FP32 Q
+shared + FP16 双 buffer + 同 stridedPV）：mma884 vs scalar **max_abs=6.71e-7、
+rms=4.34e-8、max_ref=0.220、nonfinite=0**；耗时 scalar 4.1228 / 3.9654 ms →
+mma884 2.3683 / 2.1524 ms（**1.7–1.85×**）。日志
+`r1_c2_mma884_probe_1024_256.log`。下一步：接入产品 quantized storage（优先 rk4v4，
+复用 decode_key/decode_value 和 Hadamard 后的查询 staging），处理范围缩放/饱和/回退、
+split/rotated-values 路径，再做 oracle 与端到端 ABBA；本原型不改产品默认路由。
+
+### 12.72 Sparse attention Group8 接入 Volta 原生 mma.m8n8k4（rk4v4 +7.3%、fp16 +2.1%，2026-12-23 round 2）
+
+**产品接入**（`src/ops/sparse_attention/sparse_attention.cu`）：
+- 新增 `VoltaShared`、`volta_stage_kv`、`sparse_attention_volta_kernel<Split, Storage, Shift>`
+  与 `launch_volta_native`。`launch_group` 在 `DeviceTier::Volta && Group==8 && Storage` 为
+  Float16 或任一经 `decode_key/decode_value` 解码为 FP16 的 quantized storage（rk4v4、
+  rk8v4、nvfp4、k8v4、int8、fp8、rk4v4-e8、rk2v4-e8、rotated-e8）时走原生 mma；
+  BFloat16/Bf16Packed 保留 scalar（直接 BF16→FP16 可能丢指数范围），Mxfp8 不支持。
+- 非 split（prefill 主路径）与 tokens<=8 split 均走原生；split 仍由既有
+  `sparse_attention_merge_kernel` 合并（原生 kernel 对空/非空 split 都在循环后写齐
+  max/sum 与 partial 零位，避免 stale workspace；初版把 max/sum 写在 tile loop 内，导致
+  空分片不写，已在完整 oracle 前修正）。
+
+**布局与数值**：
+- CTA=(query token, KV head)、8 warps；QK 8 warps 按 K 维各 32 分片，每个 k=4 step 对
+  QK 高/低 part 各一条 mma884；每 warp 四个 quad pair 各负责 8 keys，A mirrored 同一组
+  8 行 query，让 Group=8 正好填满一个 m8 矩阵。partial[8 warps][8×32] FP32 在 shared
+  归约后由 FP32 warp-per-row online softmax 处理（warp w=query row w，lane=key）。
+- PV 8 warps 按输出维各 32 分片，四 quad pair 各 8 dims；A=P 的 hi/lo two-part FP16，
+  B=V（shared 32×258 half，从分页 block_table gather/量化解码）四行 16-bit 组装；每个
+  lane 8 个 FP32 acc 的 hi/lo 两套累加器每 tile 按 row correction 重缩放，最后
+  `acc_hi + acc_lo/4096` 再除 FP32 running_sum。
+- 量化 storage 的 BF16 query 先在 FP32 `normalized_hadamard_d256_inplace` 旋转，再按每个
+  query row 的最大绝对值取 `frexpf` 指数（clamp [-120,127]），乘 2 的幂把该行缩入
+  FP16 安全指数带，写入复用 KV buffer 的 FP32 scratch，随后每 warp 把自己 32 维 k-slice
+  拆成 hi/lo 两个 FP16 寄存器；softmax 中乘回 `query_scale * scale`。这样 BF16/Hadamard
+  后的 FP32 值不会在 FP16 上溢/下溢。NVFP4/K8V4 的 rotated values 在末尾通过同一 scratch
+  做 row-wise inverse Hadamard。
+
+**资源（cuobjdump，Group8 non-split Shift6）**：rk4v4 REG114 / split REG118，
+shared 42560B，STACK0/LOCAL0；其余 storage REG 111–126，均 shared 42560B；
+V100 96KiB carveout 下 2 CTA/SM（16 warps/SM）。BF16/Bf16Packed scalar kernel 资源不变。
+
+**正确性**：
+- 修复后重编的 `ninfer_sparse_attention_test` 全量 **PASS**（11 种 storage、split/whole、
+  group8/6/4/12、Tensor并行 kv_heads=1、rotated-values、bf16p escape/zero；
+  日志 `perf-run/v100-kernels/r2_c2_sparse_test.log`）。
+- `tests/ops/test_sparse_attention.cpp` 新增 query 范围覆盖：q 乘 `2^16`（超 FP16 max）、
+  `2^-20`（FP16 normal 以下）、全零 q；覆盖 rk4v4 split/wide 与 Float16 split。
+  完整 oracle（含新用例）**PASS**（rc=0，日志
+  `perf-run/v100-kernels/r2_c2_sparse_test_range.log`）：确认 per-row 2 的幂缩放、
+  hi/lo 分段与全零行的 uniform-softmax 边界均正确。
+
+**端到端 8K CLI ABBA（DLL级，base=§12.70 C1 runtime，new=本改动，同 clean build id，
+slim auto、budget/recall32768、archive393216、DFlash2 3、max-new8、prompt8090）**：
+
+| KV | 版本 | 两次 prefill tok/s | 均值 | 相对 |
+|---|---|---:|---:|---:|
+| rk4v4 | base (C1) | 2.89 / 2.89k | 2.89k | |
+| rk4v4 | new (mma884) | **3.10 / 3.10k** | **3.10k** | **+7.3%** |
+| fp16 | base (C1) | 2.83 / 2.86k | 2.845k | |
+| fp16 | new (mma884) | **2.92 / 2.89k** | **2.905k** | **+2.1%** |
+
+两格式输出 SHA 均保持 `C94313B61DAEEAE7`（rk4v4）/`07544D4130EA53B6`（fp16），slots/hits
+相同；decode/MTP 在不同接受的轨迹与单次启动噪声间波动（rk4v4 base 59.8→new 64~66，
+fp16 MTP 33.3%→66.7%），但 prefill 在两次 new 都稳定高于两次 base。日志
+`perf-run/v100-kernels/r2_c2_{base,new}_{A,B}_{rk4v4,fp16}.log`。
+
+### 12.73 GDN two-stage prepare：BF16 指数缩放后上 Volta FP16 mma884（2026-12-23 round 3）
+
+**目标与范围**：本轮先改 two-stage 的 `prepare_kernel`（QK/KK 两个 16×16×128 小 GEMM）；
+`recurrence.cu` 的 TF32/BF16 模拟矩阵乘仍是后续（C3 保持 active）。两者共用同一个
+`QkChunk` BF16 语义边界，prepare 的产物仍与旧路径逐位一致的 BF16 写入 workspace。
+
+**实现**（`src/ops/linear_attention/gated_delta_net/two_stage/prepare.cu`）：
+- 先把 q/k 按原路径规约/归一化并四舍五入到 BF16，再把该**已经表示的 BF16 值**按行转成
+  FP16 副本 `qf/kf[16][128]`（只影响 sm_70 镜像；其他架构的 PrepareShared 和代码路径
+  不变）。
+- 行缩放：每 16 个线程负责一行 128 维，求最大绝对值 `mx`，`frexpf(mx,&e)` 后乘
+  `2^(14-e)` 把该行最大值放到 `[2^13,2^14)`；BF16 只有 7 个显式尾数位，缩放后只要仍是
+  FP16 normal 就无损，可覆盖相对最大值约 27 个二进制数量级。产物乘回 `2^(e-14)`
+  （每行 `q_undo/k_undo`，用 `ldexpf` 精确恢复指数）。
+- 安全/回退：max 为 0 的零行取 factor1；非有限 max、指数超出 `[-113,128]`、或任何
+  非零 scaled 值掉出 FP16 normal（`<2^-14`）时，`__syncthreads_or` 置位，
+  **整块回退**到原 emulated `mma_bf16` 路径，保持极值输入的数值/范围语义。
+- 原生路径：`prepare_mma884_f16` 以 `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32`
+  计算；warp0 用 A=K、warp1 用 A=Q，四个 quad pair 分别覆盖输出四个 8×8 象限
+  （q0..q3 = rows0-7/rows8-15 × cols0-7/cols8-15），B 都来自 K；每个 k=4 step 一条
+  mma，128 维共 32 条。输出按 `ldexpf(prod[i], undo_a[rr]+k_undo[cc])` 还原真实点积，
+  再按原 lower/mqk 三角与 decay 逻辑写入 shared。BF16→FP16 无损时是精确表示后的
+  FP32 累加，仅改变 tensor-core 求和顺序。
+
+**资源（cuobjdump，sm70）**：`prepare_kernel<false/true>` REG62 / SHARED19968B
+（旧 shared11648B；新增 qf/kf 8KiB + undo 128B）；`__launch_bounds__(256,2)` 仍 2 blocks/SM，
+STACK/LOCAL 0。
+
+**正确性**：重编后 `ninfer_gated_delta_net_two_stage_test` 全量 **PASS**（rc=0）：
+chunked-normalized out 最大 rel_l2=0.004444583948（旧0.004445343019，limit0.006）、
+state=0.003556638468（limit0.0045）；chunked-raw out=0.0034597923、state=0.002350088714
+（与旧逐位相同）；recurrent 各项与旧一致；`ninfer_gdn_state_fp16_test` PASS。
+日志 `perf-run/v100-kernels/r3_c3_gdn_two_stage_test.log`、`r3_c3_gdn_state_fp16_test.log`。
+说明：fallback 分支已实现并编译进 sm70 kernel，现有回归用例主要走安全快路径；单独强制
+极值触发 fallback 的测试留待 recurrence 同批补齐。
+
+**性能（V100，CUDA Graph cold-L2，`NINFER_GDN_TWO_STAGE=1 NINFER_GDN_VALUE_TILE=32`，
+`ninfer_gated_delta_net_bench --chunked-only --qk-heads16 --value-heads32`）**：
+- T=1024：1520.640/1520.640µs（round1 基线，DV32） → **1492.992µs**（−1.8%，min1490.944）；
+- T=2048：3011.584/3009.536µs（历史基线） → **2958.336µs**（−1.77%，min2953.216）。
+  T1024/T2048 改善幅度稳定，与 prepare 小 GEMM 占比较小一致。
+
+**端到端 8K ABBA（DLL级，base=C2 runtime，new=prepare TC runtime，同为 clean
+`9af225910`，slim auto rk4v4 maxnew8）**：base 3.13/3.04k、new 3.15/3.15k（均值
+3.085→3.15k，+2.1%，但 base 两次范围较宽，e2e 噪声大于微基准的稳定 −1.8%）；输出 SHA
+均 `C94313B61DAEEAE7`，slots/hits 不变。日志 `perf-run/v100-kernels/r3_c3p_*`。
+
+**下一步**：把 recurrence.cu 的 TF32/BF16 模拟 MMA 换成原生 FP16 mma884：先验证
+snapshot/delta/solve/mqk/K/Q 的分块 2 的幂缩放与 FP16 精度（TF32 与 FP16 同 10-bit
+尾数、BF16 更窄），为每类 operation 加范围/饱和检测与 FP32 emulated fallback，再以
+two-stage oracle、microbench、8K ABBA 验证。
+
+### 12.74 GDN recurrence 原生 FP16 mma884 状态更新试验（负结果，已回退，2026-12-23 round 4）
+
+**尝试**（在 `recurrence.cu` 的 `chunk_recurrence_kernel<32>` 加 `VoltaState` 模板分支，
+仅 V100 DV=32 启用；完整失败尝试副本在
+`perf-run/v100-kernels/recurrence_volta_state_attempt_r4.cu`）：
+- 把 FP32 master state 从旧 m16n8 片段布局改为每 warp 两块原生 mma884 tile：
+  32 keys × 8 values；状态更新时复用 `sm.snapshot` 存放 Kt[128][18]/Bt[32][18] half
+  转置与缩放 scratch；
+- 仅替换 `S^T = decay*S^T + K^T diag(suffix) Delta` 这一状态更新；prediction/history/
+  solve/mqk/output 仍走原 TF32/BF16 模拟路径。K 从 BF16 直接转 FP16 并检查
+  overflow/underflow-to-zero；B=BF16(suffix*Delta) 按 value 列用纯位运算
+  `recurrence_b_scale` 取 2 的幂（max→[2^13,2^14)），计算后用 b_scale 乘回；
+  不安全/非有限/指数越界时整块走 FP32 FMA fallback（保持 B 的 BF16 舍入）。
+- 初版全局 K 缩放 + B 列缩放 + `__syncthreads_or(fallback)` 实现后 **两次 two-stage
+  oracle 均 PASS**（之前曾因 `bt = kt + kChunkSize*18` 偏移少算 128→16 行导致
+  kt/bt 重叠而失败，修正为 `kStateDim*18` 后通过）；native fallback=0（常规基准
+  kmax≈0.163、bmax≈0.322）。为使 scratch build 轻量又试了 K 直接转换、B 只做列缩放
+  的简化版（该简化版未再跑完整 oracle，因为性能已明确负向）。
+
+**性能（V100，T=1024，H_v32，DV32，cold-L2 graph）**：
+- 原 emulate 基线（round3 prepare 已启用）：**1492.992µs**；
+- 原生状态更新版本（launch_bounds min2，REG128 / STACK112 / 108B spill）：
+  **2281.472µs（+53% 回归）**；
+- 放宽为 min1 去 spill：REG181 / STACK0，占用率降为 1 CTA/SM → **3259.392µs**；
+- 强制 fallback FP32 FMA（仍有 scratch build 与屏障）：**3443.712µs**。
+  结论：仅换状态更新这一子 GEMM 不划算——新增 K/B 转置+缩放 scratch build、
+  两次全 CTA 屏障、register pressure/spill 以及失去旧路径中 warps 0-3 与 4-7 的
+  输出/状态更新重叠，成本远超自然状态更新的收益。
+
+**处置**：完整回退 `recurrence.cu`（`git checkout` 恢复，保留尝试副本与日志
+`r4_c3b_*`）；重编后 `ninfer_gated_delta_net_two_stage_test` 再次 **PASS**，T1024
+微基准恢复 **1492.992µs**（`r4_c3b_restored_T1024.log`、`r4_c3b_gdn_restored_test.log`）。
+后续若继续 C3b，需要**全 kernel 原生重排**（在 stage 加载时就写出缩放 FP16 layout，
+避免每 chunk 再扫 K/B、不留两套 state 布局/不额外加屏障），而不是局部替换状态更新；
+该负结果与 round1 WMMA 原型同样说明局部单 GEMM 改写不足以抵消布局转换成本。
+
+### 12.75 GGUF Q8_0 decode GEMV：FP16-fragment + mma.m8n8k4 原型与逐位 CPU fallback（2026-12-23 round 5）
+
+**原型**（`perf-run/v100-kernels/gguf_decode_mma884_probe.cu`，standalone，未接产品）：
+- 表示：Q8_0 block = binary16 `d` + 32 个 signed int8 码；激活用 q8_1-like
+  int8 码/每32值 binary16 scale；输出 FP32。
+- GPU：每个 block 8 warps 分担 K 切片，warp 以 mma884（32 rows × 8 token columns）
+  每 32-value slice 求精确整数点积（int8 码转 FP16 用 `__byte_perm` magic+`__hsub2`
+  位技巧，无 int→float→half 链）；每 slice 的
+  `prod = __fmul_rn(__fmul_rn(d_w, d_a), float(integer_dot))` 在各输出上按 slice 升序做
+  `__fadd_rn`，再按 split-warp 0..7 升序合并。每输出结果与归约顺序确定。
+- CPU fallback：实现同一 `d_w,d_a` 乘法顺序、同 split-warp/slice 升序与 FP32 RN 加法
+  （`hmul/hadd` 防 contraction）。
+
+**正确性**：2048×2048 Q8_0（64 slices，随机 int8 码/scale，T=1/2/4/8）
+**GPU mma884 vs CPU fallback bit_diff=0（全部输出 float 位级相等）、max_abs=0**；
+覆盖 8 split warps 的部分和合并顺序。日志 `r5_c4_q8_tc_probe2.log`。
+
+**小 batch 性能（T=1/2/4/8，2048×2048，V100）**：
+
+| T | 现有 vector/DP4A 基线（`ninfer_gguf_linear_bench --format q8_0`） | 本 mma884 原型 | 相对 |
+|---:|---:|---:|---:|
+| 1 | 21.5 µs (207 GB/s) | 62.84 µs (70.9 GB/s) | 慢 2.9× |
+| 2 | 22.5 µs (198 GB/s) | 64.20 µs (69.4 GB/s) | 慢 2.85× |
+| 4 | 24.6 µs (181 GB/s) | 67.28 µs (66.2 GB/s) | 慢 2.73× |
+| 8 | 25.6 µs (174 GB/s) | 73.76 µs (60.4 GB/s) | 慢 2.88× |
+
+基线日志 `r5_c4_q8_0_baseline.log`；原型 ptxas 55 regs / 0 spill / 8192B shared。
+**归因与处置**：原型每 lane 负责一个 A 行，32 lanes 同时读32个相邻权重行（行步长
+2176B），全局权重访问几乎完全非合并，实测仅 60–71 GB/s；同时 T≤8 时 mma884 的8个
+输出列有 8/T 浪费、每 slice 的权重解码/缩放/累加开销无法摊薄。小 batch TC 在此
+GEMV 形状**尚未显示收益**（测量表明 T=1..8 均慢约3×），不接产品；下一步若要继续 C4，
+必须先用 shared 协作合并加载/转置权重再喂 A 片段，并单独比较 T=1/2/4/8（尤其 T≥4）
+的收益，同时保留本原型验证过的确定归约 CPU fallback 顺序。
+
+### 12.76 Q8_0 decode GEMV 的 shared 协作合并权重加载与冷 L2 小 batch 实测（2026-12-23 round 6）
+
+**改动（同一 standalone probe `gguf_decode_mma884_probe.cu`，未接产品）**：
+- 用 `wstage[32 rows][8 slices × 34B = 272B]` 共享缓冲：每 CTA 每次把32行的连续8个
+  Q8_0 slice（每行272B=17个uint4，整行连续，避免原每 lane 读不同行的2176B步长）
+  由全部256线程以 `uint4` 协作合并读到 shared；每个 split-K warp 取自己那一片 slice
+  的块（lane 仍负责一个 A 行），解码→mma884→FP32缩放/累加。每步共544个uint4/CTA。
+- 由于8 warps 交错分担 slice（warp w 负责 s=w,w+8,w+16...，每个 warp 内按 s 升序
+  累加，最后按 warp 0..7 升序合并），CPU fallback 同步改为相同 slice/warp 顺序；
+  `hmul/hadd` 保持逐位舍入。
+- **正确性**：三种形状、T=1/2/4/8 全部 **bit_diff=0、max_abs=0**（新增 staged 版本
+  2048×2048 / 2048×512 / 512×2048 冷L2日志
+  `r6_c4_q8_tc_staged_cold_*.log`）。
+
+**性能（V100，256MiB evict cold-L2，每样本 event；与 `ninfer_gguf_linear_bench --format q8_0`
+同口径）**：
+
+| shape | T | vector baseline | staged mma884 | 相对 |
+|---|---:|---:|---:|---:|
+| 2048×2048 | 1 | 21.5 µs | 31.74 µs | 慢 1.48× |
+| 2048×2048 | 2 | 22.5 µs | 32.77 µs | 慢 1.46× |
+| 2048×2048 | 4 | 24.6 µs | 34.82 µs | 慢 1.42× |
+| 2048×2048 | 8 | 25.6 µs | 41.98 µs | 慢 1.64× |
+| 2048×512 | 1 | 17.4 µs | **15.36 µs** | **快 1.13×** |
+| 2048×512 | 2 | 17.4 µs | **15.36 µs** | **快 1.13×** |
+| 2048×512 | 4 | 18.4 µs | **16.38 µs** | **快 1.12×** |
+| 2048×512 | 8 | 21.5 µs | **18.43 µs** | **快 1.17×** |
+| 512×2048 | 1 | 18.4 µs | 31.74 µs | 慢 1.72× |
+| 512×2048 | 2 | 17.4 µs | 31.74 µs | 慢 1.82× |
+| 512×2048 | 4 | 19.5 µs | 34.82 µs | 慢 1.79× |
+| 512×2048 | 8 | 23.6 µs | 40.96 µs | 慢 1.74× |
+
+（warm-L2 staged 2048×2048 为 23.96/24.47/27.31/33.69µs，不可与 cold-L2 vector 基线直接
+比较；正式表均用冷 L2。）staged 版本把原未合并原型从 ~63–74µs 降到 ~24–42µs（warm/cold），
+并在 **Qwen4 MoE down 形状 2048×512** 上出现正向收益（T1–T8 +12–17%），但其余形状仍
+负向（1.42–1.82×）。原因：grid=ceil(rows/32) 对 rows512 只有16个 block，远少于80SM；
+rows2048时为64 blocks仍只覆盖64SM，且每 slice 的8列 tile 与解码/缩放开销在 T 小时占
+主导。
+
+**结论/边界**：FP16-fragment + mma884 decode GEMV 可以做到与 CPU fallback **逐位一致**，
+且在特定小 batch 形状（2048×512 down projection）上冷L2快约12–17%；但大多数测试形状
+仍慢于现有 vector/DP4A，且尚未完成产品级 decoder/多形状集成与 CPU fallback 接线。
+不修改产品默认路由；C4 保持待继续（下一步可在 rows小场景用更细行/ K 切分提高 block
+数，或仅对2048×512这类形状做 opt-in 并接入 `gguf_expert_cpu` 的同顺序 fallback）。
+
+### 12.77 Q8_0 decode GEMV 的 CTA 级 split-K（grid 增并行）试验（2026-12-23 round 7）
+
+**改动**（standalone probe，未接产品）：增加 `cta_split` 参数，把8-slice chunk 分摊给
+`gridDim.y` 个 CTA（CTA c 处理 chunk c, c+cta_split,...；每 CTA 内8 warps 各取 chunk
+中一片 slice，CTA 内先归约，再写 global partial[cta]）；第二 kernel
+`reduce_cta_partial_kernel` 按 cta=0..split-1 升序 `__fadd_rn` 合并。CPU fallback
+同步改为完全相同的 cta→warp→slice 顺序，全部结果仍 **bit_diff=0 / max_abs=0**。
+
+**cold-L2 性能（µs；vector baseline 见 §12.76）**：
+- 512×2048（rows512，原 split1 grid16 只覆盖16 SM）：cta_split=4 grid64 →
+  T1/2/4/8 = **20.48/20.48/21.50/22.53**，比 split1 的 31.74/31.72/34.82/40.96 快约
+  1.55–1.82×；相对 vector 基线（18.4/17.4/19.5/23.6）仅 **T8 快约4.5%**，T1–4 仍慢
+  10–18%。
+- 2048×2048：cta_split=2 grid128 → 28.67/29.70/32.77/38.91（比 split1 的
+  31.74/32.77/34.82/41.98 快约8–11%），cta_split=4 → 30.72/30.72/32.77/38.91；
+  均仍慢于 vector 基线（21.5/22.5/24.6/25.6）约1.3–1.5×。
+- 2048×512：cta_split=2 反而从 split1 的 15.36/15.36/16.38/18.43 变慢到
+  18.43/19.46/19.46/21.50（额外 partial write + reduce launch 抵消并行收益），故该形状
+  保持 cta_split=1（仍快于 vector 12–17%）。
+
+**结论**：CTA split-K 能恢复小 rows 形状的并行度（512×2048 明显改善），但多一次
+global partial+reduce launch；QC 结论形状相关：**2048×512 split1 为正，512×2048 仅
+T8 微正，2048×2048 仍负**。日志 `r7_c4_q8_tc_staged_cold_*`。仍不修改产品默认路由；
+C4 可判定为“原型 + CPU 同结果 fallback + 小 batch 分形状测量”已交付，产品化 opt-in
+仅对 2048×512 down 形状有明确价值，是否接入需与多格式 decoder/CPU fallback 工作量一起决定。
+
+### 12.78（round 9 负结果复测）GDN recurrence 原生 state-update：隔离 fallback 降 spill 仍慢
+
+在 §12.74 的原型副本上再次试验：把极端范围 FP32 fallback 拆成 `__noinline__` 设备函数
+`recurrence_state_element`（按元素调用，减少 inline 分支对热路径的寄存器压力），恢复
+`__launch_bounds__(...,2)`，其余沿用 B 列位运算 2 的幂缩放 + K 直接转换版本。
+ptxas 从 REG128/STACK112（108B spill）降到 **REG128/STACK88**，但 T1024 cold graph：
+**2298.880 µs**（基线1492.992µs，仍 +54% 回归）；回退后重测恢复 **1491.968µs**。
+说明 spill 不是主因：新 state layout 的 snapshot 写出 bank 模式、每 chunk K/B scratch
+build+屏障以及寄存器压力下的指令调度损失，使局部替换依然不划算。尝试副本保存
+`perf-run/v100-kernels/recurrence_volta_state_attempt_r9.cu`，日志
+`r9_c3b_restored_T1024.log`；产品 `recurrence.cu` 完整恢复，保持原有 emulated 路径。
+
+### 12.80 四项 Volta TC 路线最终收口（goal-036d2da7，2026-12-23）
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 1 sparse scalar PV 重组 | 已落地：PV lane 重排消除4-way bank conflict，逐位一致，probe −7~11%，8K rk4v4 +0.7%（噪声附近） | §12.70，r1_c1_* |
+| 2 sparse 原生 mma.m8n8k4 Group8 | 已落地：Float16+9 quantized storage，two-part Q/P+FP32 online softmax+per-row 2的幂缩放，oracle PASS；8K rk4v4 **+7.3%**、fp16 **+2.1%** | §12.71–72，r2_c2_* |
+| 3 GDN recurrence/prepare FP16 TC | prepare 已落地：BF16 行缩放+原生 mma884+范围/整块回退，two-stage oracle PASS，T1024 **−1.8%**、T2048 −1.77%；recurrence 两次 local state-update 原型（含 noinline fallback 降 spill）仍 +54% 回归并完整回退，保留 emulated 路径 | §12.73–74、§12.78，r3/r4/r9_* |
+| 4 GGUF decode TC 空缺 | Q8_0 standalone GEMV 原型 + 逐位 CPU fallback + cold-L2 分形状测量：2048×512 T1–T8 mma884 15.36–18.43µs vs vector17.4–21.5µs（**快1.12–1.17×**）；512×2048 仅T8微正；2048×2048 慢1.3–1.5×；未接产品默认 | §12.75–77，r5/r6/r7_c4_* |
+
+回归：`ninfer_sparse_attention_test`（含 range/zero）、`ninfer_gated_delta_net_two_stage_test`、
+`ninfer_gdn_state_fp16_test` 当前有效产品源码下均 PASS；`git diff --check` 干净；未创建 commit。
+遗留风险/边界：C3b recurrence 未获得正向 FP16 TC 产品路径（只有 prepare 生效），需全 kernel
+原生重排才可能改变；C4 仅原型，产品化需多格式 decoder 与 `gguf_expert_cpu` 同顺序 fallback；
+prepare 极值 fallback 分支尚无强制触发单测；构建使用强制 clean-id `9af225910` 做 DLL ABBA
+（实际源码 dirty）。
+
+### 12.81 C3b GDN recurrence 全 kernel 原生 Volta FP16 mma884 重排（正向，2026-12-23 round 12）
+
+**用户要求继续 C3b 全 kernel 原生重排**后新增 `two_stage/recurrence_volta.cu`
+（`launch_recurrence_volta32`；`launch_recurrence` 在 `value_tile==32 && Volta` 时路由，
+旧 emulated kernel 保留给其他 tier/DV 或回退历史；新增 `gated_delta_net/two_stage/launch.h`
+声明、`linear_attention/sources.cmake` 源条目）。
+
+**设计（DV=32, 8 warps/CTA, VEXT 44800B, REG112, 2 CTA/SM）**：
+- master state 常驻寄存器，新布局为每 warp 两块32keys×8values原生 tile（warp w: key block
+  w&3, value half w>>2），snapshot/final store 直接对应。
+- 全 chunk 的五个矩阵乘都在原生 mma.m8n8k4 上完成：
+  * `P = K·S` 与 `H = Q·S`：4+4 warps，每个 warp 负责一个16-value chunk × 半个 K(64 keys)
+    的16×16输出（四 quadrants），16 个 k=4 step 共16条 mma；raw partial 存
+    `p_part[4][256]`/`h_part[4][256]`，按 key-half 相加后还原 P/H。
+  * `delta = value - prefix·P`；`R = solve·delta`：2 warps×4 mma；`MQ = mqk·R`：2 warps×4
+    mma；输出 `scale*(prefix·H + MQ)` BF16写回。
+  * state update `S = decay·S + K^T·diag(suffix)·R`：8 warps×2 value chunks×4 mma884，
+    直接累加到 FP32 vstate。
+  * shared 复用：P/H 阶段同时用 qh/kh/kt/s_t/p_part/h_part；H total 放进 `kh` 区域；R total
+    放 `h_part`；mqk total 放 `delta`；solve/delta_t/mqk_h/r_t 与 BT 复用 s_t/kh 区域，峰值
+    shared 44800B（96KiB carveout 下 2 CTA/SM）。
+- **范围/回退**：Q/K/snapshot/solve/delta/mqk/R 直接转 FP16 前检查 half overflow/nonfinite
+  以及每线程局部最大值 `<2^-20`（整块小到失去 FP16 表示），state update 的 B 检查 half
+  溢出/非有限；任一步不安全则调用 `__noinline__ volta_fallback_chunk`：用 FP32 FMA 重算
+  **整个 chunk**（prediction/history/delta/R/MQ/output/state update，保留 B 的 BF16 舍入），
+  覆盖输出与状态后继续下一 chunk，保证极值范围语义。fallback 也复用同一 vstate 布局。
+- **初始 direct-conversion 版本实测 1713~1747µs（慢于旧 1493）**，去掉逐矩阵 block-wide
+  max/缩放阶段改为直接 FP16 转换 + 快速范围检查后，原生 kernel 到 **959µs**；证明此前
+  block 级缩放/多次全 CTA 屏障是主要成本，而全 kernel 原生重算本身大幅优于模拟 FMA。
+
+**正确性**：
+- `ninfer_gated_delta_net_two_stage_test` 全量 **PASS**（rc=0）：
+  chunked-normalized out max rel_l2=0.004444583948（limit0.006）、state=0.003556638468
+  （limit0.0045）；chunked-raw out=0.003241119221（旧0.0034597923，略降）、
+  state=0.002350088714；recurrent profiles 不变。
+- 新增 `InputPattern::TinyState`（state×2^-24，触发 Volta fallback）用例
+  `"tiny state fallback" H=16/32 T=65`，oracle PASS，heads_checked 增加、fallback 路径
+  被强制覆盖。
+- `ninfer_gdn_state_fp16_test` **PASS**（OK FP16 GDN state tracks FP32 over 4096 tokens）。
+- 日志：`r12_c3b_volta_test.log`、`r12_c3b_volta_test_tiny.log`、
+  `r12_c3b_gdn_state_fp16_test.log`。
+
+**性能（V100，two-stage bench cold-L2 graph，NINFER_GDN_TWO_STAGE=1 VALUE_TILE=32）**：
+- T=1024：旧（prepare TC 后）**1492.992µs** → 全原生 **959.488µs（−35.7%，min952.320）**；
+- T=2048：旧 **2958.336µs** → 全原生 **1891.328µs（−36.1%，min1885.184）**。
+- 端到端 8K CLI ABBA（slim auto rk4v4 maxnew8，base=C3a runtime `runtime_r3_c3prepare_clean.dll`，
+  new=`runtime_r12_c3b_volta_clean.dll`，均 clean-id 9af225910）：
+  base 3.07/3.07k → new **3.21/3.20k（约 +4.4%）**；输出 SHA 均
+  `C94313B61DAEEAE7`，slots7080/hits98.3% 不变；日志 `r12_c3b_{base,new}_{A,B}_rk4v4.log`。
+
+**结论**：全 kernel 原生重排解决了此前局部 state-update 负结果（新 kernel 完整覆盖五个
+GEMM 并避免旧模拟路径的寄存器/布局转换成本），C3 recurrence 正向落地；后续 C5 全量回归
+收口可复用本结论。
