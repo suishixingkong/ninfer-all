@@ -81,6 +81,9 @@ void launch_prepare(const Arguments& args, QkChunk* qk, ControlChunk* control, b
                     cudaStream_t stream);
 void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
                        cudaStream_t stream);
+// Volta (sm_70) complete native FP16 mma.m8n8k4 recurrence for the DV=32 route.
+void launch_recurrence_volta32(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
+                               cudaStream_t stream);
 int value_tile(int value_heads, int multiprocessor_count);
 
 } // namespace ninfer::ops::detail::gated_delta_net::two_stage

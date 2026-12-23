@@ -1,6 +1,7 @@
 #include "ops/linear_attention/gated_delta_net/two_stage/launch.h"
 
 #include "core/device_launch.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
 
@@ -439,7 +440,11 @@ int value_tile(int value_heads, int multiprocessor_count) {
 
 void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
                        cudaStream_t stream) {
-    switch (value_tile(args.value_heads, multiprocessor_count())) {
+    const int tile = value_tile(args.value_heads, multiprocessor_count());
+    if (tile == 32 && current_device_tier() == DeviceTier::Volta) {
+        return launch_recurrence_volta32(args, qk, control, stream);
+    }
+    switch (tile) {
     case 64:
         return launch<64>(args, qk, control, stream);
     case 32:

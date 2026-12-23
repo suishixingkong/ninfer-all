@@ -71,6 +71,7 @@ enum class InputPattern {
     ZeroSignal,
     ZeroBeta,
     UnitBeta,
+    TinyState,
 };
 
 struct Case {
@@ -215,6 +216,11 @@ gdn_ref::Inputs make_inputs(const Case& test_case, std::uint32_t seed,
     case InputPattern::UnitBeta:
         std::fill(in.g.begin(), in.g.end(), 0.0F);
         std::fill(in.beta.begin(), in.beta.end(), 1.0F);
+        break;
+    case InputPattern::TinyState:
+        // State below FP16's subnormal range forces the Volta native recurrence's FP32
+        // fallback path while the oracle still checks the represented math.
+        for (float& value : in.state) { value *= 0x1p-24F; }
         break;
     }
     return in;
@@ -593,6 +599,8 @@ int main() {
     failures += run_case({"raw uneven continuation", 5, 15, 1025, false}, 14125U,
                          InputPattern::ZeroDecay, false, {15, 17, 992, 1});
     failures += run_case({"near-zero normalization", 1, 3, 17, true, true}, 14017U);
+    failures += run_case({"tiny state fallback", 16, 32, 65, true}, 14777U,
+                         InputPattern::TinyState);
     for (bool normalize : {false, true}) {
         failures += run_case({"zero query", 1, 3, 17, normalize}, 14317U, InputPattern::ZeroQuery);
         failures +=

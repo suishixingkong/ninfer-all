@@ -9,4 +9,5 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/chunked/output.cu"
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/two_stage/prepare.cu"
   "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/two_stage/recurrence.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net/two_stage/recurrence_volta.cu"
 )
