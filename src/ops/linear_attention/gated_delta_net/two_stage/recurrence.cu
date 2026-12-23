@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace ninfer::ops::detail::gated_delta_net::two_stage {
 namespace {
@@ -362,6 +363,19 @@ void launch(const Arguments& args, const QkChunk* qk, const ControlChunk* contro
             cudaStream_t stream) {
     constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
     raise_dynamic_shared_memory(chunk_recurrence_kernel<DV>, shared_bytes);
+    // Volta's default 64 KiB shared-memory carveout fits only one 61.95 KiB DV=64 CTA per SM.
+    // A DV=32 CTA needs about 41 KiB; with the 96 KiB carveout two CTAs fit and the 128-block
+    // grid covers all 80 SMs. Request the larger carveout once per device before graph capture.
+    if constexpr (DV == 32) {
+        static std::array<std::atomic<bool>, 64> carved{};
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        if (device >= 0 && device < 64 &&
+            !carved[static_cast<std::size_t>(device)].exchange(true, std::memory_order_relaxed)) {
+            CUDA_CHECK(cudaFuncSetAttribute(chunk_recurrence_kernel<DV>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        }
+    }
     chunk_recurrence_kernel<DV>
         <<<args.value_heads*(kStateDim / DV), kThreads<DV>, shared_bytes, stream>>>(args, qk,
                                                                                     control);
@@ -388,10 +402,22 @@ int multiprocessor_count() {
 } // namespace
 
 int value_tile(int value_heads, int multiprocessor_count) {
+    // A/B lever for profiling and regressions; the default follows the measured heuristic.
+    static const int forced = [] {
+        const char* value = std::getenv("NINFER_GDN_VALUE_TILE");
+        if (value == nullptr) { return 0; }
+        const int tile = std::atoi(value);
+        return tile == 8 || tile == 16 || tile == 32 || tile == 64 ? tile : 0;
+    }();
+    if (forced != 0) { return forced; }
     // Small grids need the narrowest stripe. Otherwise use fixed relative tile costs
     // to weight the SM-wave count. These are launch-heuristic weights, not measured latency.
     // Wider stripes reduce replicated packet reads but retain more state per CTA.
     if (static_cast<std::int64_t>(value_heads) * 16 <= multiprocessor_count) return 8;
+    // V100 (80 SMs): DV=64 has a 61.95 KiB CTA (one per SM, 64 blocks = 0.8 waves).
+    // DV=32 fits two CTAs in the 96 KiB Volta carveout: 128 blocks cover the whole GPU
+    // with double the active warps per SM. Keep the established heuristic elsewhere.
+    if (multiprocessor_count == 80 && value_heads == 32) return 32;
     int best               = 64;
     std::int64_t best_work = INT64_MAX;
 
