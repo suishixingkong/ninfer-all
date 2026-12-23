@@ -890,7 +890,10 @@ struct LayerState {
     // `archive_page` records which page each slot was written for (so a slot taken over before its
     // page should have gone is counted), and `archive_used` is how far the layer's history has been
     // written. What the layer has copied is beside them, so the diagnostic's totals are per
-    // sequence rather than a run-wide sum. Empty without an archive.
+    // sequence rather than a run-wide sum. Empty without an archive. The pinned host planes are
+    // allocated only when the first page actually leaves the window: a short conversation never
+    // needs them, and holding the archive's gigabytes idle would crowd the OS page cache used by
+    // the mapped n-gram table and the slim experts' cold reads.
     std::array<std::unique_ptr<PinnedHostBuffer>, 4> archive;
     std::vector<std::int32_t> archive_page;
     std::int32_t archive_used = 0;
@@ -3487,16 +3490,12 @@ struct Executor::Impl {
             state.archive_page.assign(std::size_t(kv_archive.capacity_pages), -1);
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
-                const std::uint64_t per_page = kv_plane_bytes(i, kPagedKVPageSize, 1, heads);
-                state.archive[i] =
-                    std::make_unique<PinnedHostBuffer>(per_page * std::uint64_t(kv_archive.capacity_pages));
-                memory.kv_archive_bytes += state.archive[i]->size();
+                memory.kv_archive_bytes +=
+                    state.kv[i].per_page * std::uint64_t(kv_archive.capacity_pages);
             }
-            if (options.kv_verify_transfers) {
-                const std::uint64_t key_page = pooled_page_bytes();
-                state.keyring_ref.resize(key_page * std::uint64_t(kv_archive.capacity_pages));
-                state.keyring_ref_page.assign(std::size_t(kv_archive.capacity_pages), -1);
-            }
+            // A/B lever for the lazy archive: eager pins the whole host ring at startup as
+            // before, so first-eviction latency and peak memory can be compared on one build.
+            if (archive_eager_enabled()) { ensure_archive(state, rank); }
         }
         if (stream_slots != 0) {
             const auto blocks = static_cast<std::int32_t>(
@@ -3544,6 +3543,37 @@ struct Executor::Impl {
         }
         memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
         memory.kv_bytes += device_kv;
+    }
+
+    [[nodiscard]] static bool archive_eager_enabled() {
+        static const bool eager = [] {
+            const char* value = std::getenv("NINFER_ARCHIVE_EAGER");
+            return value != nullptr && std::atoi(value) != 0;
+        }();
+        return eager;
+    }
+
+    // The pinned host archive of one attention state, allocated on the first eviction that leaves
+    // its window page in it (archive_evicted). `memory.kv_archive_bytes` keeps the configured
+    // capacity for the startup report; the OS pages and their pinning are paid only when used.
+    void ensure_archive(LayerState& state, std::size_t rank) {
+        if (!kv_archive.enabled() || state.archive[0] != nullptr) { return; }
+        RankBinding bind(device, rank);
+        const std::uint64_t capacity = std::uint64_t(kv_archive.capacity_pages);
+        std::array<std::unique_ptr<PinnedHostBuffer>, 4> allocated;
+        for (std::size_t i = 0; i < state.kv.size(); ++i) {
+            if (state.kv[i].per_page == 0) { continue; }
+            allocated[i] =
+                std::make_unique<PinnedHostBuffer>(state.kv[i].per_page * capacity);
+        }
+        for (std::size_t i = 0; i < allocated.size(); ++i) {
+            state.archive[i] = std::move(allocated[i]);
+        }
+        if (options.kv_verify_transfers) {
+            const std::uint64_t key_page = pooled_page_bytes();
+            state.keyring_ref.resize(key_page * capacity);
+            state.keyring_ref_page.assign(std::size_t(kv_archive.capacity_pages), -1);
+        }
     }
 
     // Every streamed pool's resolve arithmetic (kv_stream.h), summed and per pool, because the
@@ -3854,7 +3884,7 @@ struct Executor::Impl {
             // them keeps `held_slots` divisible by `layers` only while they agree, which is the
             // point: a shortfall is a layer whose archive is behind.
             const auto tally = [&](LayerState& state) {
-                if (state.archive[0] == nullptr) { return; }
+                if (state.archive_page.empty()) { return; }
                 if (options.kv_verify_transfers && !state.keyring_ref.empty()) {
                     verify_keyring_sweep(state);
                 }
@@ -4110,7 +4140,7 @@ struct Executor::Impl {
     template <class Data>
     void archive_evicted(SequenceState& sequence, LayerState& state, RankState& rank, const Data& base,
                          std::uint32_t first, std::int32_t count) {
-        if (!kv_archive.enabled() || state.archive[0] == nullptr) { return; }
+        if (!kv_archive.enabled() || state.archive_page.empty()) { return; }
         // How far the history has been written, on every call rather than only the ones that drop a
         // page: the diagnostic's `write_pages` is the layer's history, not where it last evicted.
         const auto used =
@@ -4119,6 +4149,7 @@ struct Executor::Impl {
         const KvPageRange gone =
             kv_window.evicted_pages(static_cast<std::int32_t>(first), count, kPagedKVPageSize);
         if (gone.empty()) { return; }
+        ensure_archive(state, rank.rank);
         const cudaStream_t s = rank.stream;
         const std::uint64_t key_page = pooled_page_bytes();
         // What the archive keeps is its own last pages: measured against the pages that left the
